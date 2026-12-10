@@ -131,6 +131,10 @@ func callUpdateAgent(ctx context.Context, method string, body io.Reader) (update
 }
 func (a *App) handleSystemUpdate(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
+		if updaterSocketPath() == "" && a.dockerUpdater != nil {
+			a.jsonOK(w, a.dockerUpdater.status())
+			return
+		}
 		job, err := callUpdateAgent(r.Context(), http.MethodGet, nil)
 		if err != nil {
 			a.jsonOK(w, map[string]any{"state": "unavailable", "message": err.Error()})
@@ -152,6 +156,15 @@ func (a *App) handleSystemUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if !versionNewer(request.Version, appVersion) {
 		a.jsonErr(w, 409, "仅允许更新到更高的正式版本")
+		return
+	}
+	if updaterSocketPath() == "" && a.dockerUpdater != nil {
+		job, err := a.dockerUpdater.startUpdate(request.Version)
+		if err != nil {
+			a.jsonErr(w, 409, err.Error())
+			return
+		}
+		a.jsonOK(w, job)
 		return
 	}
 	body, _ := json.Marshal(request)
@@ -176,6 +189,15 @@ func (a *App) handleSystemUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	release, err := fetchUpdateRelease(ctx, &http.Client{Timeout: 10 * time.Second}, "https://api.github.com/repos/"+releaseRepo+"/releases/latest", appVersion)
 	if err != nil {
 		a.jsonErr(w, 502, err.Error())
+		return
+	}
+	if updaterSocketPath() == "" && a.dockerUpdater != nil {
+		checkErr := a.dockerUpdater.checkSupported()
+		release.Supported = checkErr == nil
+		if checkErr != nil {
+			release.Reason = checkErr.Error()
+		}
+		a.jsonOK(w, release)
 		return
 	}
 	_, err = callUpdateAgent(ctx, http.MethodGet, nil)

@@ -102,7 +102,7 @@ onBeforeUnmount(() => {
 <template>
   <section class="group">
     <h2>版本更新</h2>
-    <p class="faint p">从 GitHub 发布页检查新版本。更新前会自动备份，失败会自动回滚。</p>
+    <p class="faint p">从 GitHub 发布页检查新版本。标准 systemd 部署与 Docker（v1.9.3+ 镜像）均支持面板内一键更新，更新前会校验 SHA256，启动失败自动回滚。</p>
     <p v-if="summary" class="summary">{{ summary }}</p>
     <div v-if="release?.notes" class="notes">
       <pre>{{ release.notes }}</pre>

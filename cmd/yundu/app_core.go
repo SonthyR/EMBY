@@ -39,6 +39,7 @@ type App struct {
 	panelListenPort   int
 	panelDNSResolver  panelEndpointResolver
 	dynamicRouteKey   []byte
+	dockerUpdater     *dockerSelfUpdater
 	restartCh         chan struct{}
 	restartOnce       sync.Once
 	restartPending    atomic.Bool

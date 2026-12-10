@@ -114,4 +114,51 @@ fi
 grep -Fq 'usage: meridian admin reset-password' "$test_root/admin.out" \
     || fail_test 'the admin command was not forwarded to Meridian'
 
+overlay_data="$test_root/overlay"
+mkdir -p "$overlay_data/.updater"
+cat >"$overlay_data/.updater/meridian-v9.9.9" <<'EOF'
+#!/bin/sh
+printf 'v9.9.9\n'
+EOF
+chmod 0755 "$overlay_data/.updater/meridian-v9.9.9"
+printf 'v9.9.9\n' >"$overlay_data/.updater/current"
+overlay_out=$(docker run --rm -v "$overlay_data:/app/data" "$image" --version)
+printf '%s\n' "$overlay_out" | grep -Fq 'v9.9.9' \
+    || fail_test "higher overlay version was not selected: $overlay_out"
+
+rollback_data="$test_root/rollback"
+mkdir -p "$rollback_data/.updater"
+cat >"$rollback_data/.updater/meridian-v9.9.9" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 0755 "$rollback_data/.updater/meridian-v9.9.9"
+printf 'v9.9.9\n' >"$rollback_data/.updater/current"
+printf 'image\n' >"$rollback_data/.updater/previous"
+printf 'v9.9.9\n' >"$rollback_data/.updater/pending"
+printf '2\n' >"$rollback_data/.updater/boot_attempts"
+rollback_out=$(docker run --rm -v "$rollback_data:/app/data" "$image" --healthcheck 2>&1 || true)
+# --healthcheck is not main daemon so pending/current stay intact; now test main daemon rollback
+docker run --rm --entrypoint sh -v "$rollback_data:/app/data" "$image" -c \
+    'test -f /app/data/.updater/current' \
+    || fail_test 'non-daemon command unexpectedly cleared pending overlay'
+# Simulate main daemon boot with 2 prior failures: entrypoint should roll back to image binary.
+# Pass an invalid port so the rolled-back image binary exits immediately without hanging.
+docker run --rm -v "$rollback_data:/app/data" "$image" --port 99999 >/dev/null 2>&1 || true
+docker run --rm --entrypoint sh -v "$rollback_data:/app/data" "$image" -c \
+    'test ! -e /app/data/.updater/current && grep -Fq "\"state\":\"failed\"" /app/data/.updater/state.json' \
+    || fail_test "main daemon boot did not roll back failed overlay (prev output: $rollback_out)"
+
+stale_data="$test_root/stale"
+mkdir -p "$stale_data/.updater"
+cat >"$stale_data/.updater/meridian-v1.0.0" <<'EOF'
+#!/bin/sh
+printf 'v1.0.0\n'
+EOF
+chmod 0755 "$stale_data/.updater/meridian-v1.0.0"
+printf 'v1.0.0\n' >"$stale_data/.updater/current"
+stale_out=$(docker run --rm -v "$stale_data:/app/data" "$image" --version)
+printf '%s\n' "$stale_out" | grep -Fq 'v1.8.26' \
+    || fail_test "newer image binary did not supersede older overlay: $stale_out"
+
 printf 'docker entrypoint tests passed\n'

@@ -35,7 +35,7 @@ const (
 var startTime = time.Now()
 
 // appVersion is overridable at build time via -ldflags "-X main.appVersion=vX.Y.Z".
-var appVersion = "v1.9.2"
+var appVersion = "v1.9.3"
 
 func main() {
 	if handled, err := runCommandLine(os.Args[1:], os.Stdin, os.Stdout); handled {
@@ -243,6 +243,7 @@ func main() {
 		dynamicRouteKey:   dynamicRouteKey,
 		restartCh:         make(chan struct{}),
 	}
+	app.dockerUpdater = newDockerSelfUpdaterFromEnv(app.requestRestart)
 	go runPanelCertificateRenewalScheduler(ctx, db, panelCertificates)
 	go runEdgeAutoHTTPSMonitor(ctx, app.edgeAutoHTTPS)
 	go app.runTelegramBot(ctx)
@@ -382,6 +383,9 @@ func main() {
 			}
 			log.Fatalf("finalize restored data: %v", err)
 		}
+	}
+	if app.dockerUpdater != nil {
+		app.dockerUpdater.finalizeStartup(appVersion)
 	}
 
 	log.Println("============================================================")
