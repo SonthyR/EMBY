@@ -1,5 +1,9 @@
 # 云渡 · Cloudflare Workers 主控版（`cf-master`）
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/SonthyR/EMBY)
+
+> 点击上方橙色按钮，Cloudflare 会自动为你创建并绑定 D1 数据库，25 秒一键部署完成；部署后只需在 Worker **Settings → Variables and Secrets** 添加一个 16 位以上随机密钥 `JWT_SECRET` 即可打开初始化！
+
 把云渡主控完整部署到 **Cloudflare Workers + D1**（0 VPS 主控成本、自带全球 HTTPS、永不“进小黑屋”），并**从架构层面强制所有 Emby 站点与弹幕源走你的 Go 从机节点（同源单 IP `edge_full`）**：
 
 - **零 CF IP 泄露**：主控彻底禁止直连源站，所有控制面 API 均经 AES-256-GCM 加密隧道走绑定从机 `/_yundu/egress`；从机离线严格 Fail-Closed 返回 `503`。

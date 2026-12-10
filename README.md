@@ -140,6 +140,14 @@ docker compose logs yundu
 bash <(curl -fsSL https://raw.githubusercontent.com/SonthyR/EMBY/master/install.sh)
 ```
 
+### 方式三：Cloudflare Workers 无服务器主控（强制同源单 IP 从机）
+
+不需要主控 VPS，点击下方官方按钮即可在 Cloudflare 自动创建 D1 数据库并一键部署主控面板（所有站点强制走你的 Go 从机，0 视频流量过 CF、0 CF IP 回源）：
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/SonthyR/EMBY)
+
+部署完成后在 Cloudflare Worker **Settings → Variables and Secrets** 添加一个 16 位以上随机密钥 `JWT_SECRET`，绑好自定义域名打开即可自动建表并初始化管理员。详细配置与 CF SaaS 优选域名指南见 [cf-master/README.md](cf-master/README.md)。
+
 ---
 
 ## 添加轻量从机（VPS / NAT 小鸡）
