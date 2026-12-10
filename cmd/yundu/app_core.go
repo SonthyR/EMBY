@@ -28,6 +28,8 @@ type App struct {
 	clientIPRegions   *clientIPRegionResolver
 	ip2region         *ip2regionManager
 	speedtest         *speedtestManager
+	keepAlive         *siteKeepAliveManager
+	keepAliveOnce     sync.Once
 	panelHost         string
 	routeDomain       string
 	routeDirect       bool

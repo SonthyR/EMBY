@@ -15,17 +15,119 @@ func telegramBackKeyboard() telegramKeyboard {
 }
 func (b *telegramBot) home(ctx context.Context, id int64) error {
 	delete(b.sessions, id)
+
+	var (
+		totalSites   int
+		runningSites int
+		monthlyBytes int64
+	)
+	if snap, err := b.app.pm.TrafficSnapshot(); err == nil {
+		totalSites = snap.TotalSites
+		runningSites = snap.RunningSites
+		monthlyBytes = snap.MonthlyTraffic
+	}
+
+	var (
+		playingCount int
+		onlineDevs   int
+		totalBps     int64
+	)
+	if b.app.pm != nil && b.app.pm.shares != nil {
+		if sessions, err := b.app.pm.shares.listAllLiveSessions(); err == nil {
+			onlineDevs = len(sessions)
+			for _, s := range sessions {
+				if s.Playing {
+					playingCount++
+					totalBps += s.CurrentBytesPerSec
+				}
+			}
+		}
+	}
+
+	_, edges := b.listAllEdgeNodeViews()
+	onlineEdges := 0
+	for _, n := range edges {
+		if n.Online {
+			onlineEdges++
+		}
+	}
+
+	kaEnabled, kaRunning, kaFailed := 0, 0, 0
+	if items, err := b.app.keepAliveManager().listSiteStatuses(); err == nil {
+		for _, item := range items {
+			if item.Enabled {
+				kaEnabled++
+			}
+			if item.Running {
+				kaRunning++
+			}
+			if item.LastStatus == "failed" {
+				kaFailed++
+			}
+		}
+	}
+
+	rateLabel := ""
+	if totalBps > 0 {
+		rateLabel = "（" + formatTelegramRate(totalBps) + "）"
+	}
+	nodeLine := "主机在线"
+	if len(edges) > 0 {
+		nodeLine = fmt.Sprintf("主机 + %d/%d 从机在线", onlineEdges, len(edges))
+	}
+	kaLine := "未开启"
+	if kaEnabled > 0 || kaRunning > 0 {
+		kaLine = fmt.Sprintf("%d 个已开启", kaEnabled)
+		if kaRunning > 0 {
+			kaLine += fmt.Sprintf(" · %d 运行中", kaRunning)
+		} else if kaFailed > 0 {
+			kaLine += fmt.Sprintf(" · %d 异常", kaFailed)
+		} else {
+			kaLine += " · 正常"
+		}
+	}
+
+	summary := fmt.Sprintf(
+		"☁️ 云渡管理面板 · %s\n\n"+
+			"🎬 实时观影：%d 路%s · 在线 %d 台\n"+
+			"🛰 节点状态：%s\n"+
+			"🌐 站点运行：%d/%d 个 · 本周期 %s\n"+
+			"💓 源站保活：%s\n\n"+
+			"选择功能模块即可操作，原地刷新不刷屏；随时发 /cancel 取消。",
+		appVersion, playingCount, rateLabel, onlineDevs, nodeLine, runningSites, totalSites, formatTelegramBytes(monthlyBytes), kaLine,
+	)
+
 	keys := telegramKeyboard{
-		{telegramButtonFor("📊 立即日报", "report"), telegramButtonFor("🌐 站点管理", "sites:0")},
+		{telegramButtonFor("🎬 实时观影", "live:0"), telegramButtonFor("🛰 节点中心", "nd:p:0")},
+		{telegramButtonFor("👥 分享账号", "sh:0"), telegramButtonFor("🎟 兑换码", "rd:p:0")},
+		{telegramButtonFor("💓 源站保活", "ka:p:0"), telegramButtonFor("🌐 站点管理", "sites:0")},
+		{telegramButtonFor("📊 立即日报", "report"), telegramButtonFor("🔄 系统更新", "sys:check")},
+		{telegramButtonFor("🧾 源站账号", "pick:accounts:0"), telegramButtonFor("📋 运行概览", "overview")},
 		{telegramButtonFor("🔗 站点地址", "pick:address:0"), telegramButtonFor("📈 站点流量", "pick:traffic:0")},
-		{telegramButtonFor("🧾 站点账号", "pick:accounts:0"), telegramButtonFor("📋 运行概览", "overview")},
-		{telegramButtonFor("➕ 添加站点", "add"), telegramButtonFor("📤 导出数据", "export")},
-		{telegramButtonFor("📥 导入数据", "import")},
+		{telegramButtonFor("➕ 添加站点", "add"), telegramButtonFor("🔄 刷新面板", "home")},
+		{telegramButtonFor("📤 导出数据", "export"), telegramButtonFor("📥 导入数据", "import")},
 	}
 	if b.settings.PublicURL != "" {
-		keys = append(keys, []telegramButton{{Text: "打开面板", URL: b.settings.PublicURL}})
+		keys = append(keys, []telegramButton{{Text: "🌐 打开 Web 面板", URL: b.settings.PublicURL}})
 	}
-	return b.send(ctx, id, "👋 云渡管理\n\n今天想处理点什么？选一个入口，我带你继续。\n随时发送 /cancel 可以取消当前操作。", keys)
+	return b.send(ctx, id, summary, keys)
+}
+
+func (b *telegramBot) helpView(ctx context.Context, id int64) error {
+	delete(b.sessions, id)
+	text := "📖 云渡 Telegram 机器人命令手册\n\n" +
+		"核心控制：\n" +
+		"• /start /menu — 打开实时主仪表盘\n" +
+		"• /live — 查看实时观影与速率、一键踢设备\n" +
+		"• /nodes — 主机/从机状态、探测、重置熔断与远程升级\n" +
+		"• /share — 分享账号续期、加流量、发卡片、建号\n" +
+		"• /redeem — 秒生成续期/开号兑换码、作废卡密\n" +
+		"• /keepalive — 源站账号固定周期真实拉流保活\n" +
+		"• /update — 检查 GitHub 最新版与一键更新面板\n\n" +
+		"站点与数据：\n" +
+		"• /sites /add /accounts /address /traffic\n" +
+		"• /export /import /report /status /cancel /id"
+	return b.send(ctx, id, text, telegramBackKeyboard())
 }
 func (b *telegramBot) report(ctx context.Context, id int64) error {
 	b.app.pm.FlushTraffic()
@@ -44,7 +146,47 @@ func (b *telegramBot) overview(ctx context.Context, id int64) error {
 	if snap.BillingMode == trafficBillingModeOutbound {
 		billing = "仅出站流量"
 	}
-	return b.send(ctx, id, fmt.Sprintf("📊 云渡运行概览\n\n站点：%d 个，运行 %d 个\n本周期：%s\n累计：%s\n计费方式：%s\n运行时间：%s", snap.TotalSites, snap.RunningSites, formatTelegramBytes(snap.MonthlyTraffic), formatTelegramBytes(snap.TotalTraffic), billing, (time.Duration(snap.UptimeSeconds)*time.Second).Round(time.Minute)), telegramBackKeyboard())
+	var playingCount int
+	var totalBps int64
+	if b.app.pm != nil && b.app.pm.shares != nil {
+		if sessions, err := b.app.pm.shares.listAllLiveSessions(); err == nil {
+			for _, s := range sessions {
+				if s.Playing {
+					playingCount++
+					totalBps += s.CurrentBytesPerSec
+				}
+			}
+		}
+	}
+	_, edges := b.listAllEdgeNodeViews()
+	onlineEdges := 0
+	for _, n := range edges {
+		if n.Online {
+			onlineEdges++
+		}
+	}
+	shareIDs, _ := b.app.db.listShareUserIDs()
+	rateText := "0 B/s"
+	if totalBps > 0 {
+		rateText = formatTelegramRate(totalBps)
+	}
+	return b.send(ctx, id, fmt.Sprintf(
+		"📊 云渡运行概览（%s）\n\n"+
+			"站点：%d 个，运行 %d 个\n"+
+			"实时播放：%d 路 · 速率 %s\n"+
+			"从机在线：%d / %d 台 · 分享账号：%d 个\n"+
+			"本周期：%s\n"+
+			"累计：%s\n"+
+			"计费方式：%s\n"+
+			"运行时间：%s",
+		appVersion, snap.TotalSites, snap.RunningSites, playingCount, rateText,
+		onlineEdges, len(edges), len(shareIDs),
+		formatTelegramBytes(snap.MonthlyTraffic), formatTelegramBytes(snap.TotalTraffic),
+		billing, (time.Duration(snap.UptimeSeconds)*time.Second).Round(time.Minute),
+	), telegramKeyboard{
+		{telegramButtonFor("🔄 刷新", "overview"), telegramButtonFor("🎬 实时观影", "live:0")},
+		{telegramButtonFor("返回主菜单", "home")},
+	})
 }
 func (b *telegramBot) listSites(ctx context.Context, id int64, action string, page int) error {
 	delete(b.sessions, id)
@@ -126,9 +268,10 @@ func telegramSiteKeys(id int64) telegramKeyboard {
 	prefix := fmt.Sprintf("site:%d:", id)
 	return telegramKeyboard{
 		{telegramButtonFor("发送地址", prefix+"address"), telegramButtonFor("查看流量", prefix+"traffic")},
-		{telegramButtonFor("账号管理", prefix+"accounts"), telegramButtonFor("导出账号", prefix+"export")},
-		{telegramButtonFor("编辑配置", prefix+"edit"), telegramButtonFor("启用 / 停用", prefix+"toggle")},
-		{telegramButtonFor("检测连接", prefix+"diag"), telegramButtonFor("删除站点", prefix+"delete")},
+		{telegramButtonFor("账号管理", prefix+"accounts"), telegramButtonFor("💓 账号保活", fmt.Sprintf("ka:site:%d", id))},
+		{telegramButtonFor("导出账号", prefix+"export"), telegramButtonFor("编辑配置", prefix+"edit")},
+		{telegramButtonFor("启用 / 停用", prefix+"toggle"), telegramButtonFor("检测连接", prefix+"diag")},
+		{telegramButtonFor("删除站点", prefix+"delete")},
 		{telegramButtonFor("返回站点列表", "sites:0"), telegramButtonFor("主菜单", "home")},
 	}
 }

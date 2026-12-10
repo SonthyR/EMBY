@@ -2583,6 +2583,23 @@ func (rt *shareUserRuntime) analyticsSessionSummary() (onlineCount, masterPlayin
 	return onlineCount, masterPlaying, totalPlaying, playingByUser
 }
 
+func (rt *shareUserRuntime) hasActiveViewerOnSite(siteID int64, now time.Time) bool {
+	if rt == nil || siteID <= 0 {
+		return false
+	}
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	for hash, act := range rt.activity {
+		if act == nil || !act.isWatching(now) {
+			continue
+		}
+		if entry, ok := rt.sessions[hash]; ok && entry.siteID == siteID {
+			return true
+		}
+	}
+	return false
+}
+
 func (rt *shareUserRuntime) listAllLiveSessions() ([]liveShareSessionView, error) {
 	if rt == nil || rt.db == nil {
 		return []liveShareSessionView{}, nil

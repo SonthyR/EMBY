@@ -165,6 +165,10 @@ func (pm *ProxyManager) StartSite(site Site) error {
 	proxyTransport.WriteBufferSize = 128 << 10
 	inst.transport = proxyTransport
 	egressTransport := http.RoundTripper(&edgeEgressTransport{base: proxyTransport})
+	inst.egressTransport = egressTransport
+	inst.upstreamTarget = target
+	inst.uaPolicy = policy
+	inst.configuredHeaders = configuredHeaders
 	inst.shareLogout = newShareLogoutFunc(egressTransport, target, policy, configuredHeaders)
 	inst.shareLogin = newShareLoginFunc(egressTransport, target, policy, configuredHeaders)
 	inst.fetchSiteIcon = newSiteIconFetchFunc(egressTransport, target, policy, configuredHeaders)
@@ -499,6 +503,9 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			if pm.shares.handleInPlayerProfileCardRequest(w, r, site, shareUser, shareSessionHash, requestLogEntry.ClientIP, profileVirtualServerID) {
 				return
 			}
+		}
+		if r.URL != nil && (isMainVideoStreamRequest(r) || isPlaybackRequest(r.URL.Path) || isSharePlaybackStartRequest(r) || isSharePlaybackProgressRequest(r)) {
+			pm.preemptKeepAlive(site.ID)
 		}
 
 		if site.TrafficQuota > 0 {

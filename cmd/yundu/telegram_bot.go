@@ -51,6 +51,8 @@ type telegramBot struct {
 	sessions      map[int64]*telegramSession
 	panels        map[int64]int64
 	commandScopes map[string]bool
+	updateChecker func(context.Context) (updateRelease, error)
+	updateStarter func(context.Context, string) (updateJob, error)
 }
 
 func (a *App) runTelegramBot(ctx context.Context) {

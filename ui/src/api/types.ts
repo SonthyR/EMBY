@@ -668,3 +668,45 @@ export interface DashboardAnalyticsResponse {
   site_breakdown: AnalyticsSiteTrafficItem[]
   daily_activity: AnalyticsDailyPoint[]
 }
+
+export interface SiteKeepAliveAccountStatus {
+  account_id: number
+  account_name: string
+  username: string
+  password_configured: boolean
+  device_id?: string
+  last_run_at: string
+  last_status: string
+  last_message: string
+  last_item_name: string
+  last_duration_sec: number
+  last_bytes: number
+}
+
+export interface SiteKeepAliveStatus {
+  site_id: number
+  site_name: string
+  site_enabled: boolean
+  enabled: boolean
+  mode: 'stream' | 'login' | string
+  interval_days: number
+  play_minutes: number
+  max_rate_kbps: number
+  next_run_at: string
+  last_run_at: string
+  last_status: string
+  last_message: string
+  running: boolean
+  running_account?: string
+  running_since?: string
+  eligible_accounts: number
+  accounts: SiteKeepAliveAccountStatus[]
+}
+
+export interface SiteKeepAliveInput {
+  enabled?: boolean
+  mode?: 'stream' | 'login' | string
+  interval_days?: number
+  play_minutes?: number
+  max_rate_kbps?: number
+}

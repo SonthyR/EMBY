@@ -475,6 +475,10 @@ func (a *App) handleSiteByID(w http.ResponseWriter, r *http.Request) {
 		a.handleSiteIcon(w, r, id, strings.TrimPrefix(strings.TrimPrefix(action, "icon"), "/"))
 		return
 	}
+	if action == "keepalive" || strings.HasPrefix(action, "keepalive/") {
+		a.handleSiteKeepAlive(w, r, id, strings.TrimPrefix(strings.TrimPrefix(action, "keepalive"), "/"))
+		return
+	}
 
 	switch {
 	case action == "dynamic-observations" && (r.Method == http.MethodGet || r.Method == http.MethodDelete):

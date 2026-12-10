@@ -35,7 +35,7 @@ const (
 var startTime = time.Now()
 
 // appVersion is overridable at build time via -ldflags "-X main.appVersion=vX.Y.Z".
-var appVersion = "v1.9.3"
+var appVersion = "v1.10.0"
 
 func main() {
 	if handled, err := runCommandLine(os.Args[1:], os.Stdin, os.Stdout); handled {
@@ -244,6 +244,7 @@ func main() {
 		restartCh:         make(chan struct{}),
 	}
 	app.dockerUpdater = newDockerSelfUpdaterFromEnv(app.requestRestart)
+	go app.keepAliveManager().runScheduler(ctx)
 	go runPanelCertificateRenewalScheduler(ctx, db, panelCertificates)
 	go runEdgeAutoHTTPSMonitor(ctx, app.edgeAutoHTTPS)
 	go app.runTelegramBot(ctx)
@@ -277,6 +278,8 @@ func main() {
 	mux.HandleFunc("/api/backup/restore", cors(app.authMiddleware(app.handleBackupRestore)))
 	mux.HandleFunc("/api/sites", cors(app.authMiddleware(app.handleSites)))
 	mux.HandleFunc("/api/sites/reorder", cors(app.authMiddleware(app.handleSiteReorder)))
+	mux.HandleFunc("/api/keepalive", cors(app.authMiddleware(app.handleKeepAliveList)))
+	mux.HandleFunc("/api/keepalive/run-all", cors(app.authMiddleware(app.handleKeepAliveRunAll)))
 	mux.HandleFunc("/api/danmaku-sources", cors(app.authMiddleware(app.handleDanmakuSources)))
 	mux.HandleFunc("/api/danmaku-sources/", cors(app.authMiddleware(app.handleDanmakuSourceByID)))
 	mux.HandleFunc("/api/site-data/export", cors(app.authMiddleware(app.handleSiteDataExport)))

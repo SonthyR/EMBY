@@ -581,6 +581,9 @@ func (d *DB) migrateOnce() error {
 	if err := ensureDanmakuSchema(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureSiteKeepAliveSchema(ctx, conn); err != nil {
+		return err
+	}
 
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -68,6 +69,10 @@ type ProxyInstance struct {
 	shareLogin           func(context.Context, string, string, string, string, string) (string, string, int, error)
 	fetchSiteIcon        func(context.Context, string, string) ([]byte, string, error)
 	fetchPlaybackTitle   func(context.Context, string, string, string, string) playbackItemMetadata
+	egressTransport      http.RoundTripper
+	upstreamTarget       *url.URL
+	uaPolicy             UAHeaderPolicy
+	configuredHeaders    upstreamHeaderPolicy
 }
 
 type ProxyManager struct {
@@ -96,6 +101,13 @@ type ProxyManager struct {
 	shares                  *shareUserRuntime
 	edges                   *edgeNodeRuntime
 	clientFilter            *clientFilterRuntime
+	keepAlive               *siteKeepAliveManager
+}
+
+func (pm *ProxyManager) preemptKeepAlive(siteID int64) {
+	if pm != nil && pm.keepAlive != nil {
+		pm.keepAlive.preemptSite(siteID)
+	}
 }
 
 // siteIngressClosedError means StopSite passed the irreversible boundary: new

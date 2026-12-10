@@ -29,6 +29,8 @@ import type {
   ShareUserInput,
   Site,
   SiteAccount,
+  SiteKeepAliveInput,
+  SiteKeepAliveStatus,
   SpeedtestCustomTarget,
   SpeedtestCustomTargetInput,
   SpeedtestDirectReport,
@@ -451,4 +453,13 @@ export const clientFilterApi = {
 export const shareAlertsApi = {
   get: () => api.get<ShareAlertSettings>('/api/share-alerts'),
   update: (input: ShareAlertSettings) => api.put<ShareAlertSettings>('/api/share-alerts', input),
+}
+
+export const keepAliveApi = {
+  list: () => api.get<SiteKeepAliveStatus[]>('/api/keepalive'),
+  runAll: () => api.post<{ started: number; skipped: number }>('/api/keepalive/run-all'),
+  get: (siteId: number) => api.get<SiteKeepAliveStatus>(`/api/sites/${id(siteId)}/keepalive`),
+  update: (siteId: number, input: SiteKeepAliveInput) => api.put<SiteKeepAliveStatus>(`/api/sites/${id(siteId)}/keepalive`, input),
+  run: (siteId: number) => api.post<SiteKeepAliveStatus>(`/api/sites/${id(siteId)}/keepalive/run`),
+  stop: (siteId: number) => api.post<{ stopped: boolean; status: SiteKeepAliveStatus }>(`/api/sites/${id(siteId)}/keepalive/stop`),
 }

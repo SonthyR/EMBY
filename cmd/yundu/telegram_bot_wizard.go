@@ -95,8 +95,22 @@ func (b *telegramBot) handleText(ctx context.Context, id int64, text string) err
 	case "/start":
 		delete(b.panels, id)
 		return b.home(ctx, id)
-	case "/menu", "/help":
+	case "/menu":
 		return b.home(ctx, id)
+	case "/help":
+		return b.helpView(ctx, id)
+	case "/live":
+		return b.liveView(ctx, id, 0)
+	case "/nodes":
+		return b.nodesView(ctx, id, 0)
+	case "/share":
+		return b.shareUsersView(ctx, id, 0)
+	case "/redeem":
+		return b.redeemView(ctx, id, 0)
+	case "/keepalive":
+		return b.keepAliveView(ctx, id, 0)
+	case "/update":
+		return b.updateView(ctx, id)
 	case "/cancel":
 		delete(b.sessions, id)
 		return b.home(ctx, id)
@@ -127,13 +141,13 @@ func (b *telegramBot) handleText(ctx context.Context, id int64, text string) err
 	}
 	if s := b.sessions[id]; s != nil {
 		field, _ := s.Draft["field"].(string)
-		secretInput := s.Step == "account_password" || s.Step == "account_security" || (s.Step == "account_value" && (field == "password" || field == "security")) || (s.Step == "draft_account_value" && (s.AccountField == "password" || s.AccountField == "security"))
+		secretInput := s.Step == "share_password" || s.Step == "account_password" || s.Step == "account_security" || (s.Step == "account_value" && (field == "password" || field == "security")) || (s.Step == "draft_account_value" && (s.AccountField == "password" || s.AccountField == "security"))
 		if s.Step == "path" || secretInput {
 			return b.acceptInput(ctx, id, s, rawText)
 		}
 	}
 	if strings.HasPrefix(text, "/") {
-		return b.send(ctx, id, "可用命令：/menu /report /sites /accounts /address /traffic /status /add /export /import /cancel", telegramBackKeyboard())
+		return b.send(ctx, id, "可用命令：/menu /live /nodes /share /redeem /keepalive /sites /accounts /update /report /status /help /cancel", telegramBackKeyboard())
 	}
 	s := b.sessions[id]
 	if s == nil {
@@ -155,6 +169,26 @@ func (b *telegramBot) handleCallback(ctx context.Context, id int64, data string)
 		return b.startAdd(ctx, id)
 	}
 	parts := strings.Split(data, ":")
+	switch parts[0] {
+	case "live":
+		page := 0
+		if len(parts) >= 2 {
+			page, _ = strconv.Atoi(parts[1])
+		}
+		return b.liveView(ctx, id, page)
+	case "lv":
+		return b.handleLiveCallback(ctx, id, parts)
+	case "nd":
+		return b.handleNodesCallback(ctx, id, parts)
+	case "sh":
+		return b.handleShareCallback(ctx, id, parts)
+	case "rd":
+		return b.handleRedeemCallback(ctx, id, parts)
+	case "ka":
+		return b.handleKeepAliveCallback(ctx, id, parts)
+	case "sys":
+		return b.handleSystemCallback(ctx, id, parts)
+	}
 	if len(parts) == 3 && parts[0] == "accountspage" {
 		siteID, err := strconv.ParseInt(parts[1], 10, 64)
 		page, pageErr := strconv.Atoi(parts[2])
@@ -317,6 +351,9 @@ func telegramTarget(raw, scheme string) (*url.URL, error) {
 }
 func (b *telegramBot) acceptInput(ctx context.Context, id int64, s *telegramSession, text string, fromButton ...bool) error {
 	button := len(fromButton) > 0 && fromButton[0]
+	if s.Action == "share-create" {
+		return b.acceptShareCreateInput(ctx, id, s, text, button)
+	}
 	if s.Step == "draft_account" || s.Step == "draft_account_value" {
 		return b.acceptDraftAccount(ctx, id, s, text, button)
 	}
@@ -842,6 +879,21 @@ func (b *telegramBot) applySession(ctx context.Context, id int64, s *telegramSes
 	}
 	if s.Action == "site-import" {
 		return b.applyImportSession(ctx, id, s)
+	}
+	if s.Action == "live-kick" {
+		return b.applyLiveKickSession(ctx, id, s)
+	}
+	if strings.HasPrefix(s.Action, "node-") {
+		return b.applyNodeSession(ctx, id, s)
+	}
+	if strings.HasPrefix(s.Action, "share-") {
+		return b.applyShareSession(ctx, id, s)
+	}
+	if s.Action == "redeem-revoke" {
+		return b.applyRedeemSession(ctx, id, s)
+	}
+	if s.Action == "system-update" {
+		return b.applySystemUpdateSession(ctx, id, s)
 	}
 	siteID := int64(0)
 	expected := ""

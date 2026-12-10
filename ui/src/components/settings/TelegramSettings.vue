@@ -126,7 +126,7 @@ const WEEKDAYS = [[1, '星期一'], [2, '星期二'], [3, '星期三'], [4, '星
     </section>
     <section class="group">
       <h2>管理员操作</h2>
-      <UiSwitch v-model="form.botEnabled" label="通过 Telegram 管理" description="私聊机器人发送 /start，可以查看日报、增删改站点、管理源站账号。" />
+      <UiSwitch v-model="form.botEnabled" label="通过 Telegram 管理" description="私聊机器人发送 /start，可一站式管理实时观影、节点升级、分享账号、兑换码、源站保活、站点配置与系统更新。" />
       <UiField label="管理员 Telegram ID" for="tg-ids" :error="errors.ids" help="数字用户 ID，多个用逗号分隔；只有这些人能私聊操作。">
         <input id="tg-ids" v-model="form.adminIDs" class="input mono" placeholder="123456789" />
       </UiField>

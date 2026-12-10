@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { Copy, Pencil, Zap, ChevronRight } from '@lucide/vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { Copy, Pencil, Zap, ChevronRight, HeartPulse, Play, Square } from '@lucide/vue'
 import UiDrawer from '@/components/ui/UiDrawer.vue'
 import UiButton from '@/components/ui/UiButton.vue'
 import UiProgress from '@/components/ui/UiProgress.vue'
-import type { EdgeNode, Site } from '@/api'
+import UiSwitch from '@/components/ui/UiSwitch.vue'
+import { keepAliveApi, type EdgeNode, type Site, type SiteKeepAliveStatus } from '@/api'
+import { errorMessage, toast } from '@/stores/toast'
 import { formatBytes } from '@/utils/format'
 import { INGRESS_LABEL, UA_LABEL, normalizedIngressMode } from './siteLogic'
 
@@ -32,6 +34,140 @@ const state = computed(() => {
   if (s.running) return { text: '运行中', tone: 'good' }
   return s.enabled ? { text: '启动失败', tone: 'bad' } : { text: '已停用', tone: '' }
 })
+
+const ka = ref<SiteKeepAliveStatus | null>(null)
+const kaBusy = ref<'save' | 'run' | 'stop' | ''>('')
+const kaForm = reactive({
+  enabled: false,
+  mode: 'stream' as 'stream' | 'login',
+  interval_days: 7,
+  play_minutes: 10,
+  max_rate_kbps: 512,
+})
+let kaPollTimer: ReturnType<typeof setInterval> | undefined
+
+function stopKaPoll() {
+  if (kaPollTimer) {
+    clearInterval(kaPollTimer)
+    kaPollTimer = undefined
+  }
+}
+
+function syncKaForm(status: SiteKeepAliveStatus) {
+  kaForm.enabled = !!status.enabled
+  kaForm.mode = status.mode === 'login' ? 'login' : 'stream'
+  kaForm.interval_days = Number(status.interval_days) || 7
+  kaForm.play_minutes = Number(status.play_minutes) || 10
+  kaForm.max_rate_kbps = Number(status.max_rate_kbps) || 512
+}
+
+async function loadKeepAlive(syncForm = true) {
+  const sid = props.site?.id
+  if (!props.open || !sid) return
+  try {
+    const data = await keepAliveApi.get(sid)
+    if (props.site?.id !== sid) return
+    ka.value = data
+    if (syncForm) syncKaForm(data)
+    if (data.running && !kaPollTimer) {
+      kaPollTimer = setInterval(() => loadKeepAlive(false), 5000)
+    } else if (!data.running) {
+      stopKaPoll()
+    }
+  } catch {
+    /* ignore transient load errors */
+  }
+}
+
+watch(
+  () => [props.open, props.site?.id] as const,
+  ([open, sid]) => {
+    stopKaPoll()
+    if (open && sid) {
+      loadKeepAlive(true)
+    } else {
+      ka.value = null
+    }
+  },
+  { immediate: true },
+)
+onBeforeUnmount(stopKaPoll)
+
+async function saveKeepAlive() {
+  if (!props.site) return
+  kaBusy.value = 'save'
+  try {
+    const data = await keepAliveApi.update(props.site.id, {
+      enabled: kaForm.enabled,
+      mode: kaForm.mode,
+      interval_days: Math.min(60, Math.max(1, Math.round(Number(kaForm.interval_days) || 7))),
+      play_minutes: Math.min(30, Math.max(1, Math.round(Number(kaForm.play_minutes) || 10))),
+      max_rate_kbps: Math.min(4096, Math.max(64, Math.round(Number(kaForm.max_rate_kbps) || 512))),
+    })
+    ka.value = data
+    syncKaForm(data)
+    toast.success('保活配置已保存')
+  } catch (error) {
+    toast.error(errorMessage(error, '保存保活配置失败'))
+  } finally {
+    kaBusy.value = ''
+  }
+}
+
+async function runKeepAliveNow() {
+  if (!props.site) return
+  kaBusy.value = 'run'
+  try {
+    const data = await keepAliveApi.run(props.site.id)
+    ka.value = data
+    toast.success('已启动站点保活任务')
+    if (!kaPollTimer) {
+      kaPollTimer = setInterval(() => loadKeepAlive(false), 5000)
+    }
+  } catch (error) {
+    toast.error(errorMessage(error, '启动保活失败'))
+  } finally {
+    kaBusy.value = ''
+  }
+}
+
+async function stopKeepAliveNow() {
+  if (!props.site) return
+  kaBusy.value = 'stop'
+  try {
+    const res = await keepAliveApi.stop(props.site.id)
+    if (res.status) ka.value = res.status
+    toast.success(res.stopped ? '已停止保活任务' : '当前无运行中的保活任务')
+    stopKaPoll()
+  } catch (error) {
+    toast.error(errorMessage(error, '停止保活失败'))
+  } finally {
+    kaBusy.value = ''
+  }
+}
+
+function kaStatusLabel(status: string, running?: boolean): { text: string; tone: string } {
+  if (running) return { text: '保活中', tone: 'warn' }
+  switch (status) {
+    case 'ok':
+      return { text: '正常', tone: 'good' }
+    case 'failed':
+      return { text: '失败', tone: 'bad' }
+    case 'preempted':
+      return { text: '真人让路', tone: 'warn' }
+    case 'stopped':
+      return { text: '已手动停止', tone: '' }
+    default:
+      return { text: '未执行', tone: '' }
+  }
+}
+
+function formatShortTime(iso: string): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+}
 </script>
 
 <template>
@@ -78,6 +214,71 @@ const state = computed(() => {
         </div>
       </dl>
 
+      <section v-if="ka" class="block ka-box">
+        <div class="ka-head">
+          <h3><HeartPulse />源站账号保活</h3>
+          <span class="state">
+            <span class="dot" :class="kaStatusLabel(ka.last_status, ka.running).tone" />
+            {{ kaStatusLabel(ka.last_status, ka.running).text }}
+          </span>
+        </div>
+        <div class="ka-card">
+          <UiSwitch
+            v-model="kaForm.enabled"
+            label="固定周期自动保活"
+            description="按固定天数定时执行，真人开始播放时自动中断让路并在 1 小时后重试。"
+          />
+          <div class="ka-grid">
+            <label class="ka-field">
+              <span>保活方式</span>
+              <select v-model="kaForm.mode" class="select">
+                <option value="stream">真实拉流播放（推荐）</option>
+                <option value="login">轻量登录</option>
+              </select>
+            </label>
+            <label class="ka-field">
+              <span>固定周期（天）</span>
+              <input v-model.number="kaForm.interval_days" class="input num" type="number" min="1" max="60" />
+            </label>
+            <label v-if="kaForm.mode === 'stream'" class="ka-field">
+              <span>播放时长（分钟）</span>
+              <input v-model.number="kaForm.play_minutes" class="input num" type="number" min="1" max="30" />
+            </label>
+            <label v-if="kaForm.mode === 'stream'" class="ka-field">
+              <span>拉流限速（KB/s）</span>
+              <input v-model.number="kaForm.max_rate_kbps" class="input num" type="number" min="64" max="4096" step="64" />
+            </label>
+          </div>
+          <div class="ka-actions">
+            <UiButton variant="primary" :loading="kaBusy === 'save'" @click="saveKeepAlive">保存保活设置</UiButton>
+            <UiButton v-if="ka.running" variant="danger" :loading="kaBusy === 'stop'" @click="stopKeepAliveNow"><Square />停止保活</UiButton>
+            <UiButton v-else :disabled="ka.eligible_accounts === 0" :loading="kaBusy === 'run'" @click="runKeepAliveNow"><Play />立即保活</UiButton>
+          </div>
+          <p v-if="ka.eligible_accounts === 0" class="faint ka-hint">请先在「站点账号」中保存至少一个带密码的源站账号。</p>
+          <div class="ka-meta">
+            <div v-if="ka.running">正在保活：<strong>{{ ka.running_account || '准备中' }}</strong></div>
+            <div v-if="ka.next_run_at">下次执行：<span class="mono">{{ formatShortTime(ka.next_run_at) }}</span></div>
+            <div v-if="ka.last_run_at">上次执行：<span class="mono">{{ formatShortTime(ka.last_run_at) }}</span></div>
+            <div v-if="ka.last_message" class="ka-msg">{{ ka.last_message }}</div>
+          </div>
+          <div v-if="ka.accounts.length" class="ka-accounts">
+            <div v-for="acc in ka.accounts" :key="acc.account_id" class="ka-acc-row">
+              <div class="ka-acc-main">
+                <span class="ka-acc-name">{{ acc.account_name || acc.username }}</span>
+                <span class="faint" v-if="!acc.password_configured">未填密码</span>
+                <span v-else class="state">
+                  <span class="dot" :class="kaStatusLabel(acc.last_status).tone" />
+                  {{ kaStatusLabel(acc.last_status).text }}
+                </span>
+              </div>
+              <div v-if="acc.last_item_name || acc.last_message" class="ka-acc-sub faint">
+                {{ acc.last_item_name ? `${acc.last_item_name}${acc.last_bytes > 0 ? ` · ${formatBytes(acc.last_bytes)}` : ''}` : acc.last_message }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section class="block">
         <h3>管理</h3>
         <div class="menu">
@@ -105,7 +306,23 @@ const state = computed(() => {
 .props dd { flex: 1; margin: 0; min-width: 0; overflow-wrap: anywhere; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .bad-text { color: var(--bad); }
 .block { padding-top: 20px; }
-h3 { margin: 0 0 10px; font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+h3 { margin: 0 0 10px; font-size: 12.5px; font-weight: 600; color: var(--text-2); display: inline-flex; align-items: center; gap: 6px; }
+h3 svg { width: 14px; height: 14px; color: var(--accent); }
+.ka-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.ka-head h3 { margin: 0; }
+.ka-card { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--border); }
+.ka-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.ka-field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text-2); }
+.ka-actions { display: flex; gap: 8px; }
+.ka-actions > :first-child { flex: 1; }
+.ka-hint { margin: 0; font-size: 12px; }
+.ka-meta { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-2); padding-top: 6px; border-top: 1px solid var(--border); }
+.ka-msg { color: var(--text-2); line-height: 1.45; word-break: break-word; }
+.ka-accounts { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
+.ka-acc-row { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
+.ka-acc-main { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ka-acc-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ka-acc-sub { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .menu { display: flex; flex-direction: column; gap: 4px; }
 .menu button { display: flex; align-items: center; justify-content: space-between; height: 40px; padding: 0 12px; border: 0; border-radius: var(--radius-sm); background: var(--surface-2); font-size: 13.5px; font-weight: 500; text-align: left; cursor: pointer; transition: background var(--dur) var(--ease); }
 .menu button:hover:not(:disabled) { background: var(--surface-hover); }
