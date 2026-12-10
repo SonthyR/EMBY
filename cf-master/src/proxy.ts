@@ -1,0 +1,330 @@
+import { decryptSecret, encryptSecret, sealEdgeEgressTicket, sealEdgePlaybackTicket, sha256Hex } from './crypto.ts'
+import { getEdgeNodeWithToken, resolveForcedEdgeNode } from './edges.ts'
+import { clientIPFromRequest, clientRegionFromRequest, jsonErr } from './http.ts'
+import { shareUserStatus } from './shares.ts'
+import type { Env, ExecutionContextLike, ShareUserRow, SiteRow, WorkerRequest } from './types.ts'
+import { EDGE_EGRESS_MARKER_HEADER, EDGE_EGRESS_PATH, EDGE_EGRESS_TICKET_HEADER, EDGE_TICKET_PATH_PREFIX } from './types.ts'
+
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'host',
+  'cf-connecting-ip',
+  'cf-ipcountry',
+  'cf-ray',
+  'cf-visitor',
+])
+
+function isVideoPlaybackPath(path: string): boolean {
+  const p = path.toLowerCase()
+  if (p.includes('/images/') || p.includes('/subtitles/') || p.includes('/playbackinfo')) return false
+  return (
+    p.includes('/videos/') ||
+    p.includes('/audio/') ||
+    p.endsWith('/stream') ||
+    /\/videos\/[^/]+\/stream(\.[a-z0-9]+)?$/i.test(p) ||
+    p.includes('/original') ||
+    p.includes('/download')
+  )
+}
+
+function isTaggedImagePath(url: URL): boolean {
+  return url.pathname.toLowerCase().includes('/items/') && url.pathname.toLowerCase().includes('/images/') && url.searchParams.has('tag')
+}
+
+function extractEmbyToken(req: Request, url: URL): string {
+  const h = req.headers.get('X-Emby-Token') || req.headers.get('X-MediaBrowser-Token')
+  if (h) return h.trim()
+  const auth = req.headers.get('X-Emby-Authorization') || req.headers.get('Authorization') || ''
+  const m = auth.match(/Token="?([^",\s]+)"?/i)
+  if (m) return m[1]
+  return (url.searchParams.get('api_key') || url.searchParams.get('X-Emby-Token') || '').trim()
+}
+
+function rewriteTokenHeaders(headers: Headers, targetUrl: URL, oldToken: string, newToken: string): void {
+  if (!oldToken || !newToken || oldToken === newToken) return
+  for (const name of ['X-Emby-Token', 'X-MediaBrowser-Token']) {
+    if (headers.get(name)?.trim() === oldToken) headers.set(name, newToken)
+  }
+  for (const name of ['X-Emby-Authorization', 'Authorization']) {
+    const val = headers.get(name)
+    if (val && val.includes(oldToken)) {
+      headers.set(name, val.replaceAll(oldToken, newToken))
+    }
+  }
+  for (const key of ['api_key', 'ApiKey', 'X-Emby-Token', 'X-MediaBrowser-Token']) {
+    if (targetUrl.searchParams.get(key) === oldToken) {
+      targetUrl.searchParams.set(key, newToken)
+    }
+  }
+}
+
+export async function tryHandleEmbyProxy(
+  req: WorkerRequest,
+  env: Env,
+  ctx?: ExecutionContextLike,
+): Promise<Response | null> {
+  const url = new URL(req.url)
+  const pathname = url.pathname
+
+  // 1. Match personal share route (/alice/...) or direct site path (/emby/...)
+  const seg = '/' + pathname.split('/').filter(Boolean)[0]
+  if (!seg || seg === '/api' || seg === '/dm' || seg === '/assets' || seg === '/app') return null
+
+  let site: SiteRow | null = null
+  let shareUser: ShareUserRow | null = null
+  let strippedPath = pathname
+
+  const matchedShare = await env.DB.prepare('SELECT * FROM share_users WHERE route_prefix=?').bind(seg).first<ShareUserRow>()
+  if (matchedShare) {
+    shareUser = matchedShare
+    if (shareUserStatus(shareUser) !== 'active') {
+      return jsonErr(403, '分享账号已停用、过期或流量已耗尽')
+    }
+    strippedPath = pathname.slice(seg.length) || '/'
+    if (shareUser.all_sites === 1) {
+      site = await env.DB.prepare('SELECT * FROM sites WHERE enabled=1 ORDER BY sort_order ASC, id ASC LIMIT 1').first<SiteRow>()
+    } else {
+      site = await env.DB.prepare(
+        `SELECT s.* FROM share_user_sites sus JOIN sites s ON s.id=sus.site_id
+         WHERE sus.share_user_id=? AND s.enabled=1 ORDER BY sus.sort_order ASC, s.sort_order ASC LIMIT 1`,
+      )
+        .bind(shareUser.id)
+        .first<SiteRow>()
+    }
+    if (!site) return jsonErr(503, '暂无可用源站服务器')
+  } else {
+    const matchedSite = await env.DB.prepare(`SELECT * FROM sites WHERE path_prefix=? OR (public_host<>'' AND LOWER(public_host)=LOWER(?)) LIMIT 1`)
+      .bind(seg, url.hostname)
+      .first<SiteRow>()
+    if (!matchedSite) return null
+    site = matchedSite
+    if (site.path_prefix && pathname.startsWith(site.path_prefix)) {
+      strippedPath = pathname.slice(site.path_prefix.length) || '/'
+    }
+  }
+
+  if (site.enabled !== 1) {
+    return jsonErr(503, '站点已停用')
+  }
+
+  // Block offline downloads when enabled
+  if (site.block_download === 1 && strippedPath.toLowerCase().includes('/download')) {
+    return jsonErr(403, '该站点已禁止离线下载')
+  }
+
+  // 2. STRICT FAIL-CLOSED: Resolve bound edge node — NEVER direct-fetch origin from CF!
+  const clientToken = extractEmbyToken(req, url)
+  const clientTokenHash = clientToken ? await sha256Hex(clientToken) : ''
+  let lockedNodeId = site.edge_pinned_node_id
+  let upstreamToken = clientToken
+
+  if (shareUser && clientTokenHash) {
+    const sess = await env.DB.prepare(
+      'SELECT upstream_token_ciphertext, egress_node_id, last_seen_at FROM share_user_sessions WHERE token_hash=? AND share_user_id=?',
+    )
+      .bind(clientTokenHash, shareUser.id)
+      .first<{ upstream_token_ciphertext: string; egress_node_id: number; last_seen_at: string }>()
+    if (sess) {
+      if (sess.egress_node_id > 0 && lockedNodeId <= 0) lockedNodeId = sess.egress_node_id
+      if (sess.upstream_token_ciphertext) {
+        upstreamToken = await decryptSecret(sess.upstream_token_ciphertext, env.JWT_SECRET).catch(() => clientToken)
+      }
+      // Throttle last_seen_at D1 write to >= 5 min to preserve D1 free-tier quota!
+      const lastTs = Date.parse(sess.last_seen_at || '')
+      if (Number.isNaN(lastTs) || Date.now() - lastTs >= 5 * 60 * 1000) {
+        const updatePromise = env.DB.prepare('UPDATE share_user_sessions SET last_seen_at=? WHERE token_hash=?')
+          .bind(new Date().toISOString(), clientTokenHash)
+          .run()
+        if (ctx) ctx.waitUntil(updatePromise)
+        else await updatePromise
+      }
+    }
+  }
+
+  const edge =
+    lockedNodeId > 0
+      ? await getEdgeNodeWithToken(env, lockedNodeId).then(r => (r && r.online && r.token && r.publicURL ? r : null))
+      : await resolveForcedEdgeNode(env, 0, req)
+
+  if (!edge) {
+    return jsonErr(503, '当前绑定的从机离线或不可用，CF 主控已拦截请求（绝不回落 CF IP 直连源站）')
+  }
+
+  // Build upstream target URL
+  const originBase = new URL(site.target_url)
+  const targetUrl = new URL(strippedPath + url.search, originBase)
+
+  // 3. VIDEO PLAYBACK OFFLOAD: 307 Redirect with signed Go-compatible ticket directly to Edge VPS!
+  // Zero video bytes ever pass through Cloudflare Workers!
+  if ((req.method === 'GET' || req.method === 'HEAD') && isVideoPlaybackPath(strippedPath)) {
+    const outHeaders: Record<string, string> = {}
+    if (req.headers.get('User-Agent')) outHeaders['User-Agent'] = req.headers.get('User-Agent')!
+    if (upstreamToken) outHeaders['X-Emby-Token'] = upstreamToken
+    if (req.headers.get('X-Emby-Authorization')) {
+      let authHdr = req.headers.get('X-Emby-Authorization')!
+      if (clientToken && upstreamToken && clientToken !== upstreamToken) {
+        authHdr = authHdr.replaceAll(clientToken, upstreamToken)
+      }
+      outHeaders['X-Emby-Authorization'] = authHdr
+    }
+    if (clientToken && upstreamToken && clientToken !== upstreamToken) {
+      rewriteTokenHeaders(new Headers(), targetUrl, clientToken, upstreamToken)
+    }
+
+    const sealed = await sealEdgePlaybackTicket(edge.token, {
+      n: edge.node.id,
+      s: site.id,
+      u: shareUser?.id || 0,
+      th: clientTokenHash,
+      cip: clientIPFromRequest(req),
+      sp: shareUser?.speed_limit || site.speed_limit || 0,
+      t: targetUrl.toString(),
+      h: outHeaders,
+      fr: site.main_video_stream_mode !== 'direct',
+      exp: Math.floor(Date.now() / 1000) + 6 * 3600,
+      iat: Math.floor(Date.now() / 1000),
+    })
+    const redirectURL = `${edge.publicURL.replace(/\/+$/, '')}${EDGE_TICKET_PATH_PREFIX}${sealed}`
+    return new Response(null, {
+      status: 307,
+      headers: {
+        Location: redirectURL,
+        'Cache-Control': 'private, no-store',
+        'X-Yundu-Offload': edge.node.name,
+      },
+    })
+  }
+
+  // 4. Tagged public posters: check Cloudflare Edge Cache first (0 edge hops, 0 D1 reads!)
+  const cacheStorage = (globalThis as unknown as { caches?: { default?: Cache } }).caches?.default
+  const cacheableImage = req.method === 'GET' && isTaggedImagePath(url) && Boolean(cacheStorage)
+  if (cacheableImage && cacheStorage) {
+    const cacheKey = new Request(`https://yundu-cache.internal/site-${site.id}${strippedPath}?tag=${encodeURIComponent(url.searchParams.get('tag') || '')}`)
+    const cached = await cacheStorage.match(cacheKey)
+    if (cached) return cached
+  }
+
+  // 5. Share user login interception (/Users/AuthenticateByName) — swap to source account credentials!
+  let overrideBody: string | undefined
+  let isShareLogin = false
+  if (shareUser && req.method === 'POST' && strippedPath.toLowerCase().endsWith('/users/authenticatebyname')) {
+    const loginPayload = (await req.clone().json().catch(() => ({}))) as { Username?: string; Pw?: string }
+    const reqUser = String(loginPayload.Username || '').trim()
+    const reqPass = String(loginPayload.Pw || '')
+    if (reqUser.toLowerCase() !== shareUser.username.toLowerCase() || !(await verifySharePassword(reqPass, shareUser.password_hash))) {
+      return jsonErr(401, '分享账号用户名或密码错误')
+    }
+    const sourceAcc = await env.DB.prepare(
+      `SELECT username, password_ciphertext FROM site_accounts WHERE site_id=? AND password_ciphertext<>'' ORDER BY id ASC LIMIT 1`,
+    )
+      .bind(site.id)
+      .first<{ username: string; password_ciphertext: string }>()
+    if (!sourceAcc) {
+      return jsonErr(503, '该站点未配置可用的源站账号')
+    }
+    const sourcePass = await decryptSecret(sourceAcc.password_ciphertext, env.JWT_SECRET)
+    overrideBody = JSON.stringify({ Username: sourceAcc.username, Pw: sourcePass })
+    isShareLogin = true
+  }
+
+  // 6. Tunnel control-plane API request through bound Edge VPS (/_yundu/egress)
+  const forwardHeaders = new Headers()
+  req.headers.forEach((v, k) => {
+    if (!HOP_BY_HOP.has(k.toLowerCase())) forwardHeaders.set(k, v)
+  })
+  if (site.ua_mode === 'custom' && site.custom_user_agent) {
+    forwardHeaders.set('User-Agent', site.custom_user_agent)
+  }
+  if (clientToken && upstreamToken && clientToken !== upstreamToken) {
+    rewriteTokenHeaders(forwardHeaders, targetUrl, clientToken, upstreamToken)
+  }
+
+  const egressTicket = await sealEdgeEgressTicket(edge.token, {
+    n: edge.node.id,
+    t: targetUrl.toString(),
+    h: originBase.host,
+    exp: Math.floor(Date.now() / 1000) + 120,
+  })
+  forwardHeaders.set(EDGE_EGRESS_TICKET_HEADER, egressTicket)
+
+  const egressResp = await fetch(`${edge.publicURL.replace(/\/+$/, '')}${EDGE_EGRESS_PATH}`, {
+    method: req.method,
+    headers: forwardHeaders,
+    body: overrideBody !== undefined ? overrideBody : req.method === 'GET' || req.method === 'HEAD' ? undefined : req.body,
+    redirect: 'manual',
+  })
+
+  if (egressResp.headers.get(EDGE_EGRESS_MARKER_HEADER) !== '1' && egressResp.status === 404) {
+    return jsonErr(502, '从机版本过旧不支持全链路出口，请升级从机 Agent')
+  }
+
+  // Persist share session on successful login
+  if (isShareLogin && shareUser && egressResp.status === 200) {
+    const rawText = await egressResp.text()
+    try {
+      const parsed = JSON.parse(rawText) as { AccessToken?: string; User?: { Id?: string } }
+      if (parsed.AccessToken) {
+        const hash = await sha256Hex(parsed.AccessToken)
+        const cipher = await encryptSecret(parsed.AccessToken, env.JWT_SECRET)
+        const authHdr = req.headers.get('X-Emby-Authorization') || ''
+        const clientName = authHdr.match(/Client="?([^",]+)"?/i)?.[1] || 'Emby'
+        const deviceName = authHdr.match(/Device="?([^",]+)"?/i)?.[1] || 'Player'
+        const deviceId = authHdr.match(/DeviceId="?([^",]+)"?/i)?.[1] || ''
+        await env.DB.prepare(
+          `INSERT INTO share_user_sessions(token_hash, share_user_id, site_id, client_token_ciphertext, upstream_token_ciphertext, upstream_uid, egress_node_id, device_id, device_name, client, client_ip, client_region, last_seen_at)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(token_hash) DO UPDATE SET site_id=excluded.site_id, egress_node_id=excluded.egress_node_id, last_seen_at=excluded.last_seen_at`,
+        )
+          .bind(
+            hash,
+            shareUser.id,
+            site.id,
+            cipher,
+            cipher,
+            parsed.User?.Id || '',
+            edge.node.id,
+            deviceId,
+            deviceName,
+            clientName,
+            clientIPFromRequest(req),
+            clientRegionFromRequest(req),
+            new Date().toISOString(),
+          )
+          .run()
+      }
+    } catch {
+      /* pass through upstream body */
+    }
+    const respHeaders = new Headers(egressResp.headers)
+    respHeaders.delete(EDGE_EGRESS_MARKER_HEADER)
+    return new Response(rawText, { status: egressResp.status, headers: respHeaders })
+  }
+
+  const respHeaders = new Headers(egressResp.headers)
+  respHeaders.delete(EDGE_EGRESS_MARKER_HEADER)
+  const finalResp = new Response(egressResp.body, { status: egressResp.status, headers: respHeaders })
+
+  if (cacheableImage && cacheStorage && finalResp.status === 200) {
+    const cc = (finalResp.headers.get('Cache-Control') || '').toLowerCase()
+    if (cc.includes('public') || cc.includes('s-maxage') || cc.includes('max-age')) {
+      const toCache = finalResp.clone()
+      const cacheKey = new Request(`https://yundu-cache.internal/site-${site.id}${strippedPath}?tag=${encodeURIComponent(url.searchParams.get('tag') || '')}`)
+      const putPromise = cacheStorage.put(cacheKey, toCache)
+      if (ctx) ctx.waitUntil(putPromise)
+      else await putPromise
+    }
+  }
+  return finalResp
+}
+
+async function verifySharePassword(plain: string, stored: string): Promise<boolean> {
+  const { verifyPassword } = await import('./crypto.ts')
+  return verifyPassword(plain, stored)
+}

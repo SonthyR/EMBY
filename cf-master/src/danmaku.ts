@@ -1,0 +1,98 @@
+import { sealEdgeEgressTicket } from './crypto.ts'
+import { getEdgeNodeWithToken } from './edges.ts'
+import { jsonErr, jsonOK, normalizeTargetUrl, readJsonBody } from './http.ts'
+import { shareUserStatus } from './shares.ts'
+import type { Env, ShareUserRow } from './types.ts'
+import { EDGE_EGRESS_PATH, EDGE_EGRESS_TICKET_HEADER } from './types.ts'
+
+export async function handleDanmakuSources(req: Request, env: Env): Promise<Response> {
+  if (req.method === 'GET') {
+    const rows = await env.DB.prepare(
+      `SELECT d.*, COALESCE(e.name,'') AS egress_name, COALESCE(e.last_seen_at,'') AS egress_last_seen
+       FROM danmaku_sources d LEFT JOIN edge_nodes e ON e.id=d.egress_node_id ORDER BY d.sort_order ASC, d.id ASC`,
+    ).all<Record<string, unknown>>()
+    return jsonOK(
+      rows.results.map(r => ({
+        id: Number(r.id),
+        name: String(r.name),
+        upstream_url: String(r.upstream_url),
+        egress_node_id: Number(r.egress_node_id),
+        egress_name: String(r.egress_name || ''),
+        egress_online: Boolean(r.egress_last_seen),
+        enabled: Number(r.enabled) === 1,
+        sort_order: Number(r.sort_order || 0),
+        note: String(r.note || ''),
+      })),
+    )
+  }
+  if (req.method === 'POST') {
+    const body = await readJsonBody<Record<string, unknown>>(req)
+    const name = String(body.name || '').trim()
+    if (!name) return jsonErr(400, '请填写弹幕源名称')
+    const upstreamUrl = normalizeTargetUrl(String(body.upstream_url || ''))
+    const egressNodeId = Number(body.egress_node_id || 0)
+    if (egressNodeId <= 0) return jsonErr(400, 'CF 主控模式下弹幕源必须绑定指定从机出口（禁止直连 CF IP）')
+    const res = await env.DB.prepare(
+      'INSERT INTO danmaku_sources(name, upstream_url, egress_node_id, enabled, note) VALUES(?, ?, ?, ?, ?)',
+    )
+      .bind(name, upstreamUrl, egressNodeId, body.enabled === false ? 0 : 1, String(body.note || '').trim())
+      .run()
+    return jsonOK({ id: Number(res.meta?.last_row_id || 0), name, upstream_url: upstreamUrl, egress_node_id: egressNodeId, enabled: true }, 201)
+  }
+  return jsonErr(405, 'method not allowed')
+}
+
+export async function handleDanmakuSourceByID(req: Request, env: Env, id: number, action: string): Promise<Response> {
+  if (!action && req.method === 'DELETE') {
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM share_user_danmaku WHERE danmaku_source_id=?').bind(id),
+      env.DB.prepare('DELETE FROM danmaku_sources WHERE id=?').bind(id),
+    ])
+    return jsonOK({ deleted: true })
+  }
+  if (!action && req.method === 'PUT') {
+    const body = await readJsonBody<Record<string, unknown>>(req)
+    const egressNodeId = Number(body.egress_node_id || 0)
+    if (egressNodeId <= 0) return jsonErr(400, '弹幕源必须绑定从机出口')
+    await env.DB.prepare('UPDATE danmaku_sources SET name=?, upstream_url=?, egress_node_id=?, enabled=?, note=?, updated_at=CURRENT_TIMESTAMP WHERE id=?')
+      .bind(String(body.name || '').trim(), normalizeTargetUrl(String(body.upstream_url || '')), egressNodeId, body.enabled === false ? 0 : 1, String(body.note || '').trim(), id)
+      .run()
+    return jsonOK({ id, updated: true })
+  }
+  return jsonErr(404, 'not found')
+}
+
+// GET /dm/{token}/{sourceId}/... — Forced edge egress proxy for account-linked danmaku
+export async function handleDanmakuProxy(req: Request, env: Env): Promise<Response> {
+  const url = new URL(req.url)
+  const parts = url.pathname.replace(/^\/dm\//, '').split('/')
+  if (parts.length < 2) return jsonErr(404, 'not found')
+  const token = parts[0]
+  const sourceId = Number(parts[1])
+  if (!token || !sourceId) return jsonErr(404, 'not found')
+
+  const user = await env.DB.prepare('SELECT * FROM share_users WHERE danmaku_token=?').bind(token).first<ShareUserRow>()
+  if (!user || shareUserStatus(user) !== 'active') return jsonErr(403, '弹幕授权已失效')
+
+  const src = await env.DB.prepare('SELECT * FROM danmaku_sources WHERE id=? AND enabled=1')
+    .bind(sourceId)
+    .first<{ upstream_url: string; egress_node_id: number }>()
+  if (!src) return jsonErr(404, '弹幕源不存在')
+
+  const edge = await getEdgeNodeWithToken(env, src.egress_node_id)
+  if (!edge || !edge.online || !edge.token || !edge.publicURL) {
+    return jsonErr(503, '弹幕绑定的从机离线（已拦截，绝不回落 CF IP）')
+  }
+  const restPath = '/' + parts.slice(2).join('/')
+  const target = new URL(restPath + url.search, src.upstream_url)
+  const sealed = await sealEdgeEgressTicket(edge.token, {
+    n: edge.node.id,
+    t: target.toString(),
+    h: new URL(src.upstream_url).host,
+    exp: Math.floor(Date.now() / 1000) + 120,
+  })
+  return fetch(`${edge.publicURL.replace(/\/+$/, '')}${EDGE_EGRESS_PATH}`, {
+    method: req.method,
+    headers: { [EDGE_EGRESS_TICKET_HEADER]: sealed, Accept: req.headers.get('Accept') || '*/*' },
+  })
+}

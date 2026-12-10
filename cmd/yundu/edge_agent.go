@@ -36,14 +36,16 @@ const (
 )
 
 type edgeAgentConfig struct {
-	MasterURL      string
-	NodeID         int64
-	Token          string
-	BindAddr       string
-	Port           int
-	ReleaseBaseURL string
-	ReleaseClient  *http.Client
-	ExecutablePath string
+	MasterURL       string
+	NodeID          int64
+	Token           string
+	BindAddr        string
+	Port            int
+	HeartbeatIdle   time.Duration
+	HeartbeatActive time.Duration
+	ReleaseBaseURL  string
+	ReleaseClient   *http.Client
+	ExecutablePath  string
 }
 
 func firstNonEmptyEnv(keys ...string) string {
@@ -70,6 +72,16 @@ func runEdgeAgentCommand(args []string) error {
 	if v := firstNonEmptyEnv("YUNDU_AGENT_PORT", "AGENT_PORT"); v != "" {
 		if p, err := strconv.Atoi(v); err == nil {
 			cfg.Port = p
+		}
+	}
+	if v := firstNonEmptyEnv("YUNDU_HEARTBEAT_IDLE", "AGENT_HEARTBEAT_IDLE"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= time.Second {
+			cfg.HeartbeatIdle = d
+		}
+	}
+	if v := firstNonEmptyEnv("YUNDU_HEARTBEAT_ACTIVE", "AGENT_HEARTBEAT_ACTIVE"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= time.Second {
+			cfg.HeartbeatActive = d
 		}
 	}
 	for i := 0; i < len(args); i++ {
@@ -111,6 +123,26 @@ func runEdgeAgentCommand(args []string) error {
 				return errors.New("--bind requires an IP address")
 			}
 			cfg.BindAddr = strings.TrimSpace(args[i+1])
+			i++
+		case "--heartbeat-idle":
+			if i+1 >= len(args) {
+				return errors.New("--heartbeat-idle requires a duration (e.g. 300s)")
+			}
+			d, err := time.ParseDuration(strings.TrimSpace(args[i+1]))
+			if err != nil || d < time.Second || d > 30*time.Minute {
+				return errors.New("invalid --heartbeat-idle (1s–30m)")
+			}
+			cfg.HeartbeatIdle = d
+			i++
+		case "--heartbeat-active":
+			if i+1 >= len(args) {
+				return errors.New("--heartbeat-active requires a duration (e.g. 60s)")
+			}
+			d, err := time.ParseDuration(strings.TrimSpace(args[i+1]))
+			if err != nil || d < time.Second || d > 10*time.Minute {
+				return errors.New("invalid --heartbeat-active (1s–10m)")
+			}
+			cfg.HeartbeatActive = d
 			i++
 		default:
 			return fmt.Errorf("unknown agent flag: %s", args[i])
@@ -333,6 +365,15 @@ type edgeAgent struct {
 	dynamicResolver       dynamicIPResolver
 	dynamicDial           dynamicDialContextFunc
 	dynamicInterfaceAddrs dynamicInterfaceAddrsFunc
+
+	heartbeatMu     sync.RWMutex
+	heartbeatIdle   time.Duration
+	heartbeatActive time.Duration
+
+	localKAMu      sync.Mutex
+	localKARuns    map[int64]*edgeLocalKeepAliveRun
+	localKAPlayDur time.Duration
+	localKAProgInt time.Duration
 }
 
 var errEdgeDynamicTargetDenied = errors.New("dynamic target denied by edge policy")
@@ -409,6 +450,9 @@ func newEdgeAgent(cfg edgeAgentConfig) *edgeAgent {
 		speedtestNotifyCh:   make(chan struct{}, 1),
 		directBudgets:     make(map[string]directStreamBudget),
 		restartCh:         make(chan struct{}),
+		heartbeatIdle:     cfg.HeartbeatIdle,
+		heartbeatActive:   cfg.HeartbeatActive,
+		localKARuns:       make(map[int64]*edgeLocalKeepAliveRun),
 	}
 	agent.lastWindowAt.Store(time.Now().UnixNano())
 	agent.nodeEnabled.Store(true)
@@ -519,35 +563,91 @@ func (a *edgeAgent) triggerFlush() {
 	}
 }
 
+func (a *edgeAgent) effectiveHeartbeatIntervals() (idle, active time.Duration) {
+	a.heartbeatMu.RLock()
+	idle, active = a.heartbeatIdle, a.heartbeatActive
+	a.heartbeatMu.RUnlock()
+	if idle <= 0 {
+		idle = edgeAgentHeartbeatInterval
+	}
+	if active <= 0 {
+		active = edgeAgentHeartbeatInterval
+	}
+	if active > idle {
+		active = idle
+	}
+	return idle, active
+}
+
+func (a *edgeAgent) updateHeartbeatIntervals(idleSec, activeSec int) {
+	if idleSec <= 0 && activeSec <= 0 {
+		return
+	}
+	a.heartbeatMu.Lock()
+	if idleSec >= 5 && idleSec <= 1800 {
+		a.heartbeatIdle = time.Duration(idleSec) * time.Second
+	}
+	if activeSec >= 5 && activeSec <= 600 {
+		a.heartbeatActive = time.Duration(activeSec) * time.Second
+	}
+	a.heartbeatMu.Unlock()
+}
+
+func (a *edgeAgent) nextHeartbeatInterval() time.Duration {
+	idle, active := a.effectiveHeartbeatIntervals()
+	if a.activeStreams.Load() > 0 {
+		return active
+	}
+	return idle
+}
+
 func (a *edgeAgent) heartbeatLoop(ctx context.Context) {
 	backoff := time.Second
-	ticker := time.NewTicker(edgeAgentHeartbeatInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(a.nextHeartbeatInterval())
+	defer timer.Stop()
 	lastFlush := time.Now()
+	resetTimer := func(d time.Duration) {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(d)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			if err := a.sendHeartbeat(ctx); err != nil {
 				log.Printf("edge agent heartbeat failed: %v", err)
 				if backoff < 30*time.Second {
 					backoff *= 2
 				}
+				resetTimer(max(backoff, a.nextHeartbeatInterval()))
 			} else {
 				backoff = time.Second
 				lastFlush = time.Now()
+				resetTimer(a.nextHeartbeatInterval())
 			}
 		case <-a.flushCh:
-			if time.Since(lastFlush) < time.Second {
+			idle, active := a.effectiveHeartbeatIntervals()
+			minGap := time.Second
+			if idle > 30*time.Second {
+				minGap = min(active, 30*time.Second)
+			}
+			if time.Since(lastFlush) < minGap {
 				continue
 			}
 			if err := a.sendHeartbeat(ctx); err == nil {
 				lastFlush = time.Now()
+				resetTimer(a.nextHeartbeatInterval())
 			}
 		case <-a.speedtestNotifyCh:
 			if err := a.sendHeartbeat(ctx); err == nil {
 				lastFlush = time.Now()
+				resetTimer(a.nextHeartbeatInterval())
 			}
 		}
 	}
@@ -922,6 +1022,7 @@ func (a *edgeAgent) sendHeartbeat(ctx context.Context) error {
 		}
 	}
 	a.ackSpeedtestProgress(stProgress, reply.AckSpeedtestID)
+	a.updateHeartbeatIntervals(reply.HeartbeatIdleSec, reply.HeartbeatActiveSec)
 	a.setProbeTargets(reply.ProbeTargets)
 	a.ispProbeMu.Lock()
 	if claim := resp.Header.Get(edgeAgentProbeClaimHeader); len(claim) == hex.EncodedLen(sha256.Size) && a.ispProbeClaim == probeClaim {
@@ -1294,6 +1395,10 @@ func (a *edgeAgent) handler() http.Handler {
 			a.handleEgressRequest(w, r)
 			return
 		}
+		if r.URL.Path == edgeCtrlPath {
+			a.handleCtrlRequest(w, r)
+			return
+		}
 		if r.URL.Path == edgeOrderDrainPath {
 			a.handleOrderPlaybackDrain(w, r)
 			return
@@ -1328,6 +1433,7 @@ func (a *edgeAgent) handler() http.Handler {
 			writeShareJSONError(w, http.StatusUnauthorized, "播放链接已失效")
 			return
 		}
+		a.preemptLocalKeepAlive(ticket.SiteID, ticket.TargetURL)
 		if blocked, reason := a.isRequestBlocked(ticket); blocked {
 			writeShareJSONError(w, http.StatusUnauthorized, reason)
 			return
@@ -1794,6 +1900,10 @@ func (a *edgeAgent) handleEgressRequest(w http.ResponseWriter, r *http.Request) 
 		w.Header().Set(edgeEgressMarkerHeader, "1")
 		writeShareJSONError(w, http.StatusBadRequest, "无效的回源地址")
 		return
+	}
+	lowerPath := strings.ToLower(targetURL.Path)
+	if isPlaybackRequest(targetURL.Path) || strings.Contains(lowerPath, "/sessions/playing") || strings.Contains(lowerPath, "/playbackinfo") {
+		a.preemptLocalKeepAlive(0, ticket.TargetURL)
 	}
 	if ticket.DynamicGuard != nil {
 		if (r.Method != http.MethodGet && r.Method != http.MethodHead) || hasUpgradeIntent(r) || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {

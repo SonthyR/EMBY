@@ -1,5 +1,16 @@
 # 更新记录
 
+## v1.11.0
+
+- **新增 Cloudflare Workers 主控版（`cf-master/`，强制同源单 IP 从机架构）**：
+  - 支持将云渡主控完整部署至 **Cloudflare Workers + D1 + Static Assets**（复用现有 Vue 3 前端，首次访问自动建表免手动迁移），主控彻底脱离单台 VPS 依赖。
+  - **强制同源单 IP（`edge_full`）与零视频流量过 CF**：主控架构层面禁止直接回源，控制面 API 统一经 AES-256-GCM 加密隧道走绑定从机 `/_yundu/egress`（从机离线严格 Fail-Closed 返回 `503`），视频流通过 `307` 签名票据直跳从机 `/_yundu/p/` 或直连网盘，零视频字节过 CF；弹幕源同样强制绑定从机出口。
+  - **专为 CF 免费额度优化（留出 94%+ 冗余）**：基于 CF 原生 `request.cf.asn` 直接识别电信/联通/移动与海外代理（免 IP2Region）；从机心跳默认自适应 **空闲 5 分钟 / 播放 60 秒**；会话活跃时间戳与流量批量聚合写库；Telegram 机器人改 **Webhook 零轮询模式**；提供 [cf-master/README.md](cf-master/README.md) 含 CF SaaS 优选域名（双域名/单域名）完整配置教程与零依赖内存 D1 测试套件。
+- **Go 从机 Agent 增强（`meridian agent`，向下完全兼容 Go 主控）**：
+  - 新增 `--heartbeat-idle` / `--heartbeat-active` 与服务端动态下发自适应低频心跳间隔（连 Go 主控默认仍保持 5s，连 CF 主控自动切换 300s/60s）。
+  - 新增 AES-256-GCM 签名推送控制接口 `POST /_yundu/ctrl`，支持主控毫秒级主动下发 `ping`、三网探测、远程升级、启停、踢会话及保活任务，无需等待下一次心跳。
+  - 新增**从机端本地执行 10 分钟真实拉流保活**与 **0ms 真人播放本地抢占中断**（跨域名 302 自动剥离 Emby 认证头，中断时干净上报 `Stopped` + `Logout` 并回调主控）。
+
 ## v1.10.0
 
 - **源站账号固定周期自动保活（默认真实 10 分钟拉流播放）**：

@@ -3202,6 +3202,8 @@ type agentHeartbeatResponse struct {
 	TLSCertPEM               string               `json:"tls_cert_pem,omitempty"`
 	TLSKeyPEM                string               `json:"tls_key_pem,omitempty"`
 	CertFingerprint          string               `json:"cert_fingerprint,omitempty"`
+	HeartbeatIdleSec         int                  `json:"heartbeat_idle_sec,omitempty"`
+	HeartbeatActiveSec       int                  `json:"heartbeat_active_sec,omitempty"`
 }
 
 func (a *App) masterTLSPEMForHost(hostname string) (certPEM, keyPEM, fingerprint string, ok bool) {

@@ -82,6 +82,10 @@ jobs:
       - name: Test Docker entrypoint
         run: bash tests/docker_entrypoint_test.sh
 
+      - name: Test CF Master (D1 mock)
+        working-directory: cf-master
+        run: node --experimental-strip-types --test tests/crypto.test.ts tests/master.test.ts
+
       - name: Build
         run: |
           if [[ "$GITHUB_REF" == refs/heads/beta ]]; then

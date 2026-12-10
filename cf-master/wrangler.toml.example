@@ -1,0 +1,31 @@
+name = "yundu-cf-master"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+# Serve the pre-built Yundu Vue 3 Web UI directly from the same Worker!
+[assets]
+directory = "../web/static/app"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/dm/*", "/app/*", "/legacy/*"]
+
+# D1 SQLite database (tables are created automatically on first request).
+# Run `wrangler d1 create yundu-cf` and replace database_id below.
+[[d1_databases]]
+binding = "DB"
+database_name = "yundu-cf"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Low-overhead Cron: checks due site keep-alive tasks every 30 minutes (48 runs/day)
+# and dispatches real 10-minute streaming jobs to the bound Go edge agents.
+[triggers]
+crons = ["*/30 * * * *"]
+
+[vars]
+APP_VERSION = "v1.11.0"
+EDGE_HEARTBEAT_IDLE_SEC = "300"
+EDGE_HEARTBEAT_ACTIVE_SEC = "60"
+
+# Configure secrets via `wrangler secret put`:
+#   wrangler secret put JWT_SECRET
+#   wrangler secret put SETUP_TOKEN        (optional, required on first admin setup if set)
+#   wrangler secret put TG_WEBHOOK_SECRET  (optional, recommended for Telegram Webhook verification)

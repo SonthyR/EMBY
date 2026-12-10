@@ -1,0 +1,62 @@
+name: Deploy CF Master
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker_name:
+        description: 'Cloudflare Worker 名称'
+        required: false
+        default: 'yundu-cf-master'
+      public_url:
+        description: '主控对外访问地址（可选，如 https://emby.example.com）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.16.0
+
+      - name: Run CF Master tests
+        working-directory: cf-master
+        run: node --experimental-strip-types --test tests/crypto.test.ts tests/master.test.ts
+
+      - name: Verify required Cloudflare secrets
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_D1_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+        run: |
+          if [ -z "$CF_TOKEN" ] || [ -z "$CF_D1_ID" ]; then
+            echo "Missing required secrets: CLOUDFLARE_API_TOKEN and CLOUDFLARE_D1_DATABASE_ID"
+            exit 1
+          fi
+
+      - name: Generate wrangler.toml and deploy
+        working-directory: cf-master
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+          WORKER_NAME: ${{ inputs.worker_name }}
+          PUBLIC_URL: ${{ inputs.public_url }}
+        run: |
+          if ! printf '%s' "$WORKER_NAME" | grep -Eq '^[a-z0-9][a-z0-9-]{0,62}$'; then
+            echo "Invalid worker_name: must match ^[a-z0-9][a-z0-9-]{0,62}$"
+            exit 1
+          fi
+          cp wrangler.toml.example wrangler.toml
+          sed -i "s/^name = .*/name = \"${WORKER_NAME}\"/" wrangler.toml
+          sed -i "s/REPLACE_WITH_YOUR_D1_DATABASE_ID/${CLOUDFLARE_D1_DATABASE_ID}/g" wrangler.toml
+          if [ -n "$PUBLIC_URL" ]; then
+            printf '\nPUBLIC_URL = "%s"\n' "$(printf '%s' "$PUBLIC_URL" | tr -d '"\r\n')" >> wrangler.toml
+          fi
+          npx --yes wrangler@4 deploy
