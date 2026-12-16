@@ -172,7 +172,7 @@ curl -fsSL https://raw.githubusercontent.com/SonthyR/EMBY/master/uninstall-agent
 
 ## 从源码构建
 
-需要 Go `1.26.11+` 与 Node.js `22+`（如需修改前端 UI）：
+需要 Go `1.26.12+` 与 Node.js `22+`（如需修改前端 UI）：
 
 ```bash
 # 如修改了 ui/ 前端代码，先构建内嵌静态资源
