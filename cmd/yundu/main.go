@@ -35,7 +35,7 @@ const (
 var startTime = time.Now()
 
 // appVersion is overridable at build time via -ldflags "-X main.appVersion=vX.Y.Z".
-var appVersion = "v1.11.0"
+var appVersion = "v1.12.0"
 
 func main() {
 	if handled, err := runCommandLine(os.Args[1:], os.Stdin, os.Stdout); handled {
@@ -297,6 +297,8 @@ func main() {
 	mux.HandleFunc("/api/redeem-codes", cors(app.authMiddleware(app.handleRedeemCodes)))
 	mux.HandleFunc("/api/redeem-codes/", cors(app.authMiddleware(app.handleRedeemCodeByID)))
 	mux.HandleFunc("/api/client-filter", cors(app.authMiddleware(app.handleClientFilter)))
+	mux.HandleFunc("/api/client-branding", cors(app.authMiddleware(app.handleClientBranding)))
+	mux.HandleFunc("/api/client-branding/", cors(app.authMiddleware(app.handleClientBranding)))
 	mux.HandleFunc("/api/share-alerts", cors(app.authMiddleware(app.handleShareAlerts)))
 	mux.HandleFunc("/api/redeem/register", cors(app.csrfMiddleware(app.handleRedeemRegister)))
 	mux.HandleFunc("/api/master-node", cors(app.authMiddleware(app.handleMasterNode)))

@@ -2238,12 +2238,24 @@ func (c *shareLoginCapture) finish(pending *shareLoginPending) {
 			writeShareJSONError(c.target, http.StatusServiceUnavailable, "登录状态保存失败，请稍后重试")
 			return
 		}
+		rewrittenBody := decodedBody
+		bodyRewritten := false
 		if pending.virtualServerID != "" {
-			if rewritten := rewriteShareLoginResponseServerID(decodedBody, pending.virtualServerID); len(rewritten) > 0 {
-				bodyBytes = rewritten
-				c.headers.Del("Content-Encoding")
-				c.headers.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
+			if updated := rewriteShareLoginResponseServerID(rewrittenBody, pending.virtualServerID); !bytes.Equal(updated, rewrittenBody) {
+				rewrittenBody = updated
+				bodyRewritten = true
 			}
+		}
+		if pending.rt != nil && pending.rt.pm != nil && pending.rt.pm.clientBranding != nil {
+			if updated, changed := pending.rt.pm.clientBranding.rewriteLoginJSON(rewrittenBody, true); changed {
+				rewrittenBody = updated
+				bodyRewritten = true
+			}
+		}
+		if bodyRewritten {
+			bodyBytes = rewrittenBody
+			c.headers.Del("Content-Encoding")
+			c.headers.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
 		}
 	}
 	c.copyHeadersToTarget()

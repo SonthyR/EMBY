@@ -1,4 +1,5 @@
 import { getAdminClaims, handleAccount, handleAuthCheck, handleLogin, handleLogout, handleSetup } from './auth.ts'
+import { handleClientBranding } from './branding.ts'
 import {
   handleDashboard,
   handleDashboardAnalytics,
@@ -88,6 +89,9 @@ export async function handleRequest(req: WorkerRequest, env: Env, ctx?: Executio
         await setKvConfig(env.DB, 'client_filter', body)
         return jsonOK(body)
       }
+    }
+    if (pathname === '/api/client-branding' || pathname.startsWith('/api/client-branding/')) {
+      return handleClientBranding(req, env, pathname.slice('/api/client-branding'.length))
     }
     if (pathname === '/api/share-alerts') {
       if (req.method === 'GET') return jsonOK(await getKvConfig(env.DB, 'share_alerts', { enabled: true, expiry_days: 3, quota_warning_pct: 80 }))

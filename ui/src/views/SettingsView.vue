@@ -10,6 +10,7 @@ import EdgeAutoHttpsSettings from '@/components/settings/EdgeAutoHttpsSettings.v
 import TelegramSettings from '@/components/settings/TelegramSettings.vue'
 import UpdateSettings from '@/components/settings/UpdateSettings.vue'
 import ClientFilterSettings from '@/components/settings/ClientFilterSettings.vue'
+import ClientBrandingSettings from '@/components/settings/ClientBrandingSettings.vue'
 import { api, sitesApi } from '@/api'
 import { confirm } from '@/stores/confirm'
 import { errorMessage, toast } from '@/stores/toast'
@@ -17,6 +18,7 @@ import { errorMessage, toast } from '@/stores/toast'
 type Settings = Record<string, any>
 const SECTIONS = [
   { key: 'general', label: '流量与时间' },
+  { key: 'branding', label: '客户端名称与图标' },
   { key: 'client-filter', label: '客户端限制' },
   { key: 'logs', label: '请求日志' },
   { key: 'backup', label: '备份与恢复' },
@@ -264,6 +266,7 @@ async function doRestore() {
           </section>
         </template>
 
+        <ClientBrandingSettings v-if="section === 'branding'" />
         <ClientFilterSettings v-if="section === 'client-filter'" />
         <TlsSettings v-if="section === 'tls'" />
         <EdgeAutoHttpsSettings v-if="section === 'edge-https'" />

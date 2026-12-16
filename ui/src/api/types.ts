@@ -474,6 +474,17 @@ export interface ClientFilterConfig {
   whitelist_presets?: string[]
 }
 
+export type ClientBrandingScope = 'share' | 'all'
+
+export interface ClientBrandingConfig {
+  server_name: string
+  scope: ClientBrandingScope
+  override_user_avatar: boolean
+  has_icon: boolean
+  icon_hash: string
+  icon_content_type: string
+}
+
 export interface ShareAlertSettings {
   enabled: boolean
   expiry_days: number

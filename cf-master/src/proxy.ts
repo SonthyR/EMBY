@@ -1,3 +1,4 @@
+import { loadClientBranding, rewriteBrandingJsonText, shouldRewriteBrandingMetadata, tryServeBrandingIcon } from './branding.ts'
 import { decryptSecret, encryptSecret, sealEdgeEgressTicket, sealEdgePlaybackTicket, sha256Hex } from './crypto.ts'
 import { getEdgeNodeWithToken, resolveForcedEdgeNode } from './edges.ts'
 import { clientIPFromRequest, clientRegionFromRequest, jsonErr } from './http.ts'
@@ -118,6 +119,12 @@ export async function tryHandleEmbyProxy(
   if (site.block_download === 1 && strippedPath.toLowerCase().includes('/download')) {
     return jsonErr(403, '该站点已禁止离线下载')
   }
+
+  // Client branding: serve unified brand icon / user avatar directly from CF Worker (0 edge hops!)
+  const branding = await loadClientBranding(env.DB)
+  const isShareScoped = Boolean(shareUser)
+  const brandedIconResp = tryServeBrandingIcon(req, url, strippedPath, branding, isShareScoped)
+  if (brandedIconResp) return brandedIconResp
 
   // 2. STRICT FAIL-CLOSED: Resolve bound edge node — NEVER direct-fetch origin from CF!
   const clientToken = extractEmbyToken(req, url)
@@ -245,6 +252,10 @@ export async function tryHandleEmbyProxy(
   if (clientToken && upstreamToken && clientToken !== upstreamToken) {
     rewriteTokenHeaders(forwardHeaders, targetUrl, clientToken, upstreamToken)
   }
+  const wantBrandingMetadata = shouldRewriteBrandingMetadata(strippedPath, branding, isShareScoped)
+  if (wantBrandingMetadata) {
+    forwardHeaders.set('Accept-Encoding', 'identity')
+  }
 
   const egressTicket = await sealEdgeEgressTicket(edge.token, {
     n: edge.node.id,
@@ -304,11 +315,25 @@ export async function tryHandleEmbyProxy(
     }
     const respHeaders = new Headers(egressResp.headers)
     respHeaders.delete(EDGE_EGRESS_MARKER_HEADER)
-    return new Response(rawText, { status: egressResp.status, headers: respHeaders })
+    const loginRewritten = rewriteBrandingJsonText(rawText, strippedPath, branding, true)
+    if (loginRewritten.changed) {
+      respHeaders.delete('Content-Encoding')
+      respHeaders.delete('Content-Length')
+    }
+    return new Response(loginRewritten.text, { status: egressResp.status, headers: respHeaders })
   }
 
   const respHeaders = new Headers(egressResp.headers)
   respHeaders.delete(EDGE_EGRESS_MARKER_HEADER)
+  if (wantBrandingMetadata && egressResp.status === 200 && (respHeaders.get('Content-Type') || '').toLowerCase().includes('json')) {
+    const rawText = await egressResp.text()
+    const rewritten = rewriteBrandingJsonText(rawText, strippedPath, branding, isShareScoped)
+    if (rewritten.changed) {
+      respHeaders.delete('Content-Encoding')
+      respHeaders.delete('Content-Length')
+    }
+    return new Response(rewritten.text, { status: egressResp.status, headers: respHeaders })
+  }
   const finalResp = new Response(egressResp.body, { status: egressResp.status, headers: respHeaders })
 
   if (cacheableImage && cacheStorage && finalResp.status === 200) {

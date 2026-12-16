@@ -1,6 +1,8 @@
 import { api } from './client'
 import type {
   AuthCheck,
+  ClientBrandingConfig,
+  ClientBrandingScope,
   ClientFilterConfig,
   DanmakuSource,
   DanmakuSourceInput,
@@ -448,6 +450,25 @@ export const redeemApi = {
 export const clientFilterApi = {
   get: () => api.get<ClientFilterConfig>('/api/client-filter'),
   update: (mode: string, rules: string[]) => api.put<ClientFilterConfig>('/api/client-filter', { mode, rules }),
+}
+
+export const clientBrandingApi = {
+  get: () => api.get<ClientBrandingConfig>('/api/client-branding'),
+  update: (input: { server_name: string; scope: ClientBrandingScope; override_user_avatar: boolean }) =>
+    api.put<ClientBrandingConfig>('/api/client-branding', input),
+  iconUrl: (hash?: string) => `/api/client-branding/icon${hash ? `?v=${encodeURIComponent(hash)}` : ''}`,
+  async uploadIcon(blob: Blob): Promise<ClientBrandingConfig> {
+    const res = await fetch('/api/client-branding/icon', {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': blob.type || 'image/png' },
+      body: blob,
+    })
+    const data = await res.json().catch(() => null)
+    if (!res.ok) throw new Error(data?.error || '上传图标失败')
+    return data
+  },
+  deleteIcon: () => api.del<ClientBrandingConfig>('/api/client-branding/icon'),
 }
 
 export const shareAlertsApi = {

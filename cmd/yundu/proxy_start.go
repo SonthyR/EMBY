@@ -249,11 +249,17 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				}
 			}
 			if proxyReq.In.URL != nil {
-				if _, isPersonalRoute := shareRouteUserFromContext(proxyReq.In.Context()); isPersonalRoute {
+				_, isPersonalRoute := shareRouteUserFromContext(proxyReq.In.Context())
+				edgeReq := edgeRequestContextFrom(proxyReq.In.Context())
+				isShareScoped := isPersonalRoute || edgeReq.shareUser != nil || proxyReq.In.Context().Value(shareLoginCaptureKey{}) != nil
+				if isPersonalRoute {
 					if isEmbySystemInfoPath(proxyReq.In.URL.Path) || isEmbyUserIdentityPath(proxyReq.In.URL.Path) || isEmbyUserViewsPath(proxyReq.In.URL.Path) {
 						proxyReq.Out.Header.Set("Accept-Encoding", "identity")
 					}
-				} else if isEmbyUserViewsPath(proxyReq.In.URL.Path) && edgeRequestContextFrom(proxyReq.In.Context()).shareUser != nil {
+				} else if isEmbyUserViewsPath(proxyReq.In.URL.Path) && edgeReq.shareUser != nil {
+					proxyReq.Out.Header.Set("Accept-Encoding", "identity")
+				}
+				if pm.clientBranding != nil && pm.clientBranding.shouldForceIdentityEncoding(proxyReq.In.URL.Path, isShareScoped) {
 					proxyReq.Out.Header.Set("Accept-Encoding", "identity")
 				}
 			}
@@ -292,6 +298,17 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				}
 				if edgeCtx.shareUser != nil {
 					if err := pm.shares.injectInPlayerProfileViewResponse(resp, target.Path, edgeCtx.shareUser, edgeCtx.shareTokenHash, site, edgeCtx.clientIP, virtualServerID); err != nil {
+						return err
+					}
+				}
+			}
+			if resp.Request != nil && pm.clientBranding != nil {
+				_, isPersonalRoute := shareRouteUserFromContext(resp.Request.Context())
+				edgeCtx := edgeRequestContextFrom(resp.Request.Context())
+				hasShareLoginCapture := resp.Request.Context().Value(shareLoginCaptureKey{}) != nil
+				isShareScoped := isPersonalRoute || edgeCtx.shareUser != nil || hasShareLoginCapture
+				if !hasShareLoginCapture || resp.Request.URL == nil || !isBrandingLoginPath(stripUpstreamBasePath(resp.Request.URL.Path, target.Path)) {
+					if err := pm.clientBranding.rewriteResponse(resp, target.Path, isShareScoped); err != nil {
 						return err
 					}
 				}
@@ -501,6 +518,12 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				}
 			}
 			if pm.shares.handleInPlayerProfileCardRequest(w, r, site, shareUser, shareSessionHash, requestLogEntry.ClientIP, profileVirtualServerID) {
+				return
+			}
+		}
+		if pm.clientBranding != nil {
+			_, isPersonalRoute := shareRouteUserFromContext(r.Context())
+			if pm.clientBranding.tryServeIcon(w, r, isPersonalRoute || shareUser != nil || shareLogin != nil) {
 				return
 			}
 		}

@@ -233,3 +233,146 @@ test('End-to-end CF Master: auto-init D1, forced edge_full, 307 offload, low-fre
     globalThis.fetch = origFetch
   }
 })
+
+test('CF Master client branding: API, share vs all scope, icon intercept & 115 direct offload', async () => {
+  const env = makeEnv()
+  const setup = await reqJson(env, 'POST', '/api/auth/setup', { username: 'admin', password: 'password123' })
+  assert.equal(setup.status, 200)
+  const cookie = (setup.resp.headers.get('Set-Cookie') || '').split(';')[0]
+  const authHdr = { Cookie: cookie }
+
+  // Create online edge node
+  const edgeRes = await reqJson(env, 'POST', '/api/edge-nodes', { name: 'JP-Edge', public_host: 'jp.edge.example', public_port: 18443, tls_mode: 'https' }, authHdr)
+  assert.equal(edgeRes.status, 201)
+  const edgeId = Number(edgeRes.data.id)
+  const edgeToken = String(edgeRes.data.install_command || '').match(/--token\s+([a-f0-9]+)/)?.[1] || ''
+  assert.ok(edgeToken.length > 0)
+  const hb = await reqJson(
+    env,
+    'POST',
+    '/api/agent/heartbeat',
+    { version: 'v1.12.0', active_streams: 0, tls_active: true },
+    { Authorization: `Bearer ${edgeToken}`, 'X-Yundu-Node-ID': String(edgeId) },
+  )
+  assert.equal(hb.status, 200)
+
+  // Create 115 direct site & source account & share user
+  const siteRes = await reqJson(
+    env,
+    'POST',
+    '/api/sites',
+    { name: 'Rose115', target_url: 'https://origin.emby.test', path_prefix: '/rose', main_video_stream_mode: 'direct', edge_pinned_node_id: edgeId, enabled: true },
+    authHdr,
+  )
+  assert.equal(siteRes.status, 201)
+  const siteId = Number(siteRes.data.id)
+  await reqJson(env, 'POST', `/api/sites/${siteId}/accounts`, { account_name: 'Src1', username: 'orig', password: 'pw' }, authHdr)
+  const shareCreate = await reqJson(
+    env,
+    'POST',
+    '/api/share-users',
+    { username: 'alice', password: 'userpass1', route_prefix: '/alice', enabled: true, all_sites: true },
+    authHdr,
+  )
+  assert.equal(shareCreate.status, 201)
+
+  // 1. Default branding config
+  const defRes = await reqJson(env, 'GET', '/api/client-branding', undefined, authHdr)
+  assert.equal(defRes.status, 200)
+  assert.equal(defRes.data.scope, 'share')
+  assert.equal(defRes.data.has_icon, false)
+
+  // 2. Upload minimal valid PNG icon
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+  const upResp = await handleRequest(
+    new Request('https://master.example.com/api/client-branding/icon', {
+      method: 'PUT',
+      headers: { ...authHdr, 'Content-Type': 'image/png' },
+      body: pngBytes,
+    }) as WorkerRequest,
+    env,
+  )
+  assert.equal(upResp.status, 200)
+  const upJson = (await upResp.json()) as { has_icon: boolean; icon_hash: string; icon_content_type: string }
+  assert.equal(upJson.has_icon, true)
+  assert.equal(upJson.icon_content_type, 'image/png')
+  assert.ok(upJson.icon_hash.length > 0)
+
+  // 3. Configure branding: scope="share", server_name="云渡CF影院", override_user_avatar=true
+  const putRes = await reqJson(
+    env,
+    'PUT',
+    '/api/client-branding',
+    { server_name: '云渡CF影院', scope: 'share', override_user_avatar: true },
+    authHdr,
+  )
+  assert.equal(putRes.status, 200)
+  assert.equal(putRes.data.server_name, '云渡CF影院')
+
+  // Mock fetch to emulate edge /_yundu/egress
+  const origFetch = globalThis.fetch
+  let egressCalls = 0
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (u.includes('/_yundu/egress')) {
+      egressCalls++
+      return new Response(
+        JSON.stringify({
+          ServerName: 'Origin115Name',
+          AccessToken: 'tok-from-origin',
+          User: { Id: 'u-1', Name: 'orig' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json', 'X-Yundu-Edge-Egress': '1' } },
+      )
+    }
+    throw new Error(`unexpected fetch: ${u}`)
+  }) as typeof fetch
+
+  try {
+    // Share route /alice/favicon.ico served directly by CF Worker (0 edge hops!)
+    const shareFav = await handleRequest(new Request('https://master.example.com/alice/favicon.ico') as WorkerRequest, env)
+    assert.equal(shareFav.status, 200)
+    assert.equal(shareFav.headers.get('Content-Type'), 'image/png')
+    assert.equal(egressCalls, 0)
+
+    // Share route /alice/emby/System/Info/Public rewrites ServerName
+    const shareInfo = await handleRequest(new Request('https://master.example.com/alice/emby/System/Info/Public') as WorkerRequest, env)
+    assert.equal(shareInfo.status, 200)
+    const shareInfoJson = (await shareInfo.json()) as { ServerName: string }
+    assert.equal(shareInfoJson.ServerName, '云渡CF影院')
+
+    // Share route login injects PrimaryImageTag + rewrites ServerName
+    const shareLogin = await handleRequest(
+      new Request('https://master.example.com/alice/emby/Users/AuthenticateByName', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ Username: 'alice', Pw: 'userpass1' }),
+      }) as WorkerRequest,
+      env,
+    )
+    assert.equal(shareLogin.status, 200)
+    const shareLoginJson = (await shareLogin.json()) as { ServerName: string; User: { PrimaryImageTag: string } }
+    assert.equal(shareLoginJson.ServerName, '云渡CF影院')
+    assert.equal(shareLoginJson.User.PrimaryImageTag, upJson.icon_hash)
+
+    // Direct site /rose/emby/System/Info/Public in "share" scope keeps Origin115Name
+    const directInfoShare = await handleRequest(new Request('https://master.example.com/rose/emby/System/Info/Public') as WorkerRequest, env)
+    assert.equal(((await directInfoShare.json()) as { ServerName: string }).ServerName, 'Origin115Name')
+
+    // Switch scope to "all" -> direct site /rose also gets rewritten name & custom avatar
+    await reqJson(env, 'PUT', '/api/client-branding', { server_name: '云渡全站', scope: 'all', override_user_avatar: true }, authHdr)
+    const directInfoAll = await handleRequest(new Request('https://master.example.com/rose/emby/System/Info/Public') as WorkerRequest, env)
+    assert.equal(((await directInfoAll.json()) as { ServerName: string }).ServerName, '云渡全站')
+
+    const directAvatar = await handleRequest(new Request('https://master.example.com/rose/emby/Users/u-1/Images/Primary') as WorkerRequest, env)
+    assert.equal(directAvatar.status, 200)
+    assert.equal(directAvatar.headers.get('Content-Type'), 'image/png')
+
+    // 115 video playback on /alice still 307-offloads directly to Edge VPS
+    const playResp = await handleRequest(new Request('https://master.example.com/alice/emby/Videos/99/stream.mkv') as WorkerRequest, env)
+    assert.equal(playResp.status, 307)
+    assert.ok(playResp.headers.get('Location')?.startsWith('https://jp.edge.example:18443/_yundu/p/'))
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})

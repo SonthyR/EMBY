@@ -101,6 +101,7 @@ type ProxyManager struct {
 	shares                  *shareUserRuntime
 	edges                   *edgeNodeRuntime
 	clientFilter            *clientFilterRuntime
+	clientBranding          *clientBrandingRuntime
 	keepAlive               *siteKeepAliveManager
 }
 
@@ -301,6 +302,7 @@ func NewProxyManager(db *DB, upstreamHeaderKey []byte) *ProxyManager {
 	if db != nil {
 		pm.shares = newShareUserRuntime(db, pm)
 		pm.clientFilter = newClientFilterRuntime(db)
+		pm.clientBranding = newClientBrandingRuntime(db)
 	}
 	return pm
 }
