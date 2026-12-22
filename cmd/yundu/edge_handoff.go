@@ -546,7 +546,11 @@ func (rt *shareUserRuntime) maybeHandoffEdgeFull(
 		entry.clientIP = clientIP
 		return rt.recordEdgeOrderState(tokenHash, entry)
 	}
-	if entry.edgeOrderRecovery != 0 || (eval.reorderPending && eval.currentRoutable && eval.currentAllowed) {
+	if entry.edgeOrderRecovery == 0 && !eval.reorderPending && eval.balancePromotePending &&
+		!entry.lastHandoffAt.IsZero() && time.Since(entry.lastHandoffAt) < shareHandoffCooldown {
+		return 0, ""
+	}
+	if entry.edgeOrderRecovery != 0 || ((eval.reorderPending || eval.balancePromotePending) && eval.currentRoutable && eval.currentAllowed) {
 		return rt.handoffEdgeBalanceOrder(ctx, inst, r, tokenHash, clientIP, entry, eval, wasWatching)
 	}
 	if !eval.shouldHandoff {

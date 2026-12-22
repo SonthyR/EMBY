@@ -1342,6 +1342,16 @@ type balanceCandidate struct {
 }
 
 // pickBalanceCandidateLocked selects a node in Waterfall + Ordered Overflow order:
+func balanceCandidateLoad(c balanceCandidate, watchingCounts map[int64]int, hasShareCounts bool) int {
+	if hasShareCounts && len(watchingCounts) > 0 {
+		return watchingCounts[c.nodeID]
+	}
+	if hasShareCounts && watchingCounts[c.nodeID] > 0 {
+		return watchingCounts[c.nodeID]
+	}
+	return c.fallbackStreams
+}
+
 //  1. Sticky: if the watching device session already has an assigned node that is
 //     still in candidates, keep it on that node.
 //  2. Phase 1 (Waterfall fill): scan candidates #1 -> #N in drag-sort order and pick
@@ -1367,13 +1377,7 @@ func pickBalanceCandidateLocked(
 		}
 	}
 	loadFor := func(c balanceCandidate) int {
-		if hasShareCounts && len(watchingCounts) > 0 {
-			return watchingCounts[c.nodeID]
-		}
-		if hasShareCounts && watchingCounts[c.nodeID] > 0 {
-			return watchingCounts[c.nodeID]
-		}
-		return c.fallbackStreams
+		return balanceCandidateLoad(c, watchingCounts, hasShareCounts)
 	}
 	// Phase 1: fill each node in drag-sort order up to its cap.
 	for i := range candidates {
@@ -1587,15 +1591,41 @@ func (rt *edgeNodeRuntime) selectEgressDecision(clientIP string, _ bool) (edgeRo
 }
 
 type edgeHandoffEval struct {
-	clientISPGroup  string
-	strategy        string
-	currentRoutable bool
-	currentAllowed  bool
-	targetDecision  edgeRouteDecision
-	targetLockedID  int64
-	shouldHandoff   bool
-	reason          string
-	reorderPending  bool
+	clientISPGroup        string
+	strategy              string
+	currentRoutable       bool
+	currentAllowed        bool
+	targetDecision        edgeRouteDecision
+	targetLockedID        int64
+	shouldHandoff         bool
+	reason                string
+	reorderPending        bool
+	balancePromotePending bool
+}
+
+func (rt *edgeNodeRuntime) balanceNodeHasSpareCapacityLocked(ruleNodeID int64, watchingCounts map[int64]int, hasShareCounts bool) bool {
+	var cand balanceCandidate
+	if ruleNodeID == 0 {
+		if rt.masterQuotaExceededLocked() {
+			return false
+		}
+		cand = balanceCandidate{
+			nodeID:            0,
+			maxBalanceStreams: rt.master.maxBalanceStreams,
+			fallbackStreams:   watchingCounts[0],
+		}
+	} else {
+		node := rt.nodes[ruleNodeID]
+		if node == nil {
+			return false
+		}
+		cand = balanceCandidate{
+			nodeID:            node.id,
+			maxBalanceStreams: node.maxBalanceStreams,
+			fallbackStreams:   node.activeStreams,
+		}
+	}
+	return balanceCandidateLoad(cand, watchingCounts, hasShareCounts) < normalizeMaxBalanceStreams(cand.maxBalanceStreams)
 }
 
 // evaluateEdgeFullHandoff determines whether an idle edge_full session should
@@ -1636,9 +1666,11 @@ func (rt *edgeNodeRuntime) evaluateEdgeFullHandoff(clientIP string, currentNodeI
 	if ruleNodeID < 0 {
 		ruleNodeID = 0
 	}
-	for _, rule := range rt.routes[group] {
+	currentRank := -1
+	for i, rule := range rt.routes[group] {
 		if rule.NodeID == ruleNodeID && rule.Enabled && rule.isScheduledActiveAt(now) {
 			eval.currentAllowed = true
+			currentRank = i
 			break
 		}
 	}
@@ -1675,8 +1707,30 @@ func (rt *edgeNodeRuntime) evaluateEdgeFullHandoff(clientIP string, currentNodeI
 		eval.reason = "higher_priority_node"
 		return eval
 	}
-	// In balance/auto strategy within the same ISP group, stay pinned to the
-	// current routable & enabled node to avoid thrashing on every request.
+	// In balance strategy within the same ISP group, promote an idle session
+	// back up to a strictly higher-ranked active node (e.g. a scheduled node
+	// that just entered its active window, or an upstream node that recovered
+	// or freed a slot) whenever that higher node actually has spare stream
+	// capacity below its configured balance cap.
+	if eval.strategy == ispStrategyBalance && currentRank >= 0 {
+		targetRuleNodeID := eval.targetLockedID
+		if targetRuleNodeID < 0 {
+			targetRuleNodeID = 0
+		}
+		targetRank := -1
+		for i, rule := range rt.routes[group] {
+			if rule.NodeID == targetRuleNodeID && rule.Enabled && rule.isScheduledActiveAt(now) {
+				targetRank = i
+				break
+			}
+		}
+		if targetRank >= 0 && targetRank < currentRank && rt.balanceNodeHasSpareCapacityLocked(targetRuleNodeID, watchingCounts, hasShareCounts) {
+			eval.shouldHandoff = true
+			eval.balancePromotePending = true
+			eval.reason = "balance_higher_node_available"
+			return eval
+		}
+	}
 	return eval
 }
 
