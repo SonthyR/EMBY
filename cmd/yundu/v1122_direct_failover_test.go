@@ -16,11 +16,6 @@ func TestDirectSiteControlPlaneUsesFailoverLinesWhilePreservingDirectVideo(t *te
 
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		primaryHits.Add(1)
-		if r.URL.Path == "/emby/Videos/42/stream.mkv" {
-			w.Header().Set("Location", "https://cdn.115.example/direct/video42.mkv")
-			w.WriteHeader(http.StatusFound)
-			return
-		}
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = io.WriteString(w, `{"error":"primary overloaded"}`)
 	}))
@@ -28,6 +23,11 @@ func TestDirectSiteControlPlaneUsesFailoverLinesWhilePreservingDirectVideo(t *te
 
 	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		backupHits.Add(1)
+		if r.URL.Path == "/emby/Videos/42/stream.mkv" {
+			w.Header().Set("Location", "https://cdn.115.example/direct/video42.mkv")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ServerName":"BackupCF","Path":"`+r.URL.Path+`"}`)
 	}))

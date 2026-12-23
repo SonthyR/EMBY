@@ -560,6 +560,13 @@ func TestV192ShareLoginOversizedAbortsUpstreamImmediatelyAndTimeoutReturns504(t 
 					if err != nil {
 						return
 					}
+					// Pace writes lightly so Linux loopback's multi-MiB kernel TCP buffer
+					// cannot absorb >8 MiB under -race before the proxy's 1 MiB close RST arrives.
+					select {
+					case <-r.Context().Done():
+						return
+					case <-time.After(time.Millisecond):
+					}
 				}
 			case "slow-body":
 				_, _ = w.Write([]byte(`{"AccessToken":"tok-slow-timeout-2"`))

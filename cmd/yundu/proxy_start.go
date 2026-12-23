@@ -201,6 +201,13 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			} else {
 				upstream = upstreamTargetForRequest(proxyReq.In, target, playbackTarget)
 			}
+			if site.MainVideoStreamMode == mainVideoStreamModeDirect && isMainVideoStreamRequest(proxyReq.In) &&
+				inst.failoverState != nil && len(failoverTargets) > 1 && !isRedirectMode &&
+				upstreamTargetKey(upstream) == upstreamTargetKey(target) && len(configuredHeaders.values) == 0 {
+				if preferred := inst.failoverState.preferredTarget(failoverTargets, time.Now()); preferred != nil {
+					upstream = preferred
+				}
+			}
 			if tracker := backendAddressTrackerFromContext(proxyReq.Out.Context()); tracker != nil {
 				tracker.SetURL(upstream)
 			}
@@ -668,6 +675,12 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			directUpstream := target
 			if !isRedirectMode {
 				directUpstream = upstreamTargetForRequest(r, target, playbackTarget)
+			}
+			if inst.failoverState != nil && len(failoverTargets) > 1 && !isRedirectMode &&
+				upstreamTargetKey(directUpstream) == upstreamTargetKey(target) && len(configuredHeaders.values) == 0 {
+				if preferred := inst.failoverState.preferredTarget(failoverTargets, time.Now()); preferred != nil {
+					directUpstream = preferred
+				}
 			}
 			directTarget := mainVideoDirectTarget(r, directUpstream)
 			if tracker := backendAddressTrackerFromContext(r.Context()); tracker != nil {
