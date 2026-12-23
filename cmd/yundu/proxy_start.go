@@ -159,7 +159,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 	// each use an isolated TCP connection instead of sharing one HTTP/2 window.
 	proxyTransport.ForceAttemptHTTP2 = false
 	proxyTransport.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
-	proxyTransport.ResponseHeaderTimeout = 30 * time.Second
+	proxyTransport.ResponseHeaderTimeout = 45 * time.Second
 	proxyTransport.MaxIdleConnsPerHost = 64
 	proxyTransport.ReadBufferSize = 128 << 10
 	proxyTransport.WriteBufferSize = 128 << 10
@@ -220,7 +220,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			// playback reads and replayable PlaybackInfo requests. Separate playback
 			// targets, direct video, redirects and WebSockets keep their own routes.
 			if len(failoverTargets) > 1 && upstreamTargetKey(upstream) == upstreamTargetKey(target) &&
-				!isRedirectMode && site.MainVideoStreamMode != mainVideoStreamModeDirect && len(configuredHeaders.values) == 0 {
+				!isRedirectMode && !(site.MainVideoStreamMode == mainVideoStreamModeDirect && isMainVideoStreamRequest(proxyReq.In)) && len(configuredHeaders.values) == 0 {
 				proxyReq.Out = withFailoverRequestPlan(proxyReq.Out, &originalURL, failoverTargets, target, redirectPolicy.limits.MaxBodyBytes)
 			}
 			if source := dynamicStructuredRequestIdentity(proxyReq.In); source != "" {

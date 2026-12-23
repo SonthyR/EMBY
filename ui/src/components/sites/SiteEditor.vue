@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Plus, Trash2, Zap, ChevronDown, ClipboardPaste, Upload, RefreshCw, Image as ImageIcon } from '@lucide/vue'
+import { Plus, Trash2, Zap, ChevronDown, ClipboardPaste, Upload, RefreshCw, Image as ImageIcon, ArrowUpToLine } from '@lucide/vue'
 import UiDrawer from '@/components/ui/UiDrawer.vue'
 import UiButton from '@/components/ui/UiButton.vue'
 import UiField from '@/components/ui/UiField.vue'
@@ -16,7 +16,7 @@ const emit = defineEmits<{ close: []; saved: [] }>()
 type Line = { name: string; url: string; enabled: boolean; test?: string }
 type Header = { name: string; value: string; configured: boolean }
 interface EditorState {
-  name: string; target: string; lines: Line[]; ingress: string; pathPrefix: string; routePrefix: string; publicHost: string; port: string | number
+  name: string; target: string; primaryLineName: string; lines: Line[]; ingress: string; pathPrefix: string; routePrefix: string; publicHost: string; port: string | number
   routing: string; edgeRoutingMode: 'global' | 'master' | 'edge_full'; edgePinnedNodeId: number; profile: string; rules: { type: string; value: string }[]; playbackURL: string; streamHosts: string[]
   ua: string; customUA: string; customClient: string; customVersion: string; clientIP: string; headers: Header[]
   cache: boolean; cacheHours: string | number; cacheMB: string | number; cacheRules: string; quotaGB: string | number; speed: string | number
@@ -26,6 +26,7 @@ interface EditorState {
 const cfg = ref<EditorState>({
   name: '',
   target: '',
+  primaryLineName: '主线路',
   lines: [] as Line[],
   ingress: 'path',
   pathPrefix: '',
@@ -93,6 +94,7 @@ watch(
     Object.assign(cfg.value, {
       name: s.name || '',
       target: s.target_url || '',
+      primaryLineName: s.primary_line_name || '主线路',
       lines: (Array.isArray(s.failover_lines) ? s.failover_lines : []).map((l: any) => ({ name: l.name || '', url: l.url || '', enabled: l.enabled !== false })),
       ingress: mode === 'unset' || mode === 'both' ? (mode === 'both' ? 'host' : 'path') : mode,
       pathPrefix: s.path_prefix || '',
@@ -370,6 +372,37 @@ async function applyPaste() {
   }
 }
 
+function promoteLineToPrimary(index: number) {
+  const line = cfg.value.lines[index]
+  if (!line) return
+  const nextURL = line.url.trim()
+  if (!nextURL) {
+    toast.error('请先填写该备用线路地址')
+    return
+  }
+  const prevTarget = cfg.value.target.trim()
+  const prevPrimaryName = cfg.value.primaryLineName.trim() || '主线路'
+  const prevPrimaryTest = primaryTest.value
+  const promotedName = line.name.trim() || `线路${index + 2}`
+  const promotedTest = line.test || ''
+
+  cfg.value.target = nextURL
+  cfg.value.primaryLineName = promotedName
+  primaryTest.value = promotedTest
+
+  if (prevTarget) {
+    cfg.value.lines.splice(index, 1, {
+      name: prevPrimaryName,
+      url: prevTarget,
+      enabled: true,
+      test: prevPrimaryTest || undefined,
+    })
+  } else {
+    cfg.value.lines.splice(index, 1)
+  }
+  toast.success(`已将「${promotedName}」设为主线路，点击保存后生效`)
+}
+
 function fail(message: string) {
   toast.error(message)
   return null
@@ -422,7 +455,7 @@ function buildPayload(): Record<string, unknown> | null {
   return {
     name,
     target_url: target,
-    primary_line_name: (props.site as any)?.primary_line_name || '主线路',
+    primary_line_name: cfg.value.primaryLineName.trim() || '主线路',
     failover_lines: lines,
     failover_targets: lines.filter(l => l.enabled).map(l => l.url),
     playback_target_url: cfg.value.routing === 'manual' ? cfg.value.playbackURL.trim() : '',
@@ -531,7 +564,8 @@ async function save() {
           </div>
         </UiField>
         <UiField label="回源地址" for="se-target" :help="primaryTest || '源站的 Emby 地址，例如 https://emby.example.com:443'">
-          <div class="with-btn">
+          <div class="with-btn primary-line">
+            <input v-model="cfg.primaryLineName" class="input name" aria-label="主线路名称" placeholder="主线路" />
             <input id="se-target" v-model="cfg.target" class="input mono" placeholder="https://" spellcheck="false" autocapitalize="none" />
             <UiButton :loading="testing === 'primary'" @click="testPrimary"><Zap />测试</UiButton>
           </div>
@@ -542,8 +576,9 @@ async function save() {
             <input v-model="line.name" class="input name" :placeholder="`线路${i + 2}`" />
             <input v-model="line.url" class="input mono" placeholder="https://" spellcheck="false" autocapitalize="none" />
             <input v-model="line.enabled" type="checkbox" :aria-label="`启用线路 ${i + 2}`" title="启用" />
-            <UiButton variant="ghost" size="sm" icon aria-label="测试" @click="testLine(line)"><Zap /></UiButton>
-            <UiButton variant="ghost" size="sm" icon aria-label="删除" @click="cfg.lines.splice(i, 1)"><Trash2 /></UiButton>
+            <UiButton variant="ghost" size="sm" icon aria-label="设为主线路" title="设为主线路" :disabled="!line.url.trim()" @click="promoteLineToPrimary(i)"><ArrowUpToLine /></UiButton>
+            <UiButton variant="ghost" size="sm" icon aria-label="测试" title="测试" @click="testLine(line)"><Zap /></UiButton>
+            <UiButton variant="ghost" size="sm" icon aria-label="删除" title="删除" @click="cfg.lines.splice(i, 1)"><Trash2 /></UiButton>
             <small v-if="line.test" class="faint test">{{ line.test }}</small>
           </div>
           <UiButton size="sm" variant="ghost" @click="cfg.lines.push({ name: '', url: '', enabled: true })"><Plus />添加备用线路</UiButton>
@@ -745,7 +780,8 @@ legend + * { clear: both; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .with-btn { display: flex; gap: 6px; }
-.with-btn .input { flex: 1; }
+.with-btn .input { flex: 1; min-width: 0; }
+.with-btn.primary-line .name { flex: 0 0 96px; }
 .sub { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
 .sub .label { font-size: 13px; font-weight: 500; color: var(--text-2); }
 .line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%; }
@@ -776,5 +812,5 @@ legend + * { clear: both; }
 .icon-meta { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .icon-badge { font-size: 12px; color: var(--text-2); }
 .icon-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-@media (max-width: 560px) { .grid, .grid.three { grid-template-columns: minmax(0, 1fr); } .line .name { flex-basis: 100%; } }
+@media (max-width: 560px) { .grid, .grid.three { grid-template-columns: minmax(0, 1fr); } .line .name, .with-btn.primary-line .name { flex-basis: 100%; } .with-btn.primary-line { flex-wrap: wrap; } }
 </style>

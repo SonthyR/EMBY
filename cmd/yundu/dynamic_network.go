@@ -590,7 +590,7 @@ func newDynamicTransportWithDialerTimeout(target *url.URL, pinnedIPs []net.IP, d
 		MaxIdleConnsPerHost:   -1,
 		MaxConnsPerHost:       1,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: 45 * time.Second,
 		ExpectContinueTimeout: time.Second,
 	}
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {

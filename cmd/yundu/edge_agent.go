@@ -403,7 +403,7 @@ func newEdgeAgent(cfg edgeAgentConfig) *edgeAgent {
 	upstreamTransport.ForceAttemptHTTP2 = false
 	upstreamTransport.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
 	upstreamTransport.DisableCompression = true
-	upstreamTransport.ResponseHeaderTimeout = 30 * time.Second
+	upstreamTransport.ResponseHeaderTimeout = 45 * time.Second
 	upstreamTransport.MaxIdleConnsPerHost = 64
 	upstreamTransport.IdleConnTimeout = 90 * time.Second
 	upstreamTransport.ReadBufferSize = 128 << 10
