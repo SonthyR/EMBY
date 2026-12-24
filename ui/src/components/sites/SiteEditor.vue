@@ -21,6 +21,7 @@ interface EditorState {
   ua: string; customUA: string; customClient: string; customVersion: string; clientIP: string; headers: Header[]
   cache: boolean; cacheHours: string | number; cacheMB: string | number; cacheRules: string; quotaGB: string | number; speed: string | number
   maxConcurrentStreams: string | number; blockDownload: boolean; directRedirectCacheOn: boolean; directRedirectCacheSec: string | number
+  homeMetadataCacheOn: boolean; homeMetadataCacheSec: string | number
   extremeAck: boolean; extremeName: string
 }
 const cfg = ref<EditorState>({
@@ -56,6 +57,8 @@ const cfg = ref<EditorState>({
   blockDownload: false,
   directRedirectCacheOn: false,
   directRedirectCacheSec: 60 as string | number,
+  homeMetadataCacheOn: false,
+  homeMetadataCacheSec: 180 as string | number,
   extremeAck: false,
   extremeName: '',
 })
@@ -124,6 +127,8 @@ watch(
       blockDownload: !!s.block_download,
       directRedirectCacheOn: Number(s.direct_redirect_cache_sec) > 0,
       directRedirectCacheSec: Number(s.direct_redirect_cache_sec) > 0 ? Number(s.direct_redirect_cache_sec) : 60,
+      homeMetadataCacheOn: Number(s.home_metadata_cache_sec) > 0,
+      homeMetadataCacheSec: Number(s.home_metadata_cache_sec) > 0 ? Number(s.home_metadata_cache_sec) : 180,
       extremeAck: false,
       extremeName: '',
     })
@@ -450,6 +455,13 @@ function buildPayload(): Record<string, unknown> | null {
       return fail('302 直链缓存时长需为 10–300 秒的整数')
     }
   }
+  let homeMetadataCacheSec = 0
+  if (cfg.value.homeMetadataCacheOn) {
+    homeMetadataCacheSec = Number(String(cfg.value.homeMetadataCacheSec).trim() || 180)
+    if (!Number.isInteger(homeMetadataCacheSec) || homeMetadataCacheSec < 30 || homeMetadataCacheSec > 600) {
+      return fail('首页列表短缓存时长需为 30–600 秒的整数')
+    }
+  }
   const hours = Math.min(720, Math.max(1, Number(cfg.value.cacheHours) || 24))
   const mb = Math.min(20480, Math.max(1, Number(cfg.value.cacheMB) || 512))
   return {
@@ -484,6 +496,7 @@ function buildPayload(): Record<string, unknown> | null {
     max_concurrent_streams: maxConcurrentStreams,
     block_download: cfg.value.blockDownload,
     direct_redirect_cache_sec: directRedirectCacheSec,
+    home_metadata_cache_sec: homeMetadataCacheSec,
   }
 }
 
@@ -761,6 +774,14 @@ async function save() {
             <UiField label="容量上限" for="se-cm" help="MB"><input id="se-cm" v-model="cfg.cacheMB" class="input num" type="number" min="1" max="20480" /></UiField>
           </div>
           <UiField v-if="cfg.cache" label="额外规则" for="se-cr" help="每行一个路径前缀，可留空。"><textarea id="se-cr" v-model="cfg.cacheRules" class="textarea mono" rows="3" /></UiField>
+          <UiSwitch
+            v-model="cfg.homeMetadataCacheOn"
+            label="首页列表短缓存（Views / Latest）"
+            description="纯内存 LRU 缓存在站点的媒体库与最新入库只读列表（全局硬上限 16 MB、不落盘、不后台轮询）；适合 115 等大库服在切服或返回首页时秒开，绝不缓存继续观看进度与播放接口。"
+          />
+          <UiField v-if="cfg.homeMetadataCacheOn" label="首页列表缓存时长" for="se-meta-cache-sec" help="30–600 秒，推荐 180 秒（3 分钟）">
+            <input id="se-meta-cache-sec" v-model="cfg.homeMetadataCacheSec" class="input num" type="number" min="30" max="600" placeholder="180" />
+          </UiField>
         </fieldset>
       </template>
       <button type="submit" hidden />

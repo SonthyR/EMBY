@@ -893,6 +893,7 @@ type siteImportRecord struct {
 	MaxConcurrentStreams       int                 `json:"max_concurrent_streams"`
 	BlockDownload              bool                `json:"block_download"`
 	DirectRedirectCacheSec     int                 `json:"direct_redirect_cache_sec"`
+	HomeMetadataCacheSec       int                 `json:"home_metadata_cache_sec"`
 	Enabled                    bool                `json:"enabled"`
 	Accounts                   []SiteAccountInput  `json:"accounts"`
 }
@@ -943,7 +944,7 @@ func (a *App) siteDataRecords(options ...siteExportOptions) ([]siteImportRecord,
 			AssetCacheEnabled: site.AssetCacheEnabled, AssetCacheTTLSec: site.AssetCacheTTLSec,
 			AssetCacheMaxBytes: site.AssetCacheMaxBytes, AssetCacheRules: site.AssetCacheRules,
 			TrafficQuota: site.TrafficQuota, SpeedLimit: site.SpeedLimit,
-			MaxConcurrentStreams: site.MaxConcurrentStreams, BlockDownload: site.BlockDownload, DirectRedirectCacheSec: site.DirectRedirectCacheSec,
+			MaxConcurrentStreams: site.MaxConcurrentStreams, BlockDownload: site.BlockDownload, DirectRedirectCacheSec: site.DirectRedirectCacheSec, HomeMetadataCacheSec: site.HomeMetadataCacheSec,
 			Enabled: site.Enabled, Accounts: plain,
 		})
 	}

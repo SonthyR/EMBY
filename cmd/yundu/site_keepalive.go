@@ -25,6 +25,15 @@ const (
 	keepAliveModeStream = "stream"
 	keepAliveModeLogin  = "login"
 
+	keepAliveClientProfileAuto      = "auto"
+	keepAliveClientProfileInfuse    = "infuse"
+	keepAliveClientProfileHills     = "hills"
+	keepAliveClientProfileSenPlayer = "senplayer"
+	keepAliveClientProfileYamby     = "yamby"
+	keepAliveClientProfileClient    = "client"
+	keepAliveClientProfileWeb       = "web"
+	keepAliveClientProfileCustom    = "custom"
+
 	keepAliveDefaultIntervalDays = 7
 	keepAliveMinIntervalDays     = 1
 	keepAliveMaxIntervalDays     = 60
@@ -56,6 +65,11 @@ CREATE TABLE IF NOT EXISTS site_keepalive_settings (
 	interval_days INTEGER NOT NULL DEFAULT 7,
 	play_minutes INTEGER NOT NULL DEFAULT 10,
 	max_rate_kbps INTEGER NOT NULL DEFAULT 512,
+	client_profile TEXT NOT NULL DEFAULT 'auto',
+	custom_user_agent TEXT NOT NULL DEFAULT '',
+	custom_client TEXT NOT NULL DEFAULT '',
+	custom_device TEXT NOT NULL DEFAULT '',
+	custom_version TEXT NOT NULL DEFAULT '',
 	next_run_at TEXT NOT NULL DEFAULT '',
 	last_run_at TEXT NOT NULL DEFAULT '',
 	last_status TEXT NOT NULL DEFAULT '',
@@ -78,29 +92,58 @@ CREATE INDEX IF NOT EXISTS idx_site_keepalive_accounts_site ON site_keepalive_ac
 `
 
 func ensureSiteKeepAliveSchema(ctx context.Context, conn *sql.Conn) error {
-	_, err := conn.ExecContext(ctx, siteKeepAliveSchemaSQL)
-	return err
+	if _, err := conn.ExecContext(ctx, siteKeepAliveSchemaSQL); err != nil {
+		return err
+	}
+	for _, m := range []struct{ col, ddl string }{
+		{"client_profile", "ALTER TABLE site_keepalive_settings ADD COLUMN client_profile TEXT NOT NULL DEFAULT 'auto'"},
+		{"custom_user_agent", "ALTER TABLE site_keepalive_settings ADD COLUMN custom_user_agent TEXT NOT NULL DEFAULT ''"},
+		{"custom_client", "ALTER TABLE site_keepalive_settings ADD COLUMN custom_client TEXT NOT NULL DEFAULT ''"},
+		{"custom_device", "ALTER TABLE site_keepalive_settings ADD COLUMN custom_device TEXT NOT NULL DEFAULT ''"},
+		{"custom_version", "ALTER TABLE site_keepalive_settings ADD COLUMN custom_version TEXT NOT NULL DEFAULT ''"},
+	} {
+		var exists int
+		if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('site_keepalive_settings') WHERE name=?", m.col).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			if _, err := conn.ExecContext(ctx, m.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type SiteKeepAliveConfig struct {
-	SiteID      int64  `json:"site_id"`
-	Enabled     bool   `json:"enabled"`
-	Mode        string `json:"mode"`
-	IntervalDay int    `json:"interval_days"`
-	PlayMinutes int    `json:"play_minutes"`
-	MaxRateKBps int    `json:"max_rate_kbps"`
-	NextRunAt   string `json:"next_run_at"`
-	LastRunAt   string `json:"last_run_at"`
-	LastStatus  string `json:"last_status"`
-	LastMessage string `json:"last_message"`
+	SiteID          int64  `json:"site_id"`
+	Enabled         bool   `json:"enabled"`
+	Mode            string `json:"mode"`
+	IntervalDay     int    `json:"interval_days"`
+	PlayMinutes     int    `json:"play_minutes"`
+	MaxRateKBps     int    `json:"max_rate_kbps"`
+	ClientProfile   string `json:"client_profile"`
+	CustomUserAgent string `json:"custom_user_agent"`
+	CustomClient    string `json:"custom_client"`
+	CustomDevice    string `json:"custom_device"`
+	CustomVersion   string `json:"custom_version"`
+	NextRunAt       string `json:"next_run_at"`
+	LastRunAt       string `json:"last_run_at"`
+	LastStatus      string `json:"last_status"`
+	LastMessage     string `json:"last_message"`
 }
 
 type SiteKeepAliveInput struct {
-	Enabled     *bool  `json:"enabled"`
-	Mode        string `json:"mode"`
-	IntervalDay *int   `json:"interval_days"`
-	PlayMinutes *int   `json:"play_minutes"`
-	MaxRateKBps *int   `json:"max_rate_kbps"`
+	Enabled         *bool   `json:"enabled"`
+	Mode            string  `json:"mode"`
+	IntervalDay     *int    `json:"interval_days"`
+	PlayMinutes     *int    `json:"play_minutes"`
+	MaxRateKBps     *int    `json:"max_rate_kbps"`
+	ClientProfile   *string `json:"client_profile"`
+	CustomUserAgent *string `json:"custom_user_agent"`
+	CustomClient    *string `json:"custom_client"`
+	CustomDevice    *string `json:"custom_device"`
+	CustomVersion   *string `json:"custom_version"`
 }
 
 type SiteKeepAliveAccountStatus struct {
@@ -121,6 +164,7 @@ type SiteKeepAliveStatus struct {
 	SiteKeepAliveConfig
 	SiteName       string                       `json:"site_name"`
 	SiteEnabled    bool                         `json:"site_enabled"`
+	ResolvedClient string                       `json:"resolved_client,omitempty"`
 	Running        bool                         `json:"running"`
 	RunningAccount string                       `json:"running_account,omitempty"`
 	RunningSince   string                       `json:"running_since,omitempty"`
@@ -130,13 +174,345 @@ type SiteKeepAliveStatus struct {
 
 func defaultSiteKeepAliveConfig(siteID int64) SiteKeepAliveConfig {
 	return SiteKeepAliveConfig{
-		SiteID:      siteID,
-		Enabled:     false,
-		Mode:        keepAliveModeStream,
-		IntervalDay: keepAliveDefaultIntervalDays,
-		PlayMinutes: keepAliveDefaultPlayMinutes,
-		MaxRateKBps: keepAliveDefaultMaxRateKBps,
+		SiteID:        siteID,
+		Enabled:       false,
+		Mode:          keepAliveModeStream,
+		IntervalDay:   keepAliveDefaultIntervalDays,
+		PlayMinutes:   keepAliveDefaultPlayMinutes,
+		MaxRateKBps:   keepAliveDefaultMaxRateKBps,
+		ClientProfile: keepAliveClientProfileAuto,
 	}
+}
+
+func normalizeKeepAliveClientProfile(profile string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "", keepAliveClientProfileAuto:
+		return keepAliveClientProfileAuto, nil
+	case keepAliveClientProfileInfuse:
+		return keepAliveClientProfileInfuse, nil
+	case keepAliveClientProfileHills:
+		return keepAliveClientProfileHills, nil
+	case keepAliveClientProfileSenPlayer:
+		return keepAliveClientProfileSenPlayer, nil
+	case keepAliveClientProfileYamby:
+		return keepAliveClientProfileYamby, nil
+	case keepAliveClientProfileClient:
+		return keepAliveClientProfileClient, nil
+	case keepAliveClientProfileWeb:
+		return keepAliveClientProfileWeb, nil
+	case keepAliveClientProfileCustom:
+		return keepAliveClientProfileCustom, nil
+	default:
+		return "", errors.New("保活模拟客户端不支持所选类型")
+	}
+}
+
+type keepAliveClientIdentity struct {
+	UserAgent           string
+	Client              string
+	Device              string
+	Version             string
+	SourceLabel         string
+	RespectSiteUAPolicy bool
+}
+
+func presetKeepAliveClientIdentity(profile string) keepAliveClientIdentity {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case keepAliveClientProfileHills:
+		return keepAliveClientIdentity{
+			UserAgent:   "Hills/1.7.3",
+			Client:      "Hills",
+			Device:      "Windows",
+			Version:     "1.7.3",
+			SourceLabel: "Hills / Windows",
+		}
+	case keepAliveClientProfileSenPlayer:
+		return keepAliveClientIdentity{
+			UserAgent:   "SenPlayer/5.0",
+			Client:      "SenPlayer",
+			Device:      "iOS",
+			Version:     "5.0",
+			SourceLabel: "SenPlayer / iOS",
+		}
+	case keepAliveClientProfileYamby:
+		return keepAliveClientIdentity{
+			UserAgent:   "Yamby/1.9.0",
+			Client:      "Yamby",
+			Device:      "Android",
+			Version:     "1.9.0",
+			SourceLabel: "Yamby / Android",
+		}
+	case keepAliveClientProfileClient:
+		return keepAliveClientIdentity{
+			UserAgent:   "Emby/4.8.10",
+			Client:      "Emby",
+			Device:      "Linux",
+			Version:     "4.8.10",
+			SourceLabel: "Emby / Linux",
+		}
+	case keepAliveClientProfileWeb:
+		return keepAliveClientIdentity{
+			UserAgent:   defaultShareHandoffUserAgent,
+			Client:      defaultUpstreamEmbyClient,
+			Device:      defaultUpstreamEmbyDevice,
+			Version:     defaultUpstreamEmbyClientVersion,
+			SourceLabel: "Emby Web / Chrome",
+		}
+	default:
+		return keepAliveClientIdentity{
+			UserAgent:   "Infuse-Direct/7.7",
+			Client:      "Infuse",
+			Device:      "Apple TV",
+			Version:     "7.7",
+			SourceLabel: "Infuse / Apple TV",
+		}
+	}
+}
+
+func isBrowserLikeEmbyClient(client string) bool {
+	lower := strings.ToLower(strings.TrimSpace(client))
+	if lower == "" {
+		return true
+	}
+	for _, token := range []string{"emby web", "jellyfin web", "chrome", "firefox", "safari", "edge", "browser", "mozilla"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return lower == "web"
+}
+
+func extractVersionFromUserAgent(ua string) string {
+	for _, part := range strings.Fields(strings.TrimSpace(ua)) {
+		idx := strings.IndexByte(part, '/')
+		if idx <= 0 || idx >= len(part)-1 {
+			continue
+		}
+		ver := strings.Trim(part[idx+1:], ";,()")
+		if len(ver) > 0 && len(ver) <= maxCustomVersionLen && ver[0] >= '0' && ver[0] <= '9' {
+			if validateCustomUAValue("version", ver, maxCustomVersionLen, false) == nil {
+				return ver
+			}
+		}
+	}
+	return ""
+}
+
+func sanitizeKeepAliveHeaderValue(v, fallback string, maxLen int, allowQuotes bool) string {
+	v = strings.TrimSpace(v)
+	if v != "" && validateCustomUAValue("header", v, maxLen, allowQuotes) == nil {
+		return v
+	}
+	return fallback
+}
+
+func lookupRecentRealClientForSite(db *DB, siteID int64) (keepAliveClientIdentity, bool) {
+	if db == nil || db.db == nil || siteID <= 0 {
+		return keepAliveClientIdentity{}, false
+	}
+	rows, err := db.db.Query(
+		`SELECT client, device_name FROM share_user_sessions
+		 WHERE site_id=? AND trim(client)<>''
+		 ORDER BY last_seen_at DESC LIMIT 10`,
+		siteID,
+	)
+	if err != nil {
+		return keepAliveClientIdentity{}, false
+	}
+	defer rows.Close()
+
+	var pickedClient, pickedDevice string
+	for rows.Next() {
+		var cli, dev string
+		if rows.Scan(&cli, &dev) != nil {
+			continue
+		}
+		cli = strings.TrimSpace(cli)
+		dev = strings.TrimSpace(dev)
+		if cli == "" || isBrowserLikeEmbyClient(cli) {
+			continue
+		}
+		if validateCustomUAValue("client", cli, maxCustomClientLen, false) != nil {
+			continue
+		}
+		pickedClient = cli
+		pickedDevice = sanitizeKeepAliveHeaderValue(dev, "Desktop", maxCustomClientLen, false)
+		break
+	}
+	_ = rows.Close()
+	if pickedClient == "" {
+		return keepAliveClientIdentity{}, false
+	}
+
+	// Best-effort lookup of the exact User-Agent from recent successful requests on this site.
+	var matchedUA string
+	clientLower := strings.ToLower(pickedClient)
+	firstToken := clientLower
+	if fields := strings.Fields(clientLower); len(fields) > 0 {
+		firstToken = fields[0]
+	}
+	if logRows, lerr := db.db.Query(
+		`SELECT user_agent FROM request_logs
+		 WHERE site_id=? AND status_code>=200 AND status_code<300 AND trim(user_agent)<>''
+		 ORDER BY recorded_at_ms DESC LIMIT 40`,
+		siteID,
+	); lerr == nil {
+		for logRows.Next() {
+			var ua string
+			if logRows.Scan(&ua) != nil {
+				continue
+			}
+			ua = strings.TrimSpace(ua)
+			if ua == "" || validateCustomUAValue("user_agent", ua, maxCustomUserAgentLen, true) != nil {
+				continue
+			}
+			uaLower := strings.ToLower(ua)
+			if strings.Contains(uaLower, clientLower) || (len(firstToken) >= 3 && strings.Contains(uaLower, firstToken)) {
+				matchedUA = ua
+				break
+			}
+		}
+		_ = logRows.Close()
+	}
+
+	version := extractVersionFromUserAgent(matchedUA)
+	if version == "" {
+		switch {
+		case strings.Contains(clientLower, "infuse"):
+			version = "7.7"
+		case strings.Contains(clientLower, "hills"):
+			version = "1.7.3"
+		case strings.Contains(clientLower, "senplayer"):
+			version = "5.0"
+		case strings.Contains(clientLower, "yamby"):
+			version = "1.9.0"
+		default:
+			version = "1.0.0"
+		}
+	}
+	if matchedUA == "" {
+		matchedUA = fmt.Sprintf("%s/%s", pickedClient, version)
+	}
+	return keepAliveClientIdentity{
+		UserAgent:           matchedUA,
+		Client:              pickedClient,
+		Device:              pickedDevice,
+		Version:             version,
+		SourceLabel:         fmt.Sprintf("%s / %s（自动复用最近登录）", pickedClient, pickedDevice),
+		RespectSiteUAPolicy: true,
+	}, true
+}
+
+func resolveKeepAliveClientIdentity(db *DB, site Site, cfg SiteKeepAliveConfig) keepAliveClientIdentity {
+	profile, err := normalizeKeepAliveClientProfile(cfg.ClientProfile)
+	if err != nil {
+		profile = keepAliveClientProfileAuto
+	}
+	if profile == keepAliveClientProfileCustom {
+		ua := sanitizeKeepAliveHeaderValue(cfg.CustomUserAgent, "Infuse-Direct/7.7", maxCustomUserAgentLen, true)
+		cli := sanitizeKeepAliveHeaderValue(cfg.CustomClient, "Infuse", maxCustomClientLen, false)
+		dev := sanitizeKeepAliveHeaderValue(cfg.CustomDevice, "Desktop", maxCustomClientLen, false)
+		ver := sanitizeKeepAliveHeaderValue(cfg.CustomVersion, "1.0.0", maxCustomVersionLen, false)
+		return keepAliveClientIdentity{
+			UserAgent:   ua,
+			Client:      cli,
+			Device:      dev,
+			Version:     ver,
+			SourceLabel: fmt.Sprintf("%s / %s（自定义）", cli, dev),
+		}
+	}
+	if profile != keepAliveClientProfileAuto {
+		return presetKeepAliveClientIdentity(profile)
+	}
+	if sitePolicy, perr := resolveUAHeaderPolicy(site); perr == nil && sitePolicy.Rewrite && sitePolicy.Profile.UserAgent != "" {
+		cli := sanitizeKeepAliveHeaderValue(sitePolicy.Profile.Client, "Infuse", maxCustomClientLen, false)
+		ver := sanitizeKeepAliveHeaderValue(sitePolicy.Profile.Version, "1.0.0", maxCustomVersionLen, false)
+		dev := "Desktop"
+		if strings.EqualFold(cli, "Infuse") {
+			dev = "Apple TV"
+		}
+		return keepAliveClientIdentity{
+			UserAgent:           sitePolicy.Profile.UserAgent,
+			Client:              cli,
+			Device:              dev,
+			Version:             ver,
+			SourceLabel:         fmt.Sprintf("%s（跟随站点 UA）", cli),
+			RespectSiteUAPolicy: true,
+		}
+	}
+	if recent, ok := lookupRecentRealClientForSite(db, site.ID); ok {
+		return recent
+	}
+	fallback := presetKeepAliveClientIdentity(keepAliveClientProfileInfuse)
+	fallback.SourceLabel = "Infuse / Apple TV（自动默认）"
+	fallback.RespectSiteUAPolicy = true
+	return fallback
+}
+
+func extractKeepAliveHTTPErrorReason(raw []byte) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+	var payload map[string]any
+	if strings.HasPrefix(trimmed, "{") && json.Unmarshal([]byte(trimmed), &payload) == nil {
+		for _, key := range []string{"message", "Message", "error", "Error", "detail", "Detail"} {
+			if s, ok := payload[key].(string); ok && strings.TrimSpace(s) != "" {
+				trimmed = strings.TrimSpace(s)
+				break
+			}
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<html") {
+		if start := strings.Index(lower, "<title>"); start >= 0 {
+			rest := trimmed[start+len("<title>"):]
+			if end := strings.Index(strings.ToLower(rest), "</title>"); end >= 0 {
+				trimmed = strings.TrimSpace(rest[:end])
+			} else {
+				return ""
+			}
+		} else {
+			return ""
+		}
+	}
+	var b strings.Builder
+	lastSpace := false
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if r == ' ' {
+			if !lastSpace {
+				b.WriteRune(r)
+				lastSpace = true
+			}
+			continue
+		}
+		lastSpace = false
+		b.WriteRune(r)
+	}
+	clean := strings.TrimSpace(b.String())
+	runes := []rune(clean)
+	if len(runes) > 100 {
+		clean = string(runes[:100]) + "…"
+	}
+	return clean
+}
+
+func formatKeepAliveAuthRejectedMessage(statusCode int, reason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason != "" {
+		if statusCode == http.StatusForbidden {
+			return fmt.Sprintf("源站登录被拒（HTTP 403：%s），请尝试切换保活模拟客户端或检查账号状态", reason)
+		}
+		return fmt.Sprintf("源站登录被拒（HTTP %d：%s），请检查账号密码或是否已封禁", statusCode, reason)
+	}
+	return fmt.Sprintf("源站登录被拒（HTTP %d），请检查账号密码或是否已封禁", statusCode)
 }
 
 func normalizeKeepAliveMode(mode string) (string, error) {
@@ -172,16 +548,27 @@ func (d *DB) getSiteKeepAliveConfig(siteID int64) SiteKeepAliveConfig {
 	}
 	var enabled int
 	err := d.db.QueryRow(
-		`SELECT enabled, mode, interval_days, play_minutes, max_rate_kbps, next_run_at, last_run_at, last_status, last_message
+		`SELECT enabled, mode, interval_days, play_minutes, max_rate_kbps,
+		        client_profile, custom_user_agent, custom_client, custom_device, custom_version,
+		        next_run_at, last_run_at, last_status, last_message
 		 FROM site_keepalive_settings WHERE site_id=?`,
 		siteID,
-	).Scan(&enabled, &cfg.Mode, &cfg.IntervalDay, &cfg.PlayMinutes, &cfg.MaxRateKBps, &cfg.NextRunAt, &cfg.LastRunAt, &cfg.LastStatus, &cfg.LastMessage)
+	).Scan(
+		&enabled, &cfg.Mode, &cfg.IntervalDay, &cfg.PlayMinutes, &cfg.MaxRateKBps,
+		&cfg.ClientProfile, &cfg.CustomUserAgent, &cfg.CustomClient, &cfg.CustomDevice, &cfg.CustomVersion,
+		&cfg.NextRunAt, &cfg.LastRunAt, &cfg.LastStatus, &cfg.LastMessage,
+	)
 	if err != nil {
 		return cfg
 	}
 	cfg.Enabled = enabled != 0
 	if cfg.Mode != keepAliveModeLogin {
 		cfg.Mode = keepAliveModeStream
+	}
+	if p, perr := normalizeKeepAliveClientProfile(cfg.ClientProfile); perr == nil {
+		cfg.ClientProfile = p
+	} else {
+		cfg.ClientProfile = keepAliveClientProfileAuto
 	}
 	if cfg.IntervalDay < keepAliveMinIntervalDays || cfg.IntervalDay > keepAliveMaxIntervalDays {
 		cfg.IntervalDay = keepAliveDefaultIntervalDays
@@ -234,6 +621,48 @@ func (d *DB) saveSiteKeepAliveConfig(siteID int64, in SiteKeepAliveInput, now ti
 		}
 		cur.MaxRateKBps = *in.MaxRateKBps
 	}
+	if in.ClientProfile != nil {
+		profile, err := normalizeKeepAliveClientProfile(*in.ClientProfile)
+		if err != nil {
+			return SiteKeepAliveConfig{}, err
+		}
+		cur.ClientProfile = profile
+	}
+	if in.CustomUserAgent != nil {
+		cur.CustomUserAgent = strings.TrimSpace(*in.CustomUserAgent)
+	}
+	if in.CustomClient != nil {
+		cur.CustomClient = strings.TrimSpace(*in.CustomClient)
+	}
+	if in.CustomDevice != nil {
+		cur.CustomDevice = strings.TrimSpace(*in.CustomDevice)
+	}
+	if in.CustomVersion != nil {
+		cur.CustomVersion = strings.TrimSpace(*in.CustomVersion)
+	}
+	if cur.ClientProfile == keepAliveClientProfileCustom {
+		if err := validateCustomUAValue("user_agent", cur.CustomUserAgent, maxCustomUserAgentLen, true); err != nil {
+			return SiteKeepAliveConfig{}, fmt.Errorf("自定义保活 User-Agent 无效：%w", err)
+		}
+		if err := validateCustomUAValue("client", cur.CustomClient, maxCustomClientLen, false); err != nil {
+			return SiteKeepAliveConfig{}, fmt.Errorf("自定义保活客户端名称无效：%w", err)
+		}
+		if cur.CustomDevice != "" {
+			if err := validateCustomUAValue("device", cur.CustomDevice, maxCustomClientLen, false); err != nil {
+				return SiteKeepAliveConfig{}, fmt.Errorf("自定义保活设备名无效：%w", err)
+			}
+		}
+		if cur.CustomVersion != "" {
+			if err := validateCustomUAValue("version", cur.CustomVersion, maxCustomVersionLen, false); err != nil {
+				return SiteKeepAliveConfig{}, fmt.Errorf("自定义保活版本号无效：%w", err)
+			}
+		}
+	} else {
+		cur.CustomUserAgent = ""
+		cur.CustomClient = ""
+		cur.CustomDevice = ""
+		cur.CustomVersion = ""
+	}
 
 	if cur.Enabled {
 		if !wasEnabled || cur.NextRunAt == "" || prevInterval != cur.IntervalDay {
@@ -245,17 +674,23 @@ func (d *DB) saveSiteKeepAliveConfig(siteID int64, in SiteKeepAliveInput, now ti
 	}
 
 	if _, err := d.db.Exec(
-		`INSERT INTO site_keepalive_settings(site_id, enabled, mode, interval_days, play_minutes, max_rate_kbps, next_run_at, last_run_at, last_status, last_message, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		`INSERT INTO site_keepalive_settings(site_id, enabled, mode, interval_days, play_minutes, max_rate_kbps, client_profile, custom_user_agent, custom_client, custom_device, custom_version, next_run_at, last_run_at, last_status, last_message, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		 ON CONFLICT(site_id) DO UPDATE SET
 			enabled=excluded.enabled,
 			mode=excluded.mode,
 			interval_days=excluded.interval_days,
 			play_minutes=excluded.play_minutes,
 			max_rate_kbps=excluded.max_rate_kbps,
+			client_profile=excluded.client_profile,
+			custom_user_agent=excluded.custom_user_agent,
+			custom_client=excluded.custom_client,
+			custom_device=excluded.custom_device,
+			custom_version=excluded.custom_version,
 			next_run_at=excluded.next_run_at,
 			updated_at=CURRENT_TIMESTAMP`,
 		siteID, sqliteBool(cur.Enabled), cur.Mode, cur.IntervalDay, cur.PlayMinutes, cur.MaxRateKBps,
+		cur.ClientProfile, cur.CustomUserAgent, cur.CustomClient, cur.CustomDevice, cur.CustomVersion,
 		cur.NextRunAt, cur.LastRunAt, cur.LastStatus, cur.LastMessage,
 	); err != nil {
 		return SiteKeepAliveConfig{}, err
@@ -272,8 +707,8 @@ func (d *DB) updateSiteKeepAliveRunResult(siteID int64, runAt, status, message, 
 		message = message[:512]
 	}
 	_, _ = d.db.Exec(
-		`INSERT INTO site_keepalive_settings(site_id, enabled, mode, interval_days, play_minutes, max_rate_kbps, next_run_at, last_run_at, last_status, last_message, updated_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		`INSERT INTO site_keepalive_settings(site_id, enabled, mode, interval_days, play_minutes, max_rate_kbps, client_profile, custom_user_agent, custom_client, custom_device, custom_version, next_run_at, last_run_at, last_status, last_message, updated_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		 ON CONFLICT(site_id) DO UPDATE SET
 			next_run_at=excluded.next_run_at,
 			last_run_at=excluded.last_run_at,
@@ -281,6 +716,7 @@ func (d *DB) updateSiteKeepAliveRunResult(siteID int64, runAt, status, message, 
 			last_message=excluded.last_message,
 			updated_at=CURRENT_TIMESTAMP`,
 		siteID, sqliteBool(cfg.Enabled), cfg.Mode, cfg.IntervalDay, cfg.PlayMinutes, cfg.MaxRateKBps,
+		cfg.ClientProfile, cfg.CustomUserAgent, cfg.CustomClient, cfg.CustomDevice, cfg.CustomVersion,
 		nextRunAt, runAt, status, message,
 	)
 }
@@ -694,10 +1130,13 @@ func (m *siteKeepAliveManager) buildSiteStatus(site Site) *SiteKeepAliveStatus {
 	states := m.db.listSiteKeepAliveAccountStates(site.ID)
 	running, runningAcc, runningSince := m.isRunning(site.ID)
 
+	resolvedIdentity := resolveKeepAliveClientIdentity(m.db, site, cfg)
+
 	status := &SiteKeepAliveStatus{
 		SiteKeepAliveConfig: cfg,
 		SiteName:            site.Name,
 		SiteEnabled:         site.Enabled,
+		ResolvedClient:      resolvedIdentity.SourceLabel,
 		Running:             running,
 		RunningAccount:      runningAcc,
 		Accounts:            make([]SiteKeepAliveAccountStatus, 0, len(accounts)),
@@ -875,7 +1314,8 @@ func (m *siteKeepAliveManager) executeSiteKeepAlive(ctx context.Context, state *
 		}
 
 		deviceID := m.db.ensureKeepAliveAccountDeviceID(site.ID, acc.ID)
-		res := m.runAccountKeepAlive(egressCtx, state, bundle, hasEgressTarget, egressTarget, cfg, acc.Username, password, deviceID)
+		identity := resolveKeepAliveClientIdentity(m.db, site, cfg)
+		res := m.runAccountKeepAlive(egressCtx, state, bundle, hasEgressTarget, egressTarget, cfg, identity, acc.Username, password, deviceID)
 		finishedAt := m.now().UTC().Format(time.RFC3339)
 
 		switch res.status {
@@ -955,6 +1395,7 @@ func (m *siteKeepAliveManager) runAccountKeepAlive(
 	hasEgress bool,
 	egress edgeEgressTarget,
 	cfg SiteKeepAliveConfig,
+	identity keepAliveClientIdentity,
 	username, password, deviceID string,
 ) keepAliveAccountResult {
 	apiClient := &http.Client{
@@ -973,24 +1414,30 @@ func (m *siteKeepAliveManager) runAccountKeepAlive(
 		return c, cancel
 	}
 
+	if identity.UserAgent == "" {
+		identity = presetKeepAliveClientIdentity(keepAliveClientProfileInfuse)
+	}
 	authHeader := fmt.Sprintf(
 		`MediaBrowser Client="%s", Device="%s", DeviceId="%s", Version="%s"`,
-		quoteEmbyAuthValue(defaultUpstreamEmbyClient, defaultUpstreamEmbyClient),
-		quoteEmbyAuthValue(defaultUpstreamEmbyDevice, defaultUpstreamEmbyDevice),
-		quoteEmbyAuthValue(deviceID, defaultUpstreamEmbyDevice),
-		quoteEmbyAuthValue(defaultUpstreamEmbyClientVersion, defaultUpstreamEmbyClientVersion),
+		quoteEmbyAuthValue(identity.Client, "Infuse"),
+		quoteEmbyAuthValue(identity.Device, "Apple TV"),
+		quoteEmbyAuthValue(deviceID, "Apple TV"),
+		quoteEmbyAuthValue(identity.Version, "7.7"),
 	)
 
 	applyOriginHeaders := func(req *http.Request, token string) {
-		req.Header.Set("User-Agent", defaultShareHandoffUserAgent)
+		req.Header.Set("User-Agent", identity.UserAgent)
 		req.Header.Set("X-Emby-Authorization", authHeader)
 		if token != "" {
 			req.Header.Set("X-Emby-Token", token)
 		}
-		applyUAHeaderPolicy(req.Header, bundle.policy)
+		if identity.RespectSiteUAPolicy {
+			applyUAHeaderPolicy(req.Header, bundle.policy)
+		}
 		bundle.headers.apply(req.Header, req.URL)
 	}
 
+	var lastOriginReason string
 	doOriginJSON := func(reqCtx context.Context, method, relPath, rawQuery, token string, payload any, out any) (int, error) {
 		u := *bundle.target
 		u.Path = singleJoiningSlash(bundle.target.Path, relPath)
@@ -1034,8 +1481,14 @@ func (m *siteKeepAliveManager) runAccountKeepAlive(
 			return resp.StatusCode, readErr
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			reason := extractKeepAliveHTTPErrorReason(raw)
+			lastOriginReason = reason
+			if reason != "" {
+				return resp.StatusCode, fmt.Errorf("HTTP %d（%s）", resp.StatusCode, reason)
+			}
 			return resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
+		lastOriginReason = ""
 		if out != nil && len(raw) > 0 && len(raw) <= keepAliveJSONBodyLimit {
 			if err := json.Unmarshal(raw, out); err != nil {
 				return resp.StatusCode, err
@@ -1063,7 +1516,7 @@ func (m *siteKeepAliveManager) runAccountKeepAlive(
 			return keepAliveAccountResult{status: "stopped", message: "已手动停止"}
 		}
 		if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-			return keepAliveAccountResult{status: "failed", message: fmt.Sprintf("源站登录被拒（HTTP %d），请检查账号密码或是否已封禁", statusCode)}
+			return keepAliveAccountResult{status: "failed", message: formatKeepAliveAuthRejectedMessage(statusCode, lastOriginReason)}
 		}
 		if err == nil {
 			err = errors.New("未返回有效令牌")
@@ -1156,7 +1609,7 @@ func (m *siteKeepAliveManager) runAccountKeepAlive(
 		},
 	}
 
-	resp, streamErr := m.openKeepAliveStream(ctx, streamClient, bundle, streamURL, token, authHeader, 0)
+	resp, streamErr := m.openKeepAliveStream(ctx, streamClient, bundle, streamURL, token, authHeader, identity, 0)
 	if streamErr != nil {
 		if state.preempted.Load() {
 			return keepAliveAccountResult{status: "preempted", message: "被真人播放抢占", itemName: item.Name}
@@ -1531,8 +1984,13 @@ func (m *siteKeepAliveManager) openKeepAliveStream(
 	bundle *keepAliveTransportBundle,
 	initialURL *url.URL,
 	token, authHeader string,
+	identity keepAliveClientIdentity,
 	offset int64,
 ) (*http.Response, error) {
+	ua := strings.TrimSpace(identity.UserAgent)
+	if ua == "" {
+		ua = presetKeepAliveClientIdentity(keepAliveClientProfileInfuse).UserAgent
+	}
 	cur := initialURL
 	for hop := 0; hop <= keepAliveMaxRedirects; hop++ {
 		if cur == nil || (cur.Scheme != "http" && cur.Scheme != "https") || cur.Host == "" {
@@ -1543,7 +2001,7 @@ func (m *siteKeepAliveManager) openKeepAliveStream(
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("User-Agent", defaultShareHandoffUserAgent)
+		req.Header.Set("User-Agent", ua)
 		req.Header.Set("Accept", "*/*")
 		req.Header.Set("Accept-Encoding", "identity")
 		if offset >= 0 {
@@ -1556,7 +2014,9 @@ func (m *siteKeepAliveManager) openKeepAliveStream(
 			if token != "" {
 				req.Header.Set("X-Emby-Token", token)
 			}
-			applyUAHeaderPolicy(req.Header, bundle.policy)
+			if identity.RespectSiteUAPolicy {
+				applyUAHeaderPolicy(req.Header, bundle.policy)
+			}
 			bundle.headers.apply(req.Header, cur)
 		}
 

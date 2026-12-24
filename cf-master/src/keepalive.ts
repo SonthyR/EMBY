@@ -4,6 +4,43 @@ import { jsonErr, jsonOK, readJsonBody, requestOrigin } from './http.ts'
 import { notifyTelegramFailure } from './telegram.ts'
 import type { EdgeNodeRow, Env, KeepAliveSettingsRow, SiteRow, WorkerRequest } from './types.ts'
 
+const VALID_CLIENT_PROFILES = new Set(['auto', 'infuse', 'hills', 'senplayer', 'yamby', 'client', 'web', 'custom'])
+
+function resolveCFKeepAliveClient(row: KeepAliveSettingsRow, site: SiteRow) {
+  const profile = VALID_CLIENT_PROFILES.has(String(row.client_profile || 'auto').toLowerCase())
+    ? String(row.client_profile || 'auto').toLowerCase()
+    : 'auto'
+  if (profile === 'custom') {
+    const cli = (row.custom_client || '').trim() || 'Infuse'
+    const dev = (row.custom_device || '').trim() || 'Desktop'
+    const ver = (row.custom_version || '').trim() || '1.0.0'
+    const ua = (row.custom_user_agent || '').trim() || 'Infuse-Direct/7.7'
+    return { profile, ua, client: cli, device: dev, version: ver, label: `${cli} / ${dev}（自定义）` }
+  }
+  const presets: Record<string, { ua: string; client: string; device: string; version: string; label: string }> = {
+    infuse: { ua: 'Infuse-Direct/7.7', client: 'Infuse', device: 'Apple TV', version: '7.7', label: 'Infuse / Apple TV' },
+    hills: { ua: 'Hills/1.7.3', client: 'Hills', device: 'Windows', version: '1.7.3', label: 'Hills / Windows' },
+    senplayer: { ua: 'SenPlayer/5.0', client: 'SenPlayer', device: 'iOS', version: '5.0', label: 'SenPlayer / iOS' },
+    yamby: { ua: 'Yamby/1.9.0', client: 'Yamby', device: 'Android', version: '1.9.0', label: 'Yamby / Android' },
+    client: { ua: 'Emby/4.8.10', client: 'Emby', device: 'Linux', version: '4.8.10', label: 'Emby / Linux' },
+    web: {
+      ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      client: 'Emby Web',
+      device: 'Chrome',
+      version: '4.8.10.0',
+      label: 'Emby Web / Chrome',
+    },
+  }
+  if (profile !== 'auto' && presets[profile]) {
+    return { profile, ...presets[profile] }
+  }
+  if (site.ua_mode && site.ua_mode !== 'passthrough') {
+    const cli = site.ua_mode === 'custom' ? 'Custom' : site.ua_mode
+    return { profile: 'auto', ua: site.custom_user_agent || '', client: cli, device: 'Desktop', version: '1.0.0', label: `${cli}（跟随站点 UA）` }
+  }
+  return { profile: 'auto', ...presets.infuse, label: 'Infuse / Apple TV（自动默认）' }
+}
+
 function defaultKeepAlive(siteId: number): KeepAliveSettingsRow {
   return {
     site_id: siteId,
@@ -12,6 +49,11 @@ function defaultKeepAlive(siteId: number): KeepAliveSettingsRow {
     interval_days: 7,
     play_minutes: 10,
     max_rate_kbps: 512,
+    client_profile: 'auto',
+    custom_user_agent: '',
+    custom_client: '',
+    custom_device: '',
+    custom_version: '',
     next_run_at: '',
     last_run_at: '',
     last_status: '',
@@ -66,6 +108,8 @@ export async function buildSiteKeepAliveStatus(env: Env, site: SiteRow) {
     }
   })
 
+  const resolvedClient = resolveCFKeepAliveClient(row, site)
+
   return {
     site_id: site.id,
     site_name: site.name,
@@ -75,6 +119,12 @@ export async function buildSiteKeepAliveStatus(env: Env, site: SiteRow) {
     interval_days: row.interval_days || 7,
     play_minutes: row.play_minutes || 10,
     max_rate_kbps: row.max_rate_kbps || 512,
+    client_profile: resolvedClient.profile,
+    custom_user_agent: row.custom_user_agent || '',
+    custom_client: row.custom_client || '',
+    custom_device: row.custom_device || '',
+    custom_version: row.custom_version || '',
+    resolved_client: resolvedClient.label,
     next_run_at: row.next_run_at || '',
     last_run_at: row.last_run_at || '',
     last_status: row.last_status || '',
@@ -149,6 +199,7 @@ export async function dispatchKeepAliveToEdge(
   }
 
   const callbackURL = origin ? `${origin.replace(/\/+$/, '')}/api/agent/keepalive-report` : ''
+  const resolvedClient = resolveCFKeepAliveClient(cfg, site)
   const pushed = await pushEdgeCtrl(env, edge.node.id, 'keepalive_run', {
     ka: {
       site_id: site.id,
@@ -159,6 +210,11 @@ export async function dispatchKeepAliveToEdge(
       max_rate_kbps: cfg.max_rate_kbps || 512,
       ua_mode: site.ua_mode,
       custom_ua: site.custom_user_agent,
+      client_profile: resolvedClient.profile,
+      client_ua: resolvedClient.ua,
+      client_name: resolvedClient.client,
+      client_device: resolvedClient.device,
+      client_version: resolvedClient.version,
       accounts,
       callback_url: callbackURL,
     },
@@ -196,6 +252,24 @@ export async function handleSiteKeepAlive(req: WorkerRequest, env: Env, site: Si
       const intervalDays = body.interval_days === undefined ? cur.interval_days : Number(body.interval_days)
       const playMinutes = body.play_minutes === undefined ? cur.play_minutes : Number(body.play_minutes)
       const maxRate = body.max_rate_kbps === undefined ? cur.max_rate_kbps : Number(body.max_rate_kbps)
+      const rawProfile = body.client_profile === undefined ? (cur.client_profile || 'auto') : String(body.client_profile || 'auto').trim().toLowerCase()
+      if (!VALID_CLIENT_PROFILES.has(rawProfile)) {
+        return jsonErr(400, '保活模拟客户端不支持所选类型')
+      }
+      let customUA = body.custom_user_agent === undefined ? (cur.custom_user_agent || '') : String(body.custom_user_agent || '').trim()
+      let customClient = body.custom_client === undefined ? (cur.custom_client || '') : String(body.custom_client || '').trim()
+      let customDevice = body.custom_device === undefined ? (cur.custom_device || '') : String(body.custom_device || '').trim()
+      let customVersion = body.custom_version === undefined ? (cur.custom_version || '') : String(body.custom_version || '').trim()
+      if (rawProfile === 'custom') {
+        if (!customUA || !customClient) {
+          return jsonErr(400, '自定义保活客户端需要填写 User-Agent 和客户端名称')
+        }
+      } else {
+        customUA = ''
+        customClient = ''
+        customDevice = ''
+        customVersion = ''
+      }
       if (!Number.isInteger(intervalDays) || intervalDays < 1 || intervalDays > 60) {
         return jsonErr(400, '固定保活周期应为 1–60 天')
       }
@@ -214,11 +288,14 @@ export async function handleSiteKeepAlive(req: WorkerRequest, env: Env, site: Si
         nextRun = ''
       }
       await env.DB.prepare(
-        `INSERT INTO site_keepalive_settings(site_id, enabled, mode, interval_days, play_minutes, max_rate_kbps, next_run_at, last_run_at, last_status, last_message, running, running_since)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO site_keepalive_settings(site_id, enabled, mode, interval_days, play_minutes, max_rate_kbps, client_profile, custom_user_agent, custom_client, custom_device, custom_version, next_run_at, last_run_at, last_status, last_message, running, running_since)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(site_id) DO UPDATE SET
            enabled=excluded.enabled, mode=excluded.mode, interval_days=excluded.interval_days,
            play_minutes=excluded.play_minutes, max_rate_kbps=excluded.max_rate_kbps,
+           client_profile=excluded.client_profile, custom_user_agent=excluded.custom_user_agent,
+           custom_client=excluded.custom_client, custom_device=excluded.custom_device,
+           custom_version=excluded.custom_version,
            next_run_at=excluded.next_run_at, updated_at=CURRENT_TIMESTAMP`,
       )
         .bind(
@@ -228,6 +305,11 @@ export async function handleSiteKeepAlive(req: WorkerRequest, env: Env, site: Si
           intervalDays,
           playMinutes,
           maxRate,
+          rawProfile,
+          customUA,
+          customClient,
+          customDevice,
+          customVersion,
           nextRun,
           cur.last_run_at,
           cur.last_status,

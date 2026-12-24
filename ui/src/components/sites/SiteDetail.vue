@@ -43,6 +43,11 @@ const kaForm = reactive({
   interval_days: 7,
   play_minutes: 10,
   max_rate_kbps: 512,
+  client_profile: 'auto',
+  custom_user_agent: '',
+  custom_client: '',
+  custom_device: '',
+  custom_version: '',
 })
 let kaPollTimer: ReturnType<typeof setInterval> | undefined
 
@@ -59,6 +64,11 @@ function syncKaForm(status: SiteKeepAliveStatus) {
   kaForm.interval_days = Number(status.interval_days) || 7
   kaForm.play_minutes = Number(status.play_minutes) || 10
   kaForm.max_rate_kbps = Number(status.max_rate_kbps) || 512
+  kaForm.client_profile = status.client_profile || 'auto'
+  kaForm.custom_user_agent = status.custom_user_agent || ''
+  kaForm.custom_client = status.custom_client || ''
+  kaForm.custom_device = status.custom_device || ''
+  kaForm.custom_version = status.custom_version || ''
 }
 
 async function loadKeepAlive(syncForm = true) {
@@ -95,6 +105,10 @@ onBeforeUnmount(stopKaPoll)
 
 async function saveKeepAlive() {
   if (!props.site) return
+  if (kaForm.client_profile === 'custom' && (!kaForm.custom_user_agent.trim() || !kaForm.custom_client.trim())) {
+    toast.error('自定义保活客户端需要填写 User-Agent 和客户端名称')
+    return
+  }
   kaBusy.value = 'save'
   try {
     const data = await keepAliveApi.update(props.site.id, {
@@ -103,6 +117,11 @@ async function saveKeepAlive() {
       interval_days: Math.min(60, Math.max(1, Math.round(Number(kaForm.interval_days) || 7))),
       play_minutes: Math.min(30, Math.max(1, Math.round(Number(kaForm.play_minutes) || 10))),
       max_rate_kbps: Math.min(4096, Math.max(64, Math.round(Number(kaForm.max_rate_kbps) || 512))),
+      client_profile: kaForm.client_profile,
+      custom_user_agent: kaForm.client_profile === 'custom' ? kaForm.custom_user_agent.trim() : '',
+      custom_client: kaForm.client_profile === 'custom' ? kaForm.custom_client.trim() : '',
+      custom_device: kaForm.client_profile === 'custom' ? kaForm.custom_device.trim() : '',
+      custom_version: kaForm.client_profile === 'custom' ? kaForm.custom_version.trim() : '',
     })
     ka.value = data
     syncKaForm(data)
@@ -202,6 +221,7 @@ function formatShortTime(iso: string): string {
         <div v-else><dt>从机分流</dt><dd>{{ edgeRoutingText }}</dd></div>
         <div v-if="Number(site.max_concurrent_streams) > 0"><dt>全站并发</dt><dd>最多 {{ site.max_concurrent_streams }} 路（暂停自动释放）</dd></div>
         <div v-if="site.block_download"><dt>离线下载</dt><dd>已禁止</dd></div>
+        <div v-if="Number(site.home_metadata_cache_sec) > 0"><dt>首页缓存</dt><dd>已开启（{{ site.home_metadata_cache_sec }} 秒内存短缓存）</dd></div>
         <div><dt>客户端身份</dt><dd>{{ UA_LABEL[String(site.ua_mode)] || site.ua_mode }}</dd></div>
         <div>
           <dt>延迟</dt>
@@ -248,7 +268,39 @@ function formatShortTime(iso: string): string {
               <span>拉流限速（KB/s）</span>
               <input v-model.number="kaForm.max_rate_kbps" class="input num" type="number" min="64" max="4096" step="64" />
             </label>
+            <label class="ka-field ka-span">
+              <span>保活模拟客户端</span>
+              <select v-model="kaForm.client_profile" class="select">
+                <option value="auto">自动（优先复用最近真人登录 / 默认 Infuse，推荐）</option>
+                <option value="infuse">Infuse（Apple TV）</option>
+                <option value="hills">Hills（Windows）</option>
+                <option value="senplayer">SenPlayer（iOS）</option>
+                <option value="yamby">Yamby（Android）</option>
+                <option value="client">Emby 官方客户端</option>
+                <option value="web">Emby Web（部分严查服可能 403）</option>
+                <option value="custom">自定义客户端身份</option>
+              </select>
+            </label>
+            <template v-if="kaForm.client_profile === 'custom'">
+              <label class="ka-field ka-span">
+                <span>自定义 User-Agent</span>
+                <input v-model="kaForm.custom_user_agent" class="input mono" placeholder="例如 Hills/1.7.3" />
+              </label>
+              <label class="ka-field">
+                <span>客户端名称（Client）</span>
+                <input v-model="kaForm.custom_client" class="input" placeholder="例如 Hills" />
+              </label>
+              <label class="ka-field">
+                <span>设备名称（Device）</span>
+                <input v-model="kaForm.custom_device" class="input" placeholder="例如 Windows" />
+              </label>
+              <label class="ka-field ka-span">
+                <span>版本号（Version）</span>
+                <input v-model="kaForm.custom_version" class="input mono" placeholder="例如 1.7.3" />
+              </label>
+            </template>
           </div>
+          <p v-if="ka.resolved_client" class="faint ka-hint">当前生效身份：<span class="mono">{{ ka.resolved_client }}</span></p>
           <div class="ka-actions">
             <UiButton variant="primary" :loading="kaBusy === 'save'" @click="saveKeepAlive">保存保活设置</UiButton>
             <UiButton v-if="ka.running" variant="danger" :loading="kaBusy === 'stop'" @click="stopKeepAliveNow"><Square />停止保活</UiButton>
@@ -313,6 +365,7 @@ h3 svg { width: 14px; height: 14px; color: var(--accent); }
 .ka-card { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--border); }
 .ka-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .ka-field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text-2); }
+.ka-span { grid-column: 1 / -1; }
 .ka-actions { display: flex; gap: 8px; }
 .ka-actions > :first-child { flex: 1; }
 .ka-hint { margin: 0; font-size: 12px; }

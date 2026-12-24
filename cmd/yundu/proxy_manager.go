@@ -95,6 +95,7 @@ type ProxyManager struct {
 	dynamicPanelPort        int
 	dynamicInterfaceAddrs   dynamicInterfaceAddrsFunc
 	assetCache              *assetCache
+	homeMetadataCache       *homeMetadataCache
 	siteTLSConfig           *tls.Config
 	progressRuntime         *progressGlobalRuntime
 	imageCacheRuntime       *imageCacheRuntime
@@ -296,6 +297,7 @@ func NewProxyManager(db *DB, upstreamHeaderKey []byte) *ProxyManager {
 		dynamicRuntime:    newDynamicRuntime(),
 		progressRuntime:   newProgressGlobalRuntime(progressMaxGlobalKeys, progressMaxGlobalWaiters),
 		imageCacheRuntime: newImageCacheRuntime(upstreamHeaderKey),
+		homeMetadataCache: newHomeMetadataCache(homeMetadataCacheMaxGlobalBytes, homeMetadataCacheMaxEntries),
 		database:          db,
 	}
 	pm.upstreamHeaderKey = append([]byte(nil), upstreamHeaderKey...)
@@ -353,6 +355,9 @@ func (pm *ProxyManager) AssetCacheSizes() (map[int64]int64, int64, error) {
 }
 
 func (pm *ProxyManager) ClearAssetCache() error {
+	if pm.homeMetadataCache != nil {
+		pm.homeMetadataCache.clear()
+	}
 	pm.mu.RLock()
 	cache := pm.assetCache
 	pm.mu.RUnlock()
@@ -363,6 +368,9 @@ func (pm *ProxyManager) ClearAssetCache() error {
 }
 
 func (pm *ProxyManager) ClearSiteAssetCache(siteID int64) error {
+	if pm.homeMetadataCache != nil {
+		pm.homeMetadataCache.invalidateSite(siteID)
+	}
 	pm.mu.RLock()
 	cache := pm.assetCache
 	pm.mu.RUnlock()

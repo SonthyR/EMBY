@@ -47,16 +47,21 @@ type edgeCtrlKeepAliveAccount struct {
 }
 
 type edgeCtrlKeepAlive struct {
-	SiteID      int64                      `json:"site_id"`
-	SiteName    string                     `json:"site_name"`
-	TargetURL   string                     `json:"target_url"`
-	Mode        string                     `json:"mode"` // stream | login
-	PlayMinutes int                        `json:"play_minutes"`
-	MaxRateKBps int                        `json:"max_rate_kbps"`
-	UAMode      string                     `json:"ua_mode,omitempty"`
-	CustomUA    string                     `json:"custom_ua,omitempty"`
-	Accounts    []edgeCtrlKeepAliveAccount `json:"accounts,omitempty"`
-	CallbackURL string                     `json:"callback_url,omitempty"`
+	SiteID        int64                      `json:"site_id"`
+	SiteName      string                     `json:"site_name"`
+	TargetURL     string                     `json:"target_url"`
+	Mode          string                     `json:"mode"` // stream | login
+	PlayMinutes   int                        `json:"play_minutes"`
+	MaxRateKBps   int                        `json:"max_rate_kbps"`
+	UAMode        string                     `json:"ua_mode,omitempty"`
+	CustomUA      string                     `json:"custom_ua,omitempty"`
+	ClientProfile string                     `json:"client_profile,omitempty"`
+	ClientUA      string                     `json:"client_ua,omitempty"`
+	ClientName    string                     `json:"client_name,omitempty"`
+	ClientDevice  string                     `json:"client_device,omitempty"`
+	ClientVersion string                     `json:"client_version,omitempty"`
+	Accounts      []edgeCtrlKeepAliveAccount `json:"accounts,omitempty"`
+	CallbackURL   string                     `json:"callback_url,omitempty"`
 }
 
 type edgeCtrlEnvelope struct {
@@ -315,6 +320,19 @@ func (a *edgeAgent) executeLocalKeepAlive(ctx context.Context, run *edgeLocalKee
 	if err != nil {
 		policy = UAHeaderPolicy{}
 	}
+	identity := presetKeepAliveClientIdentity(keepAliveClientProfileInfuse)
+	identity.RespectSiteUAPolicy = true
+	if strings.TrimSpace(task.ClientUA) != "" || strings.TrimSpace(task.ClientName) != "" {
+		identity = keepAliveClientIdentity{
+			UserAgent:           sanitizeKeepAliveHeaderValue(task.ClientUA, identity.UserAgent, maxCustomUserAgentLen, true),
+			Client:              sanitizeKeepAliveHeaderValue(task.ClientName, identity.Client, maxCustomClientLen, false),
+			Device:              sanitizeKeepAliveHeaderValue(task.ClientDevice, identity.Device, maxCustomClientLen, false),
+			Version:             sanitizeKeepAliveHeaderValue(task.ClientVersion, identity.Version, maxCustomVersionLen, false),
+			RespectSiteUAPolicy: strings.TrimSpace(task.ClientProfile) == "" || strings.EqualFold(strings.TrimSpace(task.ClientProfile), keepAliveClientProfileAuto),
+		}
+	} else if p := strings.TrimSpace(task.ClientProfile); p != "" && !strings.EqualFold(p, keepAliveClientProfileAuto) {
+		identity = presetKeepAliveClientIdentity(p)
+	}
 
 	report := edgeKeepAliveSiteReport{
 		NodeID:   a.cfg.NodeID,
@@ -338,7 +356,7 @@ func (a *edgeAgent) executeLocalKeepAlive(ctx context.Context, run *edgeLocalKee
 		if devID == "" {
 			devID = newNeutralEmbyDeviceID()
 		}
-		res := a.runEdgeAccountKeepAlive(ctx, run, target, policy, mode, playDur, progressStep, rateBytesPerSec, acc.Username, acc.Password, devID)
+		res := a.runEdgeAccountKeepAlive(ctx, run, target, policy, identity, mode, playDur, progressStep, rateBytesPerSec, acc.Username, acc.Password, devID)
 		accRep := edgeKeepAliveAccountReport{
 			AccountID:   acc.AccountID,
 			DeviceID:    devID,
@@ -395,6 +413,7 @@ func (a *edgeAgent) runEdgeAccountKeepAlive(
 	run *edgeLocalKeepAliveRun,
 	target *url.URL,
 	policy UAHeaderPolicy,
+	identity keepAliveClientIdentity,
 	mode string,
 	targetDur, progressStep time.Duration,
 	rateBytesPerSec int64,
@@ -414,14 +433,18 @@ func (a *edgeAgent) runEdgeAccountKeepAlive(
 		},
 	}
 
+	if identity.UserAgent == "" {
+		identity = presetKeepAliveClientIdentity(keepAliveClientProfileInfuse)
+	}
 	authHeader := fmt.Sprintf(
 		`MediaBrowser Client="%s", Device="%s", DeviceId="%s", Version="%s"`,
-		quoteEmbyAuthValue(defaultUpstreamEmbyClient, defaultUpstreamEmbyClient),
-		quoteEmbyAuthValue(defaultUpstreamEmbyDevice, defaultUpstreamEmbyDevice),
-		quoteEmbyAuthValue(deviceID, defaultUpstreamEmbyDevice),
-		quoteEmbyAuthValue(defaultUpstreamEmbyClientVersion, defaultUpstreamEmbyClientVersion),
+		quoteEmbyAuthValue(identity.Client, "Infuse"),
+		quoteEmbyAuthValue(identity.Device, "Apple TV"),
+		quoteEmbyAuthValue(deviceID, "Apple TV"),
+		quoteEmbyAuthValue(identity.Version, "7.7"),
 	)
 
+	var lastOriginReason string
 	doOriginJSON := func(reqCtx context.Context, method, relPath, rawQuery, token string, payload any, out any) (int, error) {
 		u := *target
 		u.Path = singleJoiningSlash(target.Path, relPath)
@@ -444,12 +467,14 @@ func (a *edgeAgent) runEdgeAccountKeepAlive(
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		req.Header.Set("User-Agent", defaultShareHandoffUserAgent)
+		req.Header.Set("User-Agent", identity.UserAgent)
 		req.Header.Set("X-Emby-Authorization", authHeader)
 		if token != "" {
 			req.Header.Set("X-Emby-Token", token)
 		}
-		applyUAHeaderPolicy(req.Header, policy)
+		if identity.RespectSiteUAPolicy {
+			applyUAHeaderPolicy(req.Header, policy)
+		}
 		// #nosec G704 -- target authority comes from administrator-configured site target encrypted inside the control envelope.
 		resp, err := apiClient.Do(req)
 		if err != nil {
@@ -468,8 +493,14 @@ func (a *edgeAgent) runEdgeAccountKeepAlive(
 			return resp.StatusCode, readErr
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			reason := extractKeepAliveHTTPErrorReason(raw)
+			lastOriginReason = reason
+			if reason != "" {
+				return resp.StatusCode, fmt.Errorf("HTTP %d（%s）", resp.StatusCode, reason)
+			}
 			return resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
+		lastOriginReason = ""
 		if out != nil && len(raw) > 0 && len(raw) <= keepAliveJSONBodyLimit {
 			if err := json.Unmarshal(raw, out); err != nil {
 				return resp.StatusCode, err
@@ -497,7 +528,7 @@ func (a *edgeAgent) runEdgeAccountKeepAlive(
 			return keepAliveAccountResult{status: "stopped", message: "已手动停止"}
 		}
 		if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-			return keepAliveAccountResult{status: "failed", message: fmt.Sprintf("源站登录被拒（HTTP %d）", statusCode)}
+			return keepAliveAccountResult{status: "failed", message: formatKeepAliveAuthRejectedMessage(statusCode, lastOriginReason)}
 		}
 		if err == nil {
 			err = errors.New("未返回有效令牌")
@@ -574,7 +605,7 @@ func (a *edgeAgent) runEdgeAccountKeepAlive(
 
 	// 5. Open stream following external 302s while stripping Emby auth headers across hosts
 	bundle := &keepAliveTransportBundle{target: target, policy: policy}
-	resp, streamErr := dummyMgr.openKeepAliveStream(ctx, streamClient, bundle, streamURL, token, authHeader, 0)
+	resp, streamErr := dummyMgr.openKeepAliveStream(ctx, streamClient, bundle, streamURL, token, authHeader, identity, 0)
 	if streamErr != nil {
 		if run.preempted.Load() {
 			return keepAliveAccountResult{status: "preempted", message: "被真人播放抢占", itemName: item.Name}

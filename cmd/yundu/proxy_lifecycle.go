@@ -49,6 +49,9 @@ func (pm *ProxyManager) StopSite(id int64) error {
 		pm.dynamicRuntime.selfTargets.Store(nextSelfTargets)
 	}
 	pm.mu.Unlock()
+	if pm.homeMetadataCache != nil {
+		pm.homeMetadataCache.invalidateSite(id)
+	}
 	if snapshotErr != nil {
 		log.Printf("dynamic discovery disabled until the next lifecycle refresh: %v", snapshotErr)
 	}

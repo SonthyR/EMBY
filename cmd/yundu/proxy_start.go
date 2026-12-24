@@ -807,6 +807,34 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		if inst.progress != nil && inst.progress.ServeHTTP(rw, r, finalProxy) {
 			return
 		}
+		if site.HomeMetadataCacheSec > 0 && pm.homeMetadataCache != nil && isHomeMetadataCacheableRequest(r) {
+			routeUserID, _ := shareRouteUserFromContext(r.Context())
+			var shareUserID int64
+			var upstreamUID string
+			if shareUser != nil {
+				shareUserID = shareUser.id
+				if pm.shares != nil && shareSessionHash != "" {
+					_, upstreamUID = pm.shares.sessionUIDPair(shareSessionHash)
+				}
+			}
+			var viewFlags string
+			if pm.shares != nil && isEmbyUserViewsPath(r.URL.Path) {
+				viewFlags = fmt.Sprintf("sw:%t:pr:%t", pm.shares.inPlayerSiteSwitchEnabled(), pm.shares.inPlayerProfileEnabled())
+			}
+			ingressPrefix := requestPathIngressPrefix(r.Context(), site.PathPrefix)
+			metaKey := buildHomeMetadataCacheKey(site.ID, ingressPrefix, routeUserID, shareUserID, upstreamUID, viewFlags, r)
+			if metaKey != "" {
+				now := time.Now()
+				if entry, hit := pm.homeMetadataCache.get(metaKey, now); hit {
+					serveHomeMetadataCacheHit(rw, entry)
+					return
+				}
+				captureWriter := newHomeMetadataCaptureWriter(rw)
+				finalProxy.ServeHTTP(captureWriter, r)
+				captureWriter.commit(pm.homeMetadataCache, site.ID, metaKey, time.Duration(site.HomeMetadataCacheSec)*time.Second, time.Now())
+				return
+			}
+		}
 		finalProxy.ServeHTTP(rw, r)
 	})
 
@@ -904,6 +932,9 @@ func (pm *ProxyManager) StartSite(site Site) error {
 	}
 	pm.proxies[site.ID] = inst
 	pm.mu.Unlock()
+	if pm.homeMetadataCache != nil {
+		pm.homeMetadataCache.invalidateSite(site.ID)
+	}
 	if snapshotErr != nil {
 		log.Printf("dynamic discovery disabled until the next lifecycle refresh: %v", snapshotErr)
 	}

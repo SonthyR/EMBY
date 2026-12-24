@@ -22,6 +22,7 @@ export interface Site {
   max_concurrent_streams?: number
   block_download?: boolean
   direct_redirect_cache_sec?: number
+  home_metadata_cache_sec?: number
   traffic_used?: number
   monthly_traffic?: number
   [key: string]: unknown
@@ -703,6 +704,12 @@ export interface SiteKeepAliveStatus {
   interval_days: number
   play_minutes: number
   max_rate_kbps: number
+  client_profile?: string
+  custom_user_agent?: string
+  custom_client?: string
+  custom_device?: string
+  custom_version?: string
+  resolved_client?: string
   next_run_at: string
   last_run_at: string
   last_status: string
@@ -720,4 +727,9 @@ export interface SiteKeepAliveInput {
   interval_days?: number
   play_minutes?: number
   max_rate_kbps?: number
+  client_profile?: string
+  custom_user_agent?: string
+  custom_client?: string
+  custom_device?: string
+  custom_version?: string
 }

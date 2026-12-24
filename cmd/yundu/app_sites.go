@@ -118,6 +118,7 @@ func (a *App) handleSites(w http.ResponseWriter, r *http.Request) {
 			MaxConcurrentStreams       int                   `json:"max_concurrent_streams"`
 			BlockDownload              bool                  `json:"block_download"`
 			DirectRedirectCacheSec     int                   `json:"direct_redirect_cache_sec"`
+			HomeMetadataCacheSec       int                   `json:"home_metadata_cache_sec"`
 		}
 		// Imports may contain up to 2 MB of CSV text, expanded by JSON escaping.
 		limit := int64(maxJSONBodyBytes)
@@ -371,12 +372,17 @@ func (a *App) handleSites(w http.ResponseWriter, r *http.Request) {
 			MaxConcurrentStreams:          req.MaxConcurrentStreams,
 			BlockDownload:                 req.BlockDownload,
 			DirectRedirectCacheSec:        req.DirectRedirectCacheSec,
+			HomeMetadataCacheSec:          req.HomeMetadataCacheSec,
 		}
 		if _, normErr := normalizeSiteMaxConcurrentStreams(candidate.MaxConcurrentStreams); normErr != nil {
 			a.jsonErr(w, http.StatusBadRequest, normErr.Error())
 			return
 		}
 		if _, normErr := normalizeSiteDirectRedirectCacheSec(candidate.DirectRedirectCacheSec); normErr != nil {
+			a.jsonErr(w, http.StatusBadRequest, normErr.Error())
+			return
+		}
+		if _, normErr := normalizeSiteHomeMetadataCacheSec(candidate.HomeMetadataCacheSec); normErr != nil {
 			a.jsonErr(w, http.StatusBadRequest, normErr.Error())
 			return
 		}
@@ -649,6 +655,7 @@ func (a *App) handleSiteByID(w http.ResponseWriter, r *http.Request) {
 			MaxConcurrentStreams       *int                   `json:"max_concurrent_streams"`
 			BlockDownload              *bool                  `json:"block_download"`
 			DirectRedirectCacheSec     *int                   `json:"direct_redirect_cache_sec"`
+			HomeMetadataCacheSec       *int                   `json:"home_metadata_cache_sec"`
 		}
 		if err := decodeJSONBody(w, r, &req); err != nil {
 			a.jsonErr(w, 400, "invalid request")
@@ -999,11 +1006,18 @@ func (a *App) handleSiteByID(w http.ResponseWriter, r *http.Request) {
 		if req.DirectRedirectCacheSec != nil {
 			candidate.DirectRedirectCacheSec = *req.DirectRedirectCacheSec
 		}
+		if req.HomeMetadataCacheSec != nil {
+			candidate.HomeMetadataCacheSec = *req.HomeMetadataCacheSec
+		}
 		if _, normErr := normalizeSiteMaxConcurrentStreams(candidate.MaxConcurrentStreams); normErr != nil {
 			a.jsonErr(w, http.StatusBadRequest, normErr.Error())
 			return
 		}
 		if _, normErr := normalizeSiteDirectRedirectCacheSec(candidate.DirectRedirectCacheSec); normErr != nil {
+			a.jsonErr(w, http.StatusBadRequest, normErr.Error())
+			return
+		}
+		if _, normErr := normalizeSiteHomeMetadataCacheSec(candidate.HomeMetadataCacheSec); normErr != nil {
 			a.jsonErr(w, http.StatusBadRequest, normErr.Error())
 			return
 		}

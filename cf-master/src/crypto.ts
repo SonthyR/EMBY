@@ -252,6 +252,11 @@ export interface EdgeCtrlEnvelope {
     max_rate_kbps: number
     ua_mode?: string
     custom_ua?: string
+    client_profile?: string
+    client_ua?: string
+    client_name?: string
+    client_device?: string
+    client_version?: string
     accounts?: Array<{
       account_id: number
       account_name?: string

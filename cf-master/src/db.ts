@@ -81,6 +81,11 @@ const SCHEMA_STATEMENTS: string[] = [
     interval_days INTEGER NOT NULL DEFAULT 7,
     play_minutes INTEGER NOT NULL DEFAULT 10,
     max_rate_kbps INTEGER NOT NULL DEFAULT 512,
+    client_profile TEXT NOT NULL DEFAULT 'auto',
+    custom_user_agent TEXT NOT NULL DEFAULT '',
+    custom_client TEXT NOT NULL DEFAULT '',
+    custom_device TEXT NOT NULL DEFAULT '',
+    custom_version TEXT NOT NULL DEFAULT '',
     next_run_at TEXT NOT NULL DEFAULT '',
     last_run_at TEXT NOT NULL DEFAULT '',
     last_status TEXT NOT NULL DEFAULT '',
@@ -233,11 +238,26 @@ const SCHEMA_STATEMENTS: string[] = [
   )`,
 ]
 
+const OPTIONAL_ALTER_STATEMENTS: string[] = [
+  `ALTER TABLE site_keepalive_settings ADD COLUMN client_profile TEXT NOT NULL DEFAULT 'auto'`,
+  `ALTER TABLE site_keepalive_settings ADD COLUMN custom_user_agent TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE site_keepalive_settings ADD COLUMN custom_client TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE site_keepalive_settings ADD COLUMN custom_device TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE site_keepalive_settings ADD COLUMN custom_version TEXT NOT NULL DEFAULT ''`,
+]
+
 const initializedDBs = new WeakSet<object>()
 
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (initializedDBs.has(db as unknown as object)) return
   await db.batch(SCHEMA_STATEMENTS.map(sql => db.prepare(sql)))
+  for (const sql of OPTIONAL_ALTER_STATEMENTS) {
+    try {
+      await db.prepare(sql).run()
+    } catch {
+      /* column already exists on fresh or migrated databases */
+    }
+  }
   initializedDBs.add(db as unknown as object)
 }
 

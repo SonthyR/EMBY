@@ -125,6 +125,7 @@ func (d *DB) migrateOnce() error {
 		max_concurrent_streams INTEGER NOT NULL DEFAULT 0,
 		block_download INTEGER NOT NULL DEFAULT 0,
 		direct_redirect_cache_sec INTEGER NOT NULL DEFAULT 0,
+		home_metadata_cache_sec INTEGER NOT NULL DEFAULT 0,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
@@ -373,6 +374,7 @@ func (d *DB) migrateOnce() error {
 		{"max_concurrent_streams", "ALTER TABLE sites ADD COLUMN max_concurrent_streams INTEGER NOT NULL DEFAULT 0"},
 		{"block_download", "ALTER TABLE sites ADD COLUMN block_download INTEGER NOT NULL DEFAULT 0"},
 		{"direct_redirect_cache_sec", "ALTER TABLE sites ADD COLUMN direct_redirect_cache_sec INTEGER NOT NULL DEFAULT 0"},
+		{"home_metadata_cache_sec", "ALTER TABLE sites ADD COLUMN home_metadata_cache_sec INTEGER NOT NULL DEFAULT 0"},
 	} {
 		exists, err := sqliteColumnExists(ctx, conn, migration.column)
 		if err != nil {

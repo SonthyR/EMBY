@@ -139,6 +139,11 @@ export interface KeepAliveSettingsRow {
   interval_days: number
   play_minutes: number
   max_rate_kbps: number
+  client_profile?: string
+  custom_user_agent?: string
+  custom_client?: string
+  custom_device?: string
+  custom_version?: string
   next_run_at: string
   last_run_at: string
   last_status: string
@@ -147,7 +152,7 @@ export interface KeepAliveSettingsRow {
   running_since: string
 }
 
-export const APP_DEFAULT_VERSION = 'v1.12.2'
+export const APP_DEFAULT_VERSION = 'v1.12.3'
 export const DEFAULT_HEARTBEAT_IDLE_SEC = 300
 export const DEFAULT_HEARTBEAT_ACTIVE_SEC = 60
 export const EDGE_EGRESS_PATH = '/_yundu/egress'
