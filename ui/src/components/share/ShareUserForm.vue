@@ -24,6 +24,7 @@ const form = reactive({
   note: '',
   enabled: true,
   allSites: false,
+  isolateWatchHistory: false,
   expires: '',
   quotaGB: '' as string | number,
   resetDay: 0,
@@ -183,6 +184,7 @@ watch(
       note: user?.note || '',
       enabled: user ? user.enabled : true,
       allSites: !!user?.all_sites,
+      isolateWatchHistory: !!user?.isolate_watch_history,
       expires: dateOnly(user?.expires_at),
       quotaGB: user && user.traffic_quota > 0 ? +(user.traffic_quota / GB).toFixed(2) : '',
       resetDay: user?.traffic_reset_day || 0,
@@ -245,6 +247,7 @@ function validate(): ShareUserInput | null {
     note: form.note.trim(),
     enabled: form.enabled,
     all_sites: form.allSites,
+    isolate_watch_history: form.isolateWatchHistory,
     expires_at: form.expires,
     traffic_quota: Math.round(quota * GB),
     max_devices: devices,
@@ -338,6 +341,11 @@ async function save() {
             <input id="su-speed" v-model="form.speed" class="input num" type="number" min="0" step="1" placeholder="不限" inputmode="numeric" />
           </UiField>
         </div>
+        <UiSwitch
+          v-model="form.isolateWatchHistory"
+          label="独立观影进度（播放器隔离）"
+          description="开启后，该账号的播放进度、已看状态与首页「继续观看 / 接下来」完全由云渡按账号独立保存与下发，不再污染共用源站账号的进度。"
+        />
       </fieldset>
 
       <fieldset>

@@ -31,12 +31,14 @@ func (id playbackTitleIdentity) matches(other playbackTitleIdentity) bool {
 }
 
 type playbackTitleReport struct {
-	identity        playbackTitleIdentity
-	start           bool
-	stop            bool
-	at              time.Time
-	positionSeconds *int64
-	paused          *bool
+	identity         playbackTitleIdentity
+	start            bool
+	stop             bool
+	at               time.Time
+	positionTicks    int64
+	hasPositionTicks bool
+	positionSeconds  *int64
+	paused           *bool
 }
 
 type playbackTitleReportKey struct{}
@@ -52,6 +54,13 @@ type sharePlaybackTitle struct {
 type playbackItemMetadata struct {
 	title           string
 	durationSeconds int64
+	itemType        string
+	itemName        string
+	seriesID        string
+	seriesName      string
+	seasonNumber    int
+	episodeNumber   int
+	runtimeTicks    int64
 }
 
 // Guarded by shareUserRuntime.mu. The previous identity only suppresses late reports.
@@ -148,6 +157,8 @@ func readPlaybackTitleReport(r *http.Request) (playbackTitleReport, bool) {
 		report.identity.playID = body.PlaySessionID
 	}
 	if body.PositionTicks != nil && *body.PositionTicks >= 0 {
+		report.positionTicks = *body.PositionTicks
+		report.hasPositionTicks = true
 		seconds := *body.PositionTicks / embyTicksPerSecond
 		report.positionSeconds = &seconds
 	}
@@ -263,10 +274,11 @@ func (rt *shareUserRuntime) trackPlaybackTitle(ctx context.Context, inst *ProxyI
 			return
 		}
 		rt.mu.Lock()
-		defer rt.mu.Unlock()
 		if act := rt.activity[tokenHash]; act != nil && act.mediaTitle.current == current && samePlaybackTitleSession(rt.sessions[tokenHash], entry) {
 			current.metadata = metadata
 		}
+		rt.mu.Unlock()
+		rt.enrichWatchHistoryFromMetadata(ctx, inst, tokenHash, entry.userID, entry.siteID, report.identity.itemID, metadata, userAgent)
 	}()
 }
 
@@ -334,6 +346,7 @@ func newPlaybackTitleFetchFunc(transport http.RoundTripper, target *url.URL, pol
 		var item struct {
 			Type              string
 			Name              string
+			SeriesId          string
 			SeriesName        string
 			ParentIndexNumber *int
 			IndexNumber       *int
@@ -342,10 +355,24 @@ func newPlaybackTitleFetchFunc(transport http.RoundTripper, target *url.URL, pol
 		if json.Unmarshal(data, &item) != nil {
 			return playbackItemMetadata{}
 		}
-		title := strings.TrimSpace(item.Name)
+		itemName := strings.TrimSpace(item.Name)
+		seriesName := strings.TrimSpace(item.SeriesName)
+		seriesID := strings.TrimSpace(item.SeriesId)
+		if !validPlaybackTitlePathID(seriesID) {
+			seriesID = ""
+		}
+		seasonNum := 0
+		if item.ParentIndexNumber != nil && *item.ParentIndexNumber >= 0 {
+			seasonNum = *item.ParentIndexNumber
+		}
+		episodeNum := 0
+		if item.IndexNumber != nil && *item.IndexNumber > 0 {
+			episodeNum = *item.IndexNumber
+		}
+		title := itemName
 		if strings.EqualFold(item.Type, "Episode") {
-			if series := strings.TrimSpace(item.SeriesName); series != "" {
-				title = series
+			if seriesName != "" {
+				title = seriesName
 			}
 			if title != "" && item.ParentIndexNumber != nil && *item.ParentIndexNumber >= 0 && item.IndexNumber != nil && *item.IndexNumber > 0 {
 				title += fmt.Sprintf(" S%02dE%02d", *item.ParentIndexNumber, *item.IndexNumber)
@@ -354,6 +381,22 @@ func newPlaybackTitleFetchFunc(transport http.RoundTripper, target *url.URL, pol
 		if len(title) > 512 {
 			title = ""
 		}
-		return playbackItemMetadata{title: title, durationSeconds: max(0, item.RunTimeTicks/embyTicksPerSecond)}
+		if len(itemName) > 512 {
+			itemName = itemName[:512]
+		}
+		if len(seriesName) > 512 {
+			seriesName = seriesName[:512]
+		}
+		return playbackItemMetadata{
+			title:           title,
+			durationSeconds: max(0, item.RunTimeTicks/embyTicksPerSecond),
+			itemType:        strings.TrimSpace(item.Type),
+			itemName:        itemName,
+			seriesID:        seriesID,
+			seriesName:      seriesName,
+			seasonNumber:    seasonNum,
+			episodeNumber:   episodeNum,
+			runtimeTicks:    max(int64(0), item.RunTimeTicks),
+		}
 	}
 }

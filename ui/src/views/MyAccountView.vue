@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { ArrowUpToLine, Copy, GripVertical, LogOut, MessageSquareText, MonitorSmartphone, Moon, RefreshCw, ShieldBan, Sun, SunMoon, Wifi, X } from '@lucide/vue'
+import { ArrowUpToLine, CheckCircle2, Circle, Copy, Film, GripVertical, History, LogOut, MessageSquareText, MonitorSmartphone, Moon, RefreshCw, ShieldBan, Sun, SunMoon, Trash2, Wifi, X } from '@lucide/vue'
 import logo from '@/assets/logo.svg'
 import UiButton from '@/components/ui/UiButton.vue'
 import UiField from '@/components/ui/UiField.vue'
-import { meApi, type MyAccount, type MyAccountServer, type ShareSession } from '@/api'
+import { meApi, type MyAccount, type MyAccountServer, type ShareSession, type WatchHistoryItem, type WatchHistoryResponse } from '@/api'
 import { logout, session } from '@/stores/session'
 import { confirm } from '@/stores/confirm'
 import { cycleTheme, themeMode } from '@/stores/theme'
@@ -23,7 +23,105 @@ const dragOrderBefore = ref<number[]>([])
 const savingOrder = ref(false)
 const switchedNotice = ref<{ siteName: string; draining: boolean } | null>(null)
 const kickingSessionId = ref('')
+const historyData = ref<WatchHistoryResponse | null>(null)
+const historyStatus = ref<'all' | 'watching' | 'played'>('all')
+const historySiteId = ref<number>(0)
+const historyBusy = ref(false)
 let touchDragActive = false
+
+async function loadHistory() {
+  try {
+    historyData.value = await meApi.history({
+      site_id: historySiteId.value || undefined,
+      status: historyStatus.value,
+      limit: 50,
+    })
+  } catch {
+    /* ignore transient history fetch errors */
+  }
+}
+
+function setHistoryStatus(status: 'all' | 'watching' | 'played') {
+  if (historyStatus.value === status) return
+  historyStatus.value = status
+  loadHistory()
+}
+
+function setHistorySite(siteId: number) {
+  if (historySiteId.value === siteId) return
+  historySiteId.value = siteId
+  loadHistory()
+}
+
+function formatTicksTime(ticks: number): string {
+  const totalSec = Math.max(0, Math.floor((ticks || 0) / 10_000_000))
+  const h = Math.floor(totalSec / 3600)
+  const m = Math.floor((totalSec % 3600) / 60)
+  const s = totalSec % 60
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
+function formatWatchDuration(seconds: number): string {
+  if (!seconds || seconds <= 0) return '0 分钟'
+  const h = Math.floor(seconds / 3600)
+  const m = Math.floor((seconds % 3600) / 60)
+  if (h > 0) return m > 0 ? `${h} 小时 ${m} 分钟` : `${h} 小时`
+  return `${Math.max(1, m)} 分钟`
+}
+
+function formatHistoryTitle(item: WatchHistoryItem): string {
+  if (item.item_type === 'Episode' && item.series_name) {
+    const ep = item.episode_number ? ` S${String(item.season_number || 0).padStart(2, '0')}E${String(item.episode_number).padStart(2, '0')}` : ''
+    return item.title && item.title !== item.series_name ? `${item.series_name}${ep} · ${item.title}` : `${item.series_name}${ep}`
+  }
+  return item.title || item.item_id
+}
+
+async function toggleHistoryPlayed(item: WatchHistoryItem) {
+  if (historyBusy.value) return
+  historyBusy.value = true
+  try {
+    await meApi.toggleHistoryPlayed(item.id, !item.played)
+    toast.success(!item.played ? '已标记为已看' : '已标记为未看')
+    await loadHistory()
+  } catch (error) {
+    toast.error(errorMessage(error, '操作失败'))
+  } finally {
+    historyBusy.value = false
+  }
+}
+
+async function deleteHistoryItem(item: WatchHistoryItem) {
+  if (historyBusy.value) return
+  historyBusy.value = true
+  try {
+    await meApi.deleteHistory(item.id)
+    await loadHistory()
+  } catch (error) {
+    toast.error(errorMessage(error, '删除失败'))
+  } finally {
+    historyBusy.value = false
+  }
+}
+
+async function clearAllHistory() {
+  if (historyBusy.value) return
+  const scopeLabel = historySiteId.value
+    ? `当前筛选站点的观影记录`
+    : `全部观影记录`
+  if (!(await confirm({ title: `清空${scopeLabel}？`, message: '清空后会同步移除你在云渡保存的观影历史与独立播放进度，此操作无法撤销。', confirmText: '清空', danger: true }))) return
+  historyBusy.value = true
+  try {
+    await meApi.clearHistory(historySiteId.value || undefined)
+    toast.success('已清空观影记录')
+    await loadHistory()
+  } catch (error) {
+    toast.error(errorMessage(error, '清空失败'))
+  } finally {
+    historyBusy.value = false
+  }
+}
 
 const networkLabel = computed(() => {
   const n = me.value?.network
@@ -50,6 +148,7 @@ async function load() {
   try {
     me.value = await meApi.get()
     loadError.value = ''
+    loadHistory()
   } catch (error) {
     loadError.value = errorMessage(error, '读取失败')
   }
@@ -459,6 +558,95 @@ async function changePassword() {
           </details>
         </section>
 
+        <section class="bento-section watch-history-section">
+          <div class="block-head">
+            <h2 class="dm-heading"><History />我的观影记录</h2>
+            <div class="wh-head-right">
+              <span v-if="me.isolate_watch_history || historyData?.isolate_watch_history" class="dm-badge">播放器进度独立</span>
+              <UiButton v-if="historyData?.summary?.total_items" variant="ghost" size="sm" :disabled="historyBusy" @click="clearAllHistory">清空</UiButton>
+            </div>
+          </div>
+          <p class="faint hint">
+            {{
+              me.isolate_watch_history || historyData?.isolate_watch_history
+                ? '已开启账号级独立进度：你的播放进度、已看状态与播放器「继续观看」完全与共用源站账号隔离，互不干扰。'
+                : '跨服汇总你自己在各 Emby 站点的观影历史与观看进度。'
+            }}
+          </p>
+
+          <div v-if="historyData?.summary?.total_items" class="wh-stats">
+            <div><span class="wh-stat-label">累计观看</span><strong class="num">{{ historyData.summary.total_items }} 部/集</strong></div>
+            <div><span class="wh-stat-label">正在追</span><strong class="num">{{ historyData.summary.watching_count }}</strong></div>
+            <div><span class="wh-stat-label">已看完</span><strong class="num">{{ historyData.summary.played_count }}</strong></div>
+            <div><span class="wh-stat-label">累计时长</span><strong>{{ formatWatchDuration(historyData.summary.total_watched_seconds) }}</strong></div>
+          </div>
+
+          <div v-if="historyData?.summary?.total_items" class="wh-filters">
+            <div class="wh-pills">
+              <button type="button" class="wh-pill" :class="{ active: historyStatus === 'all' }" @click="setHistoryStatus('all')">全部</button>
+              <button type="button" class="wh-pill" :class="{ active: historyStatus === 'watching' }" @click="setHistoryStatus('watching')">在追</button>
+              <button type="button" class="wh-pill" :class="{ active: historyStatus === 'played' }" @click="setHistoryStatus('played')">已看完</button>
+            </div>
+            <select
+              v-if="(historyData.sites?.length || 0) > 1"
+              class="wh-site-select"
+              :value="historySiteId"
+              aria-label="按站点筛选"
+              @change="setHistorySite(Number(($event.target as HTMLSelectElement).value))"
+            >
+              <option :value="0">全部站点</option>
+              <option v-for="s in historyData.sites" :key="s.site_id" :value="s.site_id">{{ s.site_name }} ({{ s.count }})</option>
+            </select>
+          </div>
+
+          <ul v-if="historyData?.items?.length" class="wh-list">
+            <li v-for="item in historyData.items" :key="item.id" class="wh-item">
+              <Film class="wh-ico" />
+              <div class="wh-main">
+                <div class="wh-title-row">
+                  <span class="wh-title" :title="formatHistoryTitle(item)">{{ formatHistoryTitle(item) }}</span>
+                  <span class="wh-site-tag">{{ item.site_name }}</span>
+                </div>
+                <div class="wh-meta">
+                  <span v-if="item.played" class="wh-done">已看完</span>
+                  <span v-else-if="item.position_ticks > 0 && item.runtime_ticks > 0" class="num">
+                    {{ formatTicksTime(item.position_ticks) }} / {{ formatTicksTime(item.runtime_ticks) }}（{{ item.progress_percent }}%）
+                  </span>
+                  <span v-else-if="item.position_ticks > 0" class="num">看到 {{ formatTicksTime(item.position_ticks) }}</span>
+                  <span v-else>已打开</span>
+                  <span v-if="item.last_played_at" class="faint"> · {{ relativeTime(item.last_played_at) }}</span>
+                </div>
+                <div v-if="!item.played && item.progress_percent > 0" class="wh-bar"><span :style="{ width: Math.min(100, item.progress_percent) + '%' }" /></div>
+              </div>
+              <div class="wh-actions">
+                <button
+                  type="button"
+                  class="wh-act-btn"
+                  :class="{ done: item.played }"
+                  :disabled="historyBusy"
+                  :title="item.played ? '标记为未看' : '标记为已看'"
+                  :aria-label="item.played ? '标记为未看' : '标记为已看'"
+                  @click="toggleHistoryPlayed(item)"
+                >
+                  <CheckCircle2 v-if="item.played" />
+                  <Circle v-else />
+                </button>
+                <button
+                  type="button"
+                  class="wh-act-btn del"
+                  :disabled="historyBusy"
+                  title="删除此条记录"
+                  aria-label="删除此条记录"
+                  @click="deleteHistoryItem(item)"
+                >
+                  <Trash2 />
+                </button>
+              </div>
+            </li>
+          </ul>
+          <p v-else class="faint none">暂无观影记录，在 Emby 客户端开始播放后会自动记录。</p>
+        </section>
+
         <section class="bento-section">
           <div class="block-head">
             <h2>已登录设备</h2>
@@ -824,10 +1012,91 @@ h2 { margin: 0; font-size: 15.5px; font-weight: 700; letter-spacing: -0.015em; }
 .redeem-err { margin-top: 8px; }
 .err { margin: 0; color: var(--bad); font-size: 13px; }
 
+.wh-head-right { display: flex; align-items: center; gap: 8px; }
+.wh-stats {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.wh-stats div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.wh-stat-label { font-size: 11.5px; color: var(--text-3); }
+.wh-stats strong { font-size: 13.5px; font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wh-filters { margin-top: 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.wh-pills { display: flex; gap: 6px; }
+.wh-pill {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wh-pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.wh-site-select {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+}
+.wh-list { margin: 12px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
+.wh-item {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.wh-ico { width: 16px; height: 16px; color: var(--text-3); flex: 0 0 16px; }
+.wh-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.wh-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.wh-title { font-size: 13.5px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wh-site-tag {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+}
+.wh-meta { font-size: 12px; color: var(--text-2); }
+.wh-done { color: var(--good); font-weight: 600; }
+.wh-bar { height: 4px; border-radius: 999px; background: var(--border); overflow: hidden; margin-top: 2px; }
+.wh-bar span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.wh-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+.wh-act-btn {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.wh-act-btn svg { width: 15px; height: 15px; }
+.wh-act-btn:hover:not(:disabled) { background: var(--surface); color: var(--text); }
+.wh-act-btn.done { color: var(--good); }
+.wh-act-btn.del:hover:not(:disabled) { background: var(--bad-soft); color: var(--bad); }
+.wh-act-btn:disabled { opacity: 0.4; cursor: default; }
+
 @media (max-width: 560px) {
   .content { padding: 18px 14px 64px; }
   .pass-card { padding: 20px; border-radius: 20px; }
-  .pass-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pass-facts, .wh-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .big { font-size: 28px; }
   .fixed-addr { flex-direction: column; align-items: stretch; }
 }

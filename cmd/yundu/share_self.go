@@ -440,6 +440,11 @@ func (a *App) handleShareSelf(w http.ResponseWriter, r *http.Request) {
 	case "redeem":
 		a.handleShareSelfRedeem(w, r, user)
 	default:
+		if action == "history" || strings.HasPrefix(action, "history/") {
+			sub := strings.TrimPrefix(action, "history")
+			a.handleShareWatchHistoryAction(w, r, user, sub)
+			return
+		}
 		if strings.HasPrefix(action, "sessions/") && strings.HasSuffix(action, "/kick") {
 			if r.Method != http.MethodPost {
 				a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")

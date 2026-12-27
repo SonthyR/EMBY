@@ -118,6 +118,7 @@ export interface ShareUserRow {
   enabled: number
   is_admin: number
   all_sites: number
+  isolate_watch_history?: number
   expires_at: string
   traffic_quota: number
   traffic_used: number
@@ -152,7 +153,7 @@ export interface KeepAliveSettingsRow {
   running_since: string
 }
 
-export const APP_DEFAULT_VERSION = 'v1.12.3'
+export const APP_DEFAULT_VERSION = 'v1.13.0'
 export const DEFAULT_HEARTBEAT_IDLE_SEC = 300
 export const DEFAULT_HEARTBEAT_ACTIVE_SEC = 60
 export const EDGE_EGRESS_PATH = '/_yundu/egress'

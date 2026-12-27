@@ -42,8 +42,18 @@ func TestPlaybackTitleUsesCurrentSourceAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	fetch := newPlaybackTitleFetchFunc(origin.Client().Transport, target, UAHeaderPolicy{}, upstreamHeaderPolicy{})
-	if got := fetch(context.Background(), "real-user", "upstream-session-token", "ep-3", ""); got != (playbackItemMetadata{title: "三体 S01E03", durationSeconds: 2762}) {
-		t.Fatalf("metadata = %+v", got)
+	want := playbackItemMetadata{
+		title:           "三体 S01E03",
+		durationSeconds: 2762,
+		itemType:        "Episode",
+		itemName:        "Episode title",
+		seriesName:      "三体",
+		seasonNumber:    1,
+		episodeNumber:   3,
+		runtimeTicks:    27620000000,
+	}
+	if got := fetch(context.Background(), "real-user", "upstream-session-token", "ep-3", ""); got != want {
+		t.Fatalf("metadata = %+v, want %+v", got, want)
 	}
 }
 

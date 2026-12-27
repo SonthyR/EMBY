@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Copy, Pencil, Eye, EyeOff, MonitorSmartphone, ChevronRight, X, GripVertical, Plus, ArrowUpToLine } from '@lucide/vue'
+import { Copy, Pencil, Eye, EyeOff, MonitorSmartphone, ChevronRight, X, GripVertical, Plus, ArrowUpToLine, History, Trash2, CheckCircle2 } from '@lucide/vue'
 import UiDrawer from '@/components/ui/UiDrawer.vue'
 import UiButton from '@/components/ui/UiButton.vue'
 import UiProgress from '@/components/ui/UiProgress.vue'
-import { shareApi, shareUserToInput, type DanmakuSource, type ShareSession, type ShareUser, type Site } from '@/api'
+import { shareApi, shareUserToInput, type DanmakuSource, type ShareSession, type ShareUser, type Site, type WatchHistoryItem, type WatchHistoryResponse } from '@/api'
 import { confirm } from '@/stores/confirm'
 import { errorMessage, toast } from '@/stores/toast'
 import { copyText, daysUntil, dateOnly, formatBytes, relativeTime } from '@/utils/format'
@@ -28,7 +28,77 @@ const reveal = ref(false)
 const draggingIdx = ref<number | null>(null)
 const dragOverIdx = ref<number | null>(null)
 const dragListEl = ref<HTMLElement | null>(null)
+const watchHistory = ref<WatchHistoryResponse | null>(null)
+const historyBusy = ref(false)
 let detailReqGen = 0
+
+async function loadWatchHistory(userId: number, gen: number) {
+  try {
+    const res = await shareApi.history(userId, { limit: 15 })
+    if (gen !== detailReqGen || !props.open || detail.value?.id !== userId) return
+    watchHistory.value = res
+  } catch {
+    if (gen === detailReqGen) watchHistory.value = null
+  }
+}
+
+function formatWatchDuration(seconds: number): string {
+  if (!seconds || seconds <= 0) return '0 分钟'
+  const h = Math.floor(seconds / 3600)
+  const m = Math.floor((seconds % 3600) / 60)
+  if (h > 0) return m > 0 ? `${h} 小时 ${m} 分钟` : `${h} 小时`
+  return `${Math.max(1, m)} 分钟`
+}
+
+function formatHistoryTitle(item: WatchHistoryItem): string {
+  if (item.item_type === 'Episode' && item.series_name) {
+    const ep = item.episode_number ? ` S${String(item.season_number || 0).padStart(2, '0')}E${String(item.episode_number).padStart(2, '0')}` : ''
+    return item.title && item.title !== item.series_name ? `${item.series_name}${ep} · ${item.title}` : `${item.series_name}${ep}`
+  }
+  return item.title || item.item_id
+}
+
+async function toggleIsolateWatchHistory() {
+  const u = detail.value
+  if (!u || busy.value) return
+  const next = !u.isolate_watch_history
+  const ok = await run(
+    'isolate-watch',
+    () => shareApi.update(u.id, shareUserToInput(u, { isolate_watch_history: next })),
+    next ? '已开启独立观影进度（播放器隔离）' : '已关闭独立观影进度',
+  )
+  if (ok && detail.value) loadWatchHistory(detail.value.id, detailReqGen)
+}
+
+async function clearUserHistory() {
+  const u = detail.value
+  if (!u || historyBusy.value) return
+  if (!(await confirm({ title: `清空 ${u.username} 的观影记录？`, message: '会清空该账号保存在云渡的观影历史与独立播放进度，操作不可撤销。', confirmText: '清空', danger: true }))) return
+  historyBusy.value = true
+  try {
+    await shareApi.clearHistory(u.id)
+    toast.success('已清空观影记录')
+    await loadWatchHistory(u.id, detailReqGen)
+  } catch (error) {
+    toast.error(errorMessage(error))
+  } finally {
+    historyBusy.value = false
+  }
+}
+
+async function removeUserHistoryItem(item: WatchHistoryItem) {
+  const u = detail.value
+  if (!u || historyBusy.value) return
+  historyBusy.value = true
+  try {
+    await shareApi.deleteHistory(u.id, item.id)
+    await loadWatchHistory(u.id, detailReqGen)
+  } catch (error) {
+    toast.error(errorMessage(error))
+  } finally {
+    historyBusy.value = false
+  }
+}
 
 const siteMap = computed(() => new Map(props.sites.map(s => [s.id, s])))
 
@@ -92,9 +162,13 @@ watch(
     const gen = ++detailReqGen
     if (!open || !user) return
     const userChanged = !prev?.[0] || detail.value?.id !== user.id
-    if (detail.value?.id !== user.id) reveal.value = false
+    if (detail.value?.id !== user.id) {
+      reveal.value = false
+      watchHistory.value = null
+    }
     detail.value = { ...user, sessions: detail.value?.id === user.id ? detail.value.sessions : undefined }
     if (userChanged || !sitesDirty.value) syncDraftSites(detail.value)
+    loadWatchHistory(user.id, gen)
     try {
       const fresh = await shareApi.get(user.id)
       if (gen !== detailReqGen || !props.open || detail.value?.id !== user.id) return
@@ -382,6 +456,7 @@ async function saveSites() {
         <div><dt>登录设备</dt><dd class="num">{{ detail.session_count }}{{ detail.max_devices ? ` / ${detail.max_devices} 台` : ' 台' }}</dd></div>
         <div><dt>同时播放</dt><dd class="num">{{ detail.active_streams || 0 }}{{ detail.max_concurrent_streams ? ` / ${detail.max_concurrent_streams} 路` : ' 路（不限）' }}</dd></div>
         <div><dt>全局限速</dt><dd>{{ detail.speed_limit ? `${detail.speed_limit} Mbps` : '不限' }}</dd></div>
+        <div><dt>独立进度</dt><dd>{{ detail.isolate_watch_history ? '已开启（播放器进度隔离）' : '未开启（共用源站进度）' }}</dd></div>
         <div>
           <dt>登录密码</dt>
           <dd class="secret">
@@ -591,8 +666,36 @@ async function saveSites() {
       </section>
 
       <section class="block">
+        <div class="block-head">
+          <h3>个人观影记录<span v-if="watchHistory?.summary?.total_items" class="all-sites-badge">{{ watchHistory.summary.total_items }} 条 · {{ formatWatchDuration(watchHistory.summary.total_watched_seconds) }}</span></h3>
+          <UiButton v-if="watchHistory?.items?.length" size="sm" variant="ghost" :disabled="historyBusy" @click="clearUserHistory">清空</UiButton>
+        </div>
+        <ul v-if="watchHistory?.items?.length" class="history-list">
+          <li v-for="item in watchHistory.items" :key="item.id" class="history-row">
+            <History class="history-ico" />
+            <div class="history-main">
+              <span class="history-title" :title="formatHistoryTitle(item)">{{ formatHistoryTitle(item) }}</span>
+              <small class="faint">
+                {{ item.site_name }}
+                ·
+                <span v-if="item.played" class="hist-done"><CheckCircle2 />已看完</span>
+                <span v-else-if="item.progress_percent > 0">已看 {{ item.progress_percent }}%</span>
+                <span v-else>已打开</span>
+                <template v-if="item.last_played_at"> · {{ relativeTime(item.last_played_at) }}</template>
+              </small>
+            </div>
+            <button type="button" class="kick-one" :disabled="historyBusy" title="删除记录" aria-label="删除记录" @click="removeUserHistoryItem(item)">
+              <Trash2 />
+            </button>
+          </li>
+        </ul>
+        <p v-else class="faint none">暂无观影记录</p>
+      </section>
+
+      <section class="block">
         <h3>账号管理</h3>
         <div class="menu">
+          <button type="button" :disabled="!!busy" @click="toggleIsolateWatchHistory">{{ detail.isolate_watch_history ? '关闭独立观影进度（恢复共用源站进度）' : '开启独立观影进度（播放器进度隔离）' }}<ChevronRight /></button>
           <button type="button" :disabled="!!busy" @click="toggleAdminOwner">{{ detail.is_admin ? '取消管理员自用标记' : '设为管理员自用账号' }}<ChevronRight /></button>
           <button type="button" :disabled="!!busy" @click="renew(30)">续期 30 天<ChevronRight /></button>
           <button type="button" :disabled="!!busy" @click="renew(365)">续期 1 年<ChevronRight /></button>
@@ -634,6 +737,13 @@ async function saveSites() {
   font-weight: 600;
   vertical-align: middle;
 }
+.history-list { margin: 10px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.history-row { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-radius: var(--radius-sm); background: var(--surface-2); font-size: 13px; }
+.history-ico { width: 15px; height: 15px; color: var(--text-3); flex: 0 0 15px; }
+.history-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.history-title { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-done { display: inline-flex; align-items: center; gap: 3px; color: var(--good); font-weight: 500; }
+.hist-done svg { width: 12px; height: 12px; }
 .status-pill {
   display: inline-flex;
   align-items: center;

@@ -269,6 +269,9 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				if pm.clientBranding != nil && pm.clientBranding.shouldForceIdentityEncoding(proxyReq.In.URL.Path, isShareScoped) {
 					proxyReq.Out.Header.Set("Accept-Encoding", "identity")
 				}
+				if pm.shares != nil && edgeReq.shareUser != nil && pm.shares.shouldForceWatchIsolationIdentity(proxyReq.In, edgeReq.shareUser) {
+					proxyReq.Out.Header.Set("Accept-Encoding", "identity")
+				}
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
@@ -304,6 +307,9 @@ func (pm *ProxyManager) StartSite(site Site) error {
 					}
 				}
 				if edgeCtx.shareUser != nil {
+					if err := pm.shares.rewriteIsolatedUserDataResponse(resp, target.Path, edgeCtx.shareUser, site.ID); err != nil {
+						return err
+					}
 					if err := pm.shares.injectInPlayerProfileViewResponse(resp, target.Path, edgeCtx.shareUser, edgeCtx.shareTokenHash, site, edgeCtx.clientIP, virtualServerID); err != nil {
 						return err
 					}
@@ -629,6 +635,14 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			}
 		}
 		r = r.WithContext(withEdgeRequestContext(r.Context(), requestLogEntry.ClientIP, shareUser, shareSessionHash, edgeFullResolved, edgeFullDecision))
+		if pm.shares != nil && shareUser != nil && shareSessionHash != "" {
+			if pm.shares.handleIsolatedWatchWrite(w, r, inst, shareUser, shareSessionHash) {
+				return
+			}
+			if pm.shares.handleIsolatedResumeOrNextUp(w, r, inst, shareUser, shareSessionHash) {
+				return
+			}
+		}
 		if isReservedDynamicRoute(r.URL.Path) {
 			var rw http.ResponseWriter
 			if speedLimitBytes > 0 {

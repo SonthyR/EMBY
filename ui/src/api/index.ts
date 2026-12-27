@@ -39,6 +39,7 @@ import type {
   SpeedtestDirectTarget,
   SpeedtestJob,
   SpeedtestTargetsResponse,
+  WatchHistoryResponse,
 } from './types'
 
 export * from './client'
@@ -225,6 +226,19 @@ export const meApi = {
   kickSession: (sessionId: string) => api.post<{ revoked: boolean }>(`/api/me/sessions/${encodeURIComponent(sessionId)}/kick`),
   redeem: (code: string) => api.post<MyAccountRedeemResponse>('/api/me/redeem', { code }),
   password: (current: string, next: string) => api.post<{ changed: boolean }>('/api/me/password', { current_password: current, new_password: next }),
+  history: (params: { site_id?: number; status?: string; q?: string; limit?: number; offset?: number } = {}) => {
+    const query = new URLSearchParams()
+    if (params.site_id) query.set('site_id', String(params.site_id))
+    if (params.status && params.status !== 'all') query.set('status', params.status)
+    if (params.q) query.set('q', params.q)
+    if (params.limit) query.set('limit', String(params.limit))
+    if (params.offset) query.set('offset', String(params.offset))
+    const qs = query.toString()
+    return api.get<WatchHistoryResponse>('/api/me/history' + (qs ? `?${qs}` : ''))
+  },
+  deleteHistory: (recordId: number) => api.del<{ deleted: boolean }>(`/api/me/history/${id(recordId)}`),
+  clearHistory: (siteId?: number) => api.del<{ deleted: number }>('/api/me/history' + (siteId ? `?site_id=${id(siteId)}` : '')),
+  toggleHistoryPlayed: (recordId: number, played: boolean) => api.post<{ updated: boolean; played: boolean }>(`/api/me/history/${id(recordId)}/played`, { played }),
 }
 
 export const sitesApi = {
@@ -316,6 +330,19 @@ export const shareApi = {
     api.post<{ configured: boolean; created: boolean; user: ShareUser }>('/api/share-users/admin-owner', payload),
   setAdminOwner: (userId: number, payload: { is_admin?: boolean; all_sites?: boolean } = { is_admin: true, all_sites: true }) =>
     api.post<ShareUser>(`/api/share-users/${id(userId)}/admin-owner`, payload),
+  history: (userId: number, params: { site_id?: number; status?: string; limit?: number; offset?: number } = {}) => {
+    const query = new URLSearchParams()
+    if (params.site_id) query.set('site_id', String(params.site_id))
+    if (params.status && params.status !== 'all') query.set('status', params.status)
+    if (params.limit) query.set('limit', String(params.limit))
+    if (params.offset) query.set('offset', String(params.offset))
+    const qs = query.toString()
+    return api.get<WatchHistoryResponse>(`/api/share-users/${id(userId)}/history` + (qs ? `?${qs}` : ''))
+  },
+  deleteHistory: (userId: number, recordId: number) => api.del<{ deleted: boolean }>(`/api/share-users/${id(userId)}/history/${id(recordId)}`),
+  clearHistory: (userId: number, siteId?: number) => api.del<{ deleted: number }>(`/api/share-users/${id(userId)}/history` + (siteId ? `?site_id=${id(siteId)}` : '')),
+  toggleHistoryPlayed: (userId: number, recordId: number, played: boolean) =>
+    api.post<{ updated: boolean; played: boolean }>(`/api/share-users/${id(userId)}/history/${id(recordId)}/played`, { played }),
 }
 
 export const danmakuApi = {
@@ -336,6 +363,7 @@ export function shareUserToInput(user: ShareUser, patch: Partial<ShareUserInput>
     note: user.note || '',
     enabled: user.enabled,
     all_sites: !!user.all_sites,
+    isolate_watch_history: !!user.isolate_watch_history,
     expires_at: user.expires_at || '',
     traffic_quota: user.traffic_quota || 0,
     max_devices: user.max_devices || 0,

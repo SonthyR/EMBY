@@ -32,10 +32,11 @@ type ShareUser struct {
 	RoutePrefix      string               `json:"route_prefix"`
 	RouteURL         string               `json:"route_url,omitempty"`
 	Note             string               `json:"note"`
-	Enabled          bool                 `json:"enabled"`
-	IsAdmin          bool                 `json:"is_admin,omitempty"`
-	AllSites         bool                 `json:"all_sites,omitempty"`
-	ExpiresAt        string               `json:"expires_at"`
+	Enabled             bool                 `json:"enabled"`
+	IsAdmin             bool                 `json:"is_admin,omitempty"`
+	AllSites            bool                 `json:"all_sites,omitempty"`
+	IsolateWatchHistory bool                 `json:"isolate_watch_history"`
+	ExpiresAt           string               `json:"expires_at"`
 	TrafficQuota     int64                `json:"traffic_quota"`
 	TrafficUsed      int64                `json:"traffic_used"`
 	Status               string               `json:"status"`
@@ -68,9 +69,10 @@ type ShareUserInput struct {
 	Password     string               `json:"password"` // #nosec G117 -- request-only credential DTO.
 	RoutePrefix  string               `json:"route_prefix"`
 	Note         string               `json:"note"`
-	Enabled      *bool                `json:"enabled"`
-	AllSites     *bool                `json:"all_sites,omitempty"`
-	ExpiresAt    string               `json:"expires_at"`
+	Enabled             *bool                `json:"enabled"`
+	AllSites            *bool                `json:"all_sites,omitempty"`
+	IsolateWatchHistory *bool                `json:"isolate_watch_history,omitempty"`
+	ExpiresAt           string               `json:"expires_at"`
 	TrafficQuota         int64                `json:"traffic_quota"`
 	MaxDevices           int                  `json:"max_devices"`
 	MaxConcurrentStreams int                  `json:"max_concurrent_streams"`
@@ -94,15 +96,16 @@ func (d *DB) getShareUser(id int64) (*storedShareUser, error) {
 
 func (d *DB) getShareUserWhere(where string, arg any) (*storedShareUser, error) {
 	var item storedShareUser
-	var enabled, isAdmin, allSites int
-	err := d.db.QueryRow(`SELECT id, username, password_ciphertext, route_prefix, note, enabled, is_admin, all_sites, expires_at, traffic_quota, traffic_used, max_devices, max_concurrent_streams, traffic_reset_day, speed_limit, portal_token, danmaku_token, COALESCE(created_at, ''), COALESCE(updated_at, ''), last_watched_at_ms FROM share_users WHERE `+where, arg).
-		Scan(&item.ID, &item.Username, &item.passwordCiphertext, &item.RoutePrefix, &item.Note, &enabled, &isAdmin, &allSites, &item.ExpiresAt, &item.TrafficQuota, &item.TrafficUsed, &item.MaxDevices, &item.MaxConcurrentStreams, &item.ResetDay, &item.SpeedLimit, &item.portalToken, &item.danmakuToken, &item.CreatedAt, &item.UpdatedAt, &item.lastWatchedMS)
+	var enabled, isAdmin, allSites, isolateWatch int
+	err := d.db.QueryRow(`SELECT id, username, password_ciphertext, route_prefix, note, enabled, is_admin, all_sites, isolate_watch_history, expires_at, traffic_quota, traffic_used, max_devices, max_concurrent_streams, traffic_reset_day, speed_limit, portal_token, danmaku_token, COALESCE(created_at, ''), COALESCE(updated_at, ''), last_watched_at_ms FROM share_users WHERE `+where, arg).
+		Scan(&item.ID, &item.Username, &item.passwordCiphertext, &item.RoutePrefix, &item.Note, &enabled, &isAdmin, &allSites, &isolateWatch, &item.ExpiresAt, &item.TrafficQuota, &item.TrafficUsed, &item.MaxDevices, &item.MaxConcurrentStreams, &item.ResetDay, &item.SpeedLimit, &item.portalToken, &item.danmakuToken, &item.CreatedAt, &item.UpdatedAt, &item.lastWatchedMS)
 	if err != nil {
 		return nil, err
 	}
 	item.Enabled = enabled != 0
 	item.IsAdmin = isAdmin != 0
 	item.AllSites = allSites != 0
+	item.IsolateWatchHistory = isolateWatch != 0
 	sites, err := d.shareUserSites(item.ID)
 	if err != nil {
 		return nil, err
@@ -305,6 +308,10 @@ func (a *App) saveShareUser(id int64, input ShareUserInput) (int64, error) {
 	if input.AllSites != nil {
 		allSites = *input.AllSites
 	}
+	isolateWatch := false
+	if input.IsolateWatchHistory != nil {
+		isolateWatch = *input.IsolateWatchHistory
+	}
 	// A new or changed reset day starts counting from the current cycle, so
 	// saving the form never wipes usage on the spot.
 	resetPeriod, _ := shareResetPeriod(time.Now().In(a.db.shareLocation()), input.ResetDay)
@@ -327,8 +334,8 @@ func (a *App) saveShareUser(id int64, input ShareUserInput) (int64, error) {
 		}
 		var maxOrder int
 		_ = tx.QueryRow(`SELECT COALESCE(MAX(sort_order), 0) FROM share_users`).Scan(&maxOrder)
-		result, err := tx.Exec(`INSERT INTO share_users(username, password_hash, password_ciphertext, route_prefix, note, enabled, all_sites, expires_at, traffic_quota, max_devices, max_concurrent_streams, speed_limit, traffic_reset_day, traffic_reset_period, portal_token, danmaku_token, sort_order) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			input.Username, string(hash), cipher, input.RoutePrefix, input.Note, sqliteBool(enabled), sqliteBool(allSites), input.ExpiresAt, input.TrafficQuota, input.MaxDevices, input.MaxConcurrentStreams, input.SpeedLimit, input.ResetDay, resetPeriod, portalToken, danmakuToken, maxOrder+1)
+		result, err := tx.Exec(`INSERT INTO share_users(username, password_hash, password_ciphertext, route_prefix, note, enabled, all_sites, isolate_watch_history, expires_at, traffic_quota, max_devices, max_concurrent_streams, speed_limit, traffic_reset_day, traffic_reset_period, portal_token, danmaku_token, sort_order) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			input.Username, string(hash), cipher, input.RoutePrefix, input.Note, sqliteBool(enabled), sqliteBool(allSites), sqliteBool(isolateWatch), input.ExpiresAt, input.TrafficQuota, input.MaxDevices, input.MaxConcurrentStreams, input.SpeedLimit, input.ResetDay, resetPeriod, portalToken, danmakuToken, maxOrder+1)
 		if err != nil {
 			if isSQLiteUniqueConstraintError(err) {
 				if strings.Contains(err.Error(), "route_prefix") {
@@ -343,8 +350,8 @@ func (a *App) saveShareUser(id int64, input ShareUserInput) (int64, error) {
 			return 0, err
 		}
 	} else {
-		var currentEnabled, currentAllSites int
-		if err := tx.QueryRow(`SELECT enabled, all_sites FROM share_users WHERE id=?`, id).Scan(&currentEnabled, &currentAllSites); err != nil {
+		var currentEnabled, currentAllSites, currentIsolate int
+		if err := tx.QueryRow(`SELECT enabled, all_sites, isolate_watch_history FROM share_users WHERE id=?`, id).Scan(&currentEnabled, &currentAllSites, &currentIsolate); err != nil {
 			return 0, err
 		}
 		if input.Enabled == nil {
@@ -353,8 +360,11 @@ func (a *App) saveShareUser(id int64, input ShareUserInput) (int64, error) {
 		if input.AllSites == nil {
 			allSites = currentAllSites != 0
 		}
-		result, err := tx.Exec(`UPDATE share_users SET username=?, route_prefix=?, note=?, enabled=?, all_sites=?, expires_at=?, traffic_quota=?, max_devices=?, max_concurrent_streams=?, speed_limit=?, traffic_reset_period=CASE WHEN traffic_reset_day<>? THEN ? ELSE traffic_reset_period END, traffic_reset_day=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
-			input.Username, input.RoutePrefix, input.Note, sqliteBool(enabled), sqliteBool(allSites), input.ExpiresAt, input.TrafficQuota, input.MaxDevices, input.MaxConcurrentStreams, input.SpeedLimit, input.ResetDay, resetPeriod, input.ResetDay, id)
+		if input.IsolateWatchHistory == nil {
+			isolateWatch = currentIsolate != 0
+		}
+		result, err := tx.Exec(`UPDATE share_users SET username=?, route_prefix=?, note=?, enabled=?, all_sites=?, isolate_watch_history=?, expires_at=?, traffic_quota=?, max_devices=?, max_concurrent_streams=?, speed_limit=?, traffic_reset_period=CASE WHEN traffic_reset_day<>? THEN ? ELSE traffic_reset_period END, traffic_reset_day=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+			input.Username, input.RoutePrefix, input.Note, sqliteBool(enabled), sqliteBool(allSites), sqliteBool(isolateWatch), input.ExpiresAt, input.TrafficQuota, input.MaxDevices, input.MaxConcurrentStreams, input.SpeedLimit, input.ResetDay, resetPeriod, input.ResetDay, id)
 		if err != nil {
 			if isSQLiteUniqueConstraintError(err) {
 				if strings.Contains(err.Error(), "route_prefix") {
@@ -820,6 +830,9 @@ func (a *App) handleShareUserByID(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			a.reloadShareUsers()
+			if a.pm != nil && a.pm.homeMetadataCache != nil {
+				a.pm.homeMetadataCache.clear()
+			}
 			updated, err := a.db.getShareUser(id)
 			if err != nil {
 				a.jsonErr(w, http.StatusInternalServerError, "分享账号读取失败")
@@ -973,6 +986,12 @@ func (a *App) handleShareUserByID(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		a.jsonOK(w, view)
+	case "history":
+		sub := ""
+		if len(parts) > 2 {
+			sub = strings.Join(parts[2:], "/")
+		}
+		a.handleShareWatchHistoryAction(w, r, item, sub)
 	case "renew":
 		if r.Method != http.MethodPost {
 			a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")

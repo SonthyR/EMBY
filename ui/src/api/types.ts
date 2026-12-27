@@ -160,6 +160,7 @@ export interface ShareUser {
   enabled: boolean
   is_admin?: boolean
   all_sites?: boolean
+  isolate_watch_history?: boolean
   expires_at: string
   traffic_quota: number
   traffic_used: number
@@ -190,6 +191,7 @@ export interface ShareUserInput {
   note: string
   enabled: boolean
   all_sites?: boolean
+  isolate_watch_history?: boolean
   expires_at: string
   traffic_quota: number
   max_devices: number
@@ -198,6 +200,48 @@ export interface ShareUserInput {
   traffic_reset_day: number
   sites: { site_id: number; site_account_id: number }[]
   danmaku_source_ids?: number[]
+}
+
+export interface WatchHistoryItem {
+  id: number
+  site_id: number
+  site_name: string
+  item_id: string
+  item_type: string
+  title: string
+  series_id?: string
+  series_name?: string
+  season_number?: number
+  episode_number?: number
+  position_ticks: number
+  runtime_ticks: number
+  progress_percent: number
+  played: boolean
+  play_count: number
+  watched_seconds: number
+  last_played_at_ms: number
+  last_played_at?: string
+}
+
+export interface WatchHistorySummary {
+  total_items: number
+  watching_count: number
+  played_count: number
+  total_watched_seconds: number
+}
+
+export interface WatchHistorySiteOption {
+  site_id: number
+  site_name: string
+  count: number
+}
+
+export interface WatchHistoryResponse {
+  items: WatchHistoryItem[]
+  total: number
+  summary: WatchHistorySummary
+  sites: WatchHistorySiteOption[]
+  isolate_watch_history: boolean
 }
 
 export type EdgeNodeStatus = 'online' | 'offline' | 'disabled' | 'quota' | 'waiting'

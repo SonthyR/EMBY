@@ -130,6 +130,7 @@ const SCHEMA_STATEMENTS: string[] = [
     enabled INTEGER NOT NULL DEFAULT 1,
     is_admin INTEGER NOT NULL DEFAULT 0,
     all_sites INTEGER NOT NULL DEFAULT 0,
+    isolate_watch_history INTEGER NOT NULL DEFAULT 0,
     expires_at TEXT NOT NULL DEFAULT '',
     traffic_quota INTEGER NOT NULL DEFAULT 0,
     traffic_used INTEGER NOT NULL DEFAULT 0,

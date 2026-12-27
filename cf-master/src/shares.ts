@@ -55,6 +55,7 @@ export async function buildShareUserView(env: Env, u: ShareUserRow, origin: stri
     enabled: u.enabled === 1,
     is_admin: u.is_admin === 1,
     all_sites: u.all_sites === 1,
+    isolate_watch_history: Number(u.isolate_watch_history || 0) === 1,
     expires_at: u.expires_at,
     traffic_quota: u.traffic_quota,
     traffic_used: u.traffic_used,
@@ -119,6 +120,7 @@ export async function handleShareUsers(req: WorkerRequest, env: Env): Promise<Re
     }
     const enabled = body.enabled === undefined ? 1 : body.enabled ? 1 : 0
     const allSites = body.all_sites ? 1 : 0
+    const isolateWatch = body.isolate_watch_history ? 1 : 0
     const expiresAt = String(body.expires_at || '').trim()
     const quota = Math.max(0, Number(body.traffic_quota) || 0)
     const maxDev = Math.max(0, Number(body.max_devices) || 0)
@@ -132,10 +134,10 @@ export async function handleShareUsers(req: WorkerRequest, env: Env): Promise<Re
     const portalToken = randomHex(16)
     const danmakuToken = randomHex(16)
     const res = await env.DB.prepare(
-      `INSERT INTO share_users(username, password_hash, password_ciphertext, route_prefix, note, enabled, all_sites, expires_at, traffic_quota, max_devices, max_concurrent_streams, speed_limit, traffic_reset_day, portal_token, danmaku_token)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO share_users(username, password_hash, password_ciphertext, route_prefix, note, enabled, all_sites, isolate_watch_history, expires_at, traffic_quota, max_devices, max_concurrent_streams, speed_limit, traffic_reset_day, portal_token, danmaku_token)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-      .bind(username, pwHash, pwCipher, routePrefix, note, enabled, allSites, expiresAt, quota, maxDev, maxStr, speed, resetDay, portalToken, danmakuToken)
+      .bind(username, pwHash, pwCipher, routePrefix, note, enabled, allSites, isolateWatch, expiresAt, quota, maxDev, maxStr, speed, resetDay, portalToken, danmakuToken)
       .run()
     const uid = Number(res.meta?.last_row_id || 0)
     const sites = Array.isArray(body.sites) ? (body.sites as Array<{ site_id: number; site_account_id?: number }>) : []
@@ -166,6 +168,8 @@ export async function handleShareUserByID(req: WorkerRequest, env: Env, id: numb
       const routePrefix = body.route_prefix !== undefined ? normalizePathPrefix(String(body.route_prefix)) : user.route_prefix
       const enabled = body.enabled === undefined ? user.enabled : body.enabled ? 1 : 0
       const allSites = body.all_sites === undefined ? user.all_sites : body.all_sites ? 1 : 0
+      const isolateWatch =
+        body.isolate_watch_history === undefined ? Number(user.isolate_watch_history || 0) : body.isolate_watch_history ? 1 : 0
       const expiresAt = String(body.expires_at ?? user.expires_at).trim()
       const quota = Math.max(0, Number(body.traffic_quota ?? user.traffic_quota) || 0)
       const maxDev = Math.max(0, Number(body.max_devices ?? user.max_devices) || 0)
@@ -179,9 +183,9 @@ export async function handleShareUserByID(req: WorkerRequest, env: Env, id: numb
         pwCipher = await encryptSecret(String(body.password), env.JWT_SECRET)
       }
       await env.DB.prepare(
-        `UPDATE share_users SET username=?, password_hash=?, password_ciphertext=?, route_prefix=?, note=?, enabled=?, all_sites=?, expires_at=?, traffic_quota=?, max_devices=?, max_concurrent_streams=?, speed_limit=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+        `UPDATE share_users SET username=?, password_hash=?, password_ciphertext=?, route_prefix=?, note=?, enabled=?, all_sites=?, isolate_watch_history=?, expires_at=?, traffic_quota=?, max_devices=?, max_concurrent_streams=?, speed_limit=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
       )
-        .bind(username, pwHash, pwCipher, routePrefix, note, enabled, allSites, expiresAt, quota, maxDev, maxStr, speed, id)
+        .bind(username, pwHash, pwCipher, routePrefix, note, enabled, allSites, isolateWatch, expiresAt, quota, maxDev, maxStr, speed, id)
         .run()
       if (Array.isArray(body.sites)) {
         const sites = body.sites as Array<{ site_id: number; site_account_id?: number }>
@@ -209,6 +213,15 @@ export async function handleShareUserByID(req: WorkerRequest, env: Env, id: numb
 
   if (tail === 'text' && req.method === 'GET') {
     return jsonOK({ text: await buildShareLoginCard(env, user, origin) })
+  }
+  if (tail === 'history' && req.method === 'GET') {
+    return jsonOK({
+      items: [],
+      total: 0,
+      summary: { total_items: 0, watching_count: 0, played_count: 0, total_watched_seconds: 0 },
+      sites: [],
+      isolate_watch_history: Number(user.isolate_watch_history || 0) === 1,
+    })
   }
   if (tail === 'kick' && req.method === 'POST') {
     const sess = await env.DB.prepare('SELECT token_hash, egress_node_id FROM share_user_sessions WHERE share_user_id=?')
@@ -461,6 +474,15 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
     ])
     const updated = (await env.DB.prepare('SELECT * FROM share_users WHERE id=?').bind(user.id).first<ShareUserRow>())!
     return jsonOK({ ...(await buildShareUserView(env, updated, origin, false)), redeem_summary: `已兑换：+${days}天 / +${formatBytes(addQuota)}` })
+  }
+  if (action === 'history' && req.method === 'GET') {
+    return jsonOK({
+      items: [],
+      total: 0,
+      summary: { total_items: 0, watching_count: 0, played_count: 0, total_watched_seconds: 0 },
+      sites: [],
+      isolate_watch_history: Number(user.isolate_watch_history || 0) === 1,
+    })
   }
   return jsonErr(404, 'not found')
 }

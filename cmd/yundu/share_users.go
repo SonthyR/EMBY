@@ -110,6 +110,7 @@ func ensureShareUserSchema(ctx context.Context, conn *sql.Conn) error {
 		{"share_users", "sort_order", "ALTER TABLE share_users ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"},
 		{"share_users", "is_admin", "ALTER TABLE share_users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0"},
 		{"share_users", "all_sites", "ALTER TABLE share_users ADD COLUMN all_sites INTEGER NOT NULL DEFAULT 0"},
+		{"share_users", "isolate_watch_history", "ALTER TABLE share_users ADD COLUMN isolate_watch_history INTEGER NOT NULL DEFAULT 0"},
 		{"share_user_sites", "sort_order", "ALTER TABLE share_user_sites ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"},
 		{"share_user_sessions", "device_id", "ALTER TABLE share_user_sessions ADD COLUMN device_id TEXT NOT NULL DEFAULT ''"},
 		{"share_user_sessions", "site_account_id", "ALTER TABLE share_user_sessions ADD COLUMN site_account_id INTEGER NOT NULL DEFAULT 0"},
@@ -153,8 +154,10 @@ func ensureShareUserSchema(ctx context.Context, conn *sql.Conn) error {
 	if _, err := conn.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_share_users_danmaku ON share_users(danmaku_token) WHERE danmaku_token <> ''"); err != nil {
 		return err
 	}
-	_, err := conn.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_share_users_route_prefix ON share_users(route_prefix) WHERE route_prefix <> ''")
-	return err
+	if _, err := conn.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_share_users_route_prefix ON share_users(route_prefix) WHERE route_prefix <> ''"); err != nil {
+		return err
+	}
+	return ensureShareWatchHistorySchema(ctx, conn)
 }
 
 func newSharePortalToken() (string, error) {
@@ -279,6 +282,7 @@ type shareUserState struct {
 	passwordHash         string
 	routePrefix          string
 	enabled              bool
+	isolateWatchHistory  bool
 	expiresAt            time.Time
 	quota                int64
 	persistedUsed        int64
@@ -321,6 +325,7 @@ type shareUserRuntime struct {
 	dirtyClientIP map[string]string
 	activity      map[string]*shareSessionActivity
 	playbackTitleSlots chan struct{}
+	watchTracker       *watchHistoryTracker
 	drainTimer    *time.Timer
 	failures            map[string]*shareLoginFailure
 	revoking            map[int64]bool
@@ -350,6 +355,7 @@ func newShareUserRuntime(db *DB, pm *ProxyManager) *shareUserRuntime {
 		dirtyClientIP: make(map[string]string),
 		activity:      make(map[string]*shareSessionActivity),
 		playbackTitleSlots:  make(chan struct{}, playbackTitleLookupSlots),
+		watchTracker:        newWatchHistoryTracker(),
 		failures:            make(map[string]*shareLoginFailure),
 		revoking:            make(map[int64]bool),
 		inflightLoginTokens: make(map[string]int),
@@ -401,25 +407,27 @@ func (rt *shareUserRuntime) reload() error {
 		id                                       int64
 		username, hash, routePrefix, expires     string
 		enabled                                  bool
+		isolateWatchHistory                      bool
 		quota, used                              int64
 		lastWatchedMS                            int64
 		maxDevices, maxConcurrentStreams, resetDay int
 		speedLimit                               int
 		resetPeriod                              string
 	}
-	rows, err := rt.db.db.Query(`SELECT id, username, password_hash, route_prefix, enabled, expires_at, traffic_quota, traffic_used, max_devices, max_concurrent_streams, traffic_reset_day, traffic_reset_period, speed_limit, last_watched_at_ms FROM share_users`)
+	rows, err := rt.db.db.Query(`SELECT id, username, password_hash, route_prefix, enabled, isolate_watch_history, expires_at, traffic_quota, traffic_used, max_devices, max_concurrent_streams, traffic_reset_day, traffic_reset_period, speed_limit, last_watched_at_ms FROM share_users`)
 	if err != nil {
 		return err
 	}
 	var loaded []row
 	for rows.Next() {
 		var item row
-		var enabled int
-		if err := rows.Scan(&item.id, &item.username, &item.hash, &item.routePrefix, &enabled, &item.expires, &item.quota, &item.used, &item.maxDevices, &item.maxConcurrentStreams, &item.resetDay, &item.resetPeriod, &item.speedLimit, &item.lastWatchedMS); err != nil {
+		var enabled, isolateWatch int
+		if err := rows.Scan(&item.id, &item.username, &item.hash, &item.routePrefix, &enabled, &isolateWatch, &item.expires, &item.quota, &item.used, &item.maxDevices, &item.maxConcurrentStreams, &item.resetDay, &item.resetPeriod, &item.speedLimit, &item.lastWatchedMS); err != nil {
 			rows.Close()
 			return err
 		}
 		item.enabled = enabled != 0
+		item.isolateWatchHistory = isolateWatch != 0
 		loaded = append(loaded, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -535,6 +543,7 @@ func (rt *shareUserRuntime) reload() error {
 		state.passwordHash = item.hash
 		state.routePrefix = item.routePrefix
 		state.enabled = item.enabled
+		state.isolateWatchHistory = item.isolateWatchHistory
 		state.expiresAt = rt.db.shareExpiryTime(item.expires)
 		state.quota = item.quota
 		state.persistedUsed = item.used
@@ -3080,6 +3089,7 @@ func (rt *shareUserRuntime) flush() {
 	for hash, ip := range dirtyIPs {
 		_, _ = rt.db.db.Exec(`UPDATE share_user_sessions SET client_ip=? WHERE token_hash=?`, ip, hash)
 	}
+	rt.flushWatchHistory()
 	rt.applyMonthlyResets(time.Now().In(rt.db.shareLocation()))
 	cutoff := time.Now().Add(-shareRevokedTokenRetention).UTC().Format("2006-01-02 15:04:05")
 	_, _ = rt.db.db.Exec(`DELETE FROM share_revoked_tokens WHERE revoked_at < ?`, cutoff)
