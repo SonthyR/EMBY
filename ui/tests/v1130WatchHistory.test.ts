@@ -78,7 +78,7 @@ describe('v1.13.0 MyAccountView watch history', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('我的观影记录')
-    expect(wrapper.text()).toContain('播放器进度独立')
+    expect(wrapper.text()).toContain('跨服统一 · 进度独立')
     expect(wrapper.text()).toContain('Severance S01E01 · Pilot')
     expect(wrapper.text()).toContain('RFC-UHD')
     expect(wrapper.text()).toContain('20 分钟')

@@ -562,15 +562,15 @@ async function changePassword() {
           <div class="block-head">
             <h2 class="dm-heading"><History />我的观影记录</h2>
             <div class="wh-head-right">
-              <span v-if="me.isolate_watch_history || historyData?.isolate_watch_history" class="dm-badge">播放器进度独立</span>
+              <span v-if="me.isolate_watch_history || historyData?.isolate_watch_history" class="dm-badge">跨服统一 · 进度独立</span>
               <UiButton v-if="historyData?.summary?.total_items" variant="ghost" size="sm" :disabled="historyBusy" @click="clearAllHistory">清空</UiButton>
             </div>
           </div>
           <p class="faint hint">
             {{
               me.isolate_watch_history || historyData?.isolate_watch_history
-                ? '已开启账号级独立进度：你的播放进度、已看状态与播放器「继续观看」完全与共用源站账号隔离，互不干扰。'
-                : '跨服汇总你自己在各 Emby 站点的观影历史与观看进度。'
+                ? '已开启个人统一观影进度：不管换服、切服还是新分配服务器，始终沿用你自己的同一套「继续观看 / 接下来 / 已看状态」，且与共用源站账号彻底隔离。'
+                : '你的个人统一观影历史，不受换服、切服或站点变动影响。'
             }}
           </p>
 

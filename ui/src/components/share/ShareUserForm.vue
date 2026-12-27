@@ -343,8 +343,8 @@ async function save() {
         </div>
         <UiSwitch
           v-model="form.isolateWatchHistory"
-          label="独立观影进度（播放器隔离）"
-          description="开启后，该账号的播放进度、已看状态与首页「继续观看 / 接下来」完全由云渡按账号独立保存与下发，不再污染共用源站账号的进度。"
+          label="统一独立观影进度（跨服同步 + 播放器隔离）"
+          description="开启后，该账号拥有自己固定的一套观影记录：既与共用源站账号彻底隔离，又在换服、切服或新分配站点时自动按 TMDB/剧集匹配同步「继续观看 / 接下来 / 已看状态」。"
         />
       </fieldset>
 

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
@@ -25,20 +26,34 @@ const (
 	watchHistoryAutoPlayedRatioDen    = 100
 	watchHistoryMaxBatchIDs           = 40
 	watchHistoryMaxTrackedKeys        = 4096
+	watchHistoryMaxCrossResolve       = 8
+	watchHistoryResolveConcurrency    = 3
+	watchHistoryResolveTimeout        = 4 * time.Second
+	watchSiteMapMissTTL               = 15 * time.Minute
 )
 
-const shareWatchHistorySchemaSQL = `
+var watchHistoryWriteMu sync.Mutex
+
+const shareWatchHistoryV2SchemaSQL = `
 CREATE TABLE IF NOT EXISTS share_watch_history (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	share_user_id INTEGER NOT NULL REFERENCES share_users(id) ON DELETE CASCADE,
-	site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
-	item_id TEXT NOT NULL,
+	media_key TEXT NOT NULL,
+	series_key TEXT NOT NULL DEFAULT '',
+	site_id INTEGER NOT NULL DEFAULT 0,
+	site_name TEXT NOT NULL DEFAULT '',
+	item_id TEXT NOT NULL DEFAULT '',
 	item_type TEXT NOT NULL DEFAULT '',
 	title TEXT NOT NULL DEFAULT '',
 	series_id TEXT NOT NULL DEFAULT '',
 	series_name TEXT NOT NULL DEFAULT '',
 	season_number INTEGER NOT NULL DEFAULT 0,
 	episode_number INTEGER NOT NULL DEFAULT 0,
+	production_year INTEGER NOT NULL DEFAULT 0,
+	tmdb_id TEXT NOT NULL DEFAULT '',
+	imdb_id TEXT NOT NULL DEFAULT '',
+	series_tmdb_id TEXT NOT NULL DEFAULT '',
+	series_imdb_id TEXT NOT NULL DEFAULT '',
 	position_ticks INTEGER NOT NULL DEFAULT 0,
 	runtime_ticks INTEGER NOT NULL DEFAULT 0,
 	played INTEGER NOT NULL DEFAULT 0,
@@ -47,26 +62,276 @@ CREATE TABLE IF NOT EXISTS share_watch_history (
 	next_item_id TEXT NOT NULL DEFAULT '',
 	last_played_at_ms INTEGER NOT NULL DEFAULT 0,
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-	UNIQUE(share_user_id, site_id, item_id)
+	UNIQUE(share_user_id, media_key)
 );
 CREATE INDEX IF NOT EXISTS idx_share_watch_history_user_recent
 	ON share_watch_history(share_user_id, last_played_at_ms DESC);
-CREATE INDEX IF NOT EXISTS idx_share_watch_history_user_site_resume
-	ON share_watch_history(share_user_id, site_id, played, last_played_at_ms DESC);
-CREATE INDEX IF NOT EXISTS idx_share_watch_history_user_site_series
-	ON share_watch_history(share_user_id, site_id, series_id, last_played_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_share_watch_history_user_resume
+	ON share_watch_history(share_user_id, played, last_played_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_share_watch_history_user_series
+	ON share_watch_history(share_user_id, series_key, last_played_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS share_watch_site_map (
+	site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+	media_key TEXT NOT NULL,
+	item_id TEXT NOT NULL DEFAULT '',
+	checked_at_ms INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY(site_id, media_key)
+);
+CREATE INDEX IF NOT EXISTS idx_share_watch_site_map_item
+	ON share_watch_site_map(site_id, item_id);
 `
 
 func ensureShareWatchHistorySchema(ctx context.Context, conn *sql.Conn) error {
-	_, err := conn.ExecContext(ctx, shareWatchHistorySchemaSQL)
-	return err
+	var tableExists int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='share_watch_history'`).Scan(&tableExists); err != nil {
+		return err
+	}
+	if tableExists == 0 {
+		_, err := conn.ExecContext(ctx, shareWatchHistoryV2SchemaSQL)
+		return err
+	}
+
+	var hasMediaKey int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('share_watch_history') WHERE name='media_key'`).Scan(&hasMediaKey); err != nil {
+		return err
+	}
+	if hasMediaKey > 0 {
+		// Already on v2 unified schema; ensure site_map & indexes exist.
+		_, err := conn.ExecContext(ctx, shareWatchHistoryV2SchemaSQL)
+		return err
+	}
+
+	// Upgrade v1.13.0 per-site schema into v1.13.1 user-centric unified schema losslessly.
+	type legacyRow struct {
+		shareUserID, siteID                   int64
+		siteName, itemID, itemType, title     string
+		seriesID, seriesName                  string
+		seasonNum, episodeNum                 int
+		posTicks, runtimeTicks                int64
+		played, playCount                     int
+		watchedSec                            int64
+		nextItemID                            string
+		lastPlayedMS                          int64
+	}
+	rows, err := conn.QueryContext(ctx,
+		`SELECT h.share_user_id, h.site_id, COALESCE(s.name, ''), h.item_id, h.item_type, h.title,
+		        h.series_id, h.series_name, h.season_number, h.episode_number,
+		        h.position_ticks, h.runtime_ticks, h.played, h.play_count, h.watched_seconds,
+		        h.next_item_id, h.last_played_at_ms
+		 FROM share_watch_history h
+		 LEFT JOIN sites s ON s.id = h.site_id
+		 ORDER BY h.last_played_at_ms ASC, h.id ASC`,
+	)
+	if err != nil {
+		return err
+	}
+	var legacy []legacyRow
+	for rows.Next() {
+		var r legacyRow
+		if err := rows.Scan(
+			&r.shareUserID, &r.siteID, &r.siteName, &r.itemID, &r.itemType, &r.title,
+			&r.seriesID, &r.seriesName, &r.seasonNum, &r.episodeNum,
+			&r.posTicks, &r.runtimeTicks, &r.played, &r.playCount, &r.watchedSec,
+			&r.nextItemID, &r.lastPlayedMS,
+		); err != nil {
+			rows.Close()
+			return err
+		}
+		legacy = append(legacy, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS share_watch_history_v2`); err != nil {
+		return err
+	}
+	createV2 := strings.Replace(shareWatchHistoryV2SchemaSQL, "CREATE TABLE IF NOT EXISTS share_watch_history (", "CREATE TABLE share_watch_history_v2 (", 1)
+	// Strip index creation until after rename.
+	if idx := strings.Index(createV2, "CREATE INDEX"); idx > 0 {
+		createV2 = createV2[:idx]
+	}
+	if _, err := conn.ExecContext(ctx, createV2); err != nil {
+		return err
+	}
+
+	nowMS := time.Now().UnixMilli()
+	type mapEntry struct {
+		siteID   int64
+		mediaKey string
+		itemID   string
+	}
+	var mapEntries []mapEntry
+
+	for _, r := range legacy {
+		seriesKey := buildCanonicalSeriesKey("", "", r.seriesName)
+		mediaKey := buildCanonicalMediaKey(r.itemType, r.title, 0, "", "", "", "", r.seriesName, r.seasonNum, r.episodeNum, r.siteID, r.itemID)
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO share_watch_history_v2(
+				share_user_id, media_key, series_key, site_id, site_name, item_id, item_type, title,
+				series_id, series_name, season_number, episode_number,
+				position_ticks, runtime_ticks, played, play_count, watched_seconds, next_item_id, last_played_at_ms
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(share_user_id, media_key) DO UPDATE SET
+				site_id=CASE WHEN excluded.last_played_at_ms >= share_watch_history_v2.last_played_at_ms THEN excluded.site_id ELSE share_watch_history_v2.site_id END,
+				site_name=CASE WHEN excluded.last_played_at_ms >= share_watch_history_v2.last_played_at_ms THEN excluded.site_name ELSE share_watch_history_v2.site_name END,
+				item_id=CASE WHEN excluded.last_played_at_ms >= share_watch_history_v2.last_played_at_ms THEN excluded.item_id ELSE share_watch_history_v2.item_id END,
+				position_ticks=CASE WHEN excluded.last_played_at_ms >= share_watch_history_v2.last_played_at_ms THEN excluded.position_ticks ELSE share_watch_history_v2.position_ticks END,
+				runtime_ticks=MAX(share_watch_history_v2.runtime_ticks, excluded.runtime_ticks),
+				played=CASE WHEN excluded.last_played_at_ms >= share_watch_history_v2.last_played_at_ms THEN excluded.played ELSE share_watch_history_v2.played END,
+				play_count=MAX(share_watch_history_v2.play_count, excluded.play_count),
+				watched_seconds=share_watch_history_v2.watched_seconds + excluded.watched_seconds,
+				last_played_at_ms=MAX(share_watch_history_v2.last_played_at_ms, excluded.last_played_at_ms)`,
+			r.shareUserID, mediaKey, seriesKey, r.siteID, r.siteName, r.itemID, r.itemType, r.title,
+			r.seriesID, r.seriesName, r.seasonNum, r.episodeNum,
+			r.posTicks, r.runtimeTicks, r.played, r.playCount, r.watchedSec, r.nextItemID, r.lastPlayedMS,
+		); err != nil {
+			return err
+		}
+		if r.siteID > 0 && r.itemID != "" {
+			mapEntries = append(mapEntries, mapEntry{siteID: r.siteID, mediaKey: mediaKey, itemID: r.itemID})
+			if seriesKey != "" && r.seriesID != "" {
+				mapEntries = append(mapEntries, mapEntry{siteID: r.siteID, mediaKey: seriesKey, itemID: r.seriesID})
+			}
+		}
+	}
+
+	if _, err := conn.ExecContext(ctx, `DROP TABLE share_watch_history`); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE share_watch_history_v2 RENAME TO share_watch_history`); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, shareWatchHistoryV2SchemaSQL); err != nil {
+		return err
+	}
+	for _, m := range mapEntries {
+		_, _ = conn.ExecContext(ctx,
+			`INSERT INTO share_watch_site_map(site_id, media_key, item_id, checked_at_ms) VALUES(?,?,?,?)
+			 ON CONFLICT(site_id, media_key) DO UPDATE SET item_id=excluded.item_id, checked_at_ms=excluded.checked_at_ms`,
+			m.siteID, m.mediaKey, m.itemID, nowMS,
+		)
+	}
+	return nil
 }
 
-// ShareWatchHistoryItem represents one user's watch progress/history record
-// for an Emby item on a specific site.
+// ---------------------------------------------------------------------------
+// Canonical cross-server media identity helpers
+
+func normalizeWatchKeyText(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func normalizeProviderID(raw string) string {
+	return strings.TrimSpace(raw)
+}
+
+func extractProviderIDsFromMap(raw any) (tmdbID, imdbID string) {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) == 0 {
+		return "", ""
+	}
+	for k, v := range m {
+		strVal, _ := v.(string)
+		strVal = strings.TrimSpace(strVal)
+		if strVal == "" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "tmdb":
+			if tmdbID == "" {
+				tmdbID = strVal
+			}
+		case "imdb":
+			if imdbID == "" {
+				imdbID = strings.ToLower(strVal)
+			}
+		}
+	}
+	return tmdbID, imdbID
+}
+
+func tempWatchMediaKey(siteID int64, itemID string) string {
+	return fmt.Sprintf("site:%d:item:%s", siteID, strings.TrimSpace(itemID))
+}
+
+func isTempWatchMediaKey(key string) bool {
+	return strings.HasPrefix(key, "site:")
+}
+
+func buildCanonicalSeriesKey(seriesTMDB, seriesIMDB, seriesName string) string {
+	if id := normalizeProviderID(seriesTMDB); id != "" {
+		return "series:tmdb:" + id
+	}
+	if id := strings.ToLower(normalizeProviderID(seriesIMDB)); id != "" {
+		return "series:imdb:" + id
+	}
+	if norm := normalizeWatchKeyText(seriesName); norm != "" {
+		return "series:name:" + norm
+	}
+	return ""
+}
+
+func buildEpisodeMediaKey(seriesKey string, seasonNum, episodeNum int) string {
+	if seriesKey == "" || episodeNum <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("ep:%s:s%de%d", seriesKey, max(0, seasonNum), episodeNum)
+}
+
+func buildCanonicalMediaKey(itemType, title string, year int, tmdbID, imdbID, seriesTMDB, seriesIMDB, seriesName string, seasonNum, episodeNum int, siteID int64, itemID string) string {
+	if strings.EqualFold(strings.TrimSpace(itemType), "Episode") {
+		sKey := buildCanonicalSeriesKey(seriesTMDB, seriesIMDB, seriesName)
+		if epKey := buildEpisodeMediaKey(sKey, seasonNum, episodeNum); epKey != "" {
+			return epKey
+		}
+		if id := normalizeProviderID(tmdbID); id != "" {
+			return "ep:tmdb:" + id
+		}
+		if id := strings.ToLower(normalizeProviderID(imdbID)); id != "" {
+			return "ep:imdb:" + id
+		}
+		return tempWatchMediaKey(siteID, itemID)
+	}
+	if id := normalizeProviderID(tmdbID); id != "" {
+		return "movie:tmdb:" + id
+	}
+	if id := strings.ToLower(normalizeProviderID(imdbID)); id != "" {
+		return "movie:imdb:" + id
+	}
+	if norm := normalizeWatchKeyText(title); norm != "" {
+		if year > 1800 && year < 2200 {
+			return fmt.Sprintf("movie:name:%s:%d", norm, year)
+		}
+		return "movie:name:" + norm
+	}
+	return tempWatchMediaKey(siteID, itemID)
+}
+
+// ---------------------------------------------------------------------------
+// Data DTOs
+
+// ShareWatchHistoryItem represents one user's unified cross-server watch
+// progress/history record for a movie or episode.
 type ShareWatchHistoryItem struct {
 	ID              int64   `json:"id"`
 	ShareUserID     int64   `json:"share_user_id,omitempty"`
+	MediaKey        string  `json:"media_key,omitempty"`
+	SeriesKey       string  `json:"-"`
 	SiteID          int64   `json:"site_id"`
 	SiteName        string  `json:"site_name"`
 	ItemID          string  `json:"item_id"`
@@ -76,6 +341,11 @@ type ShareWatchHistoryItem struct {
 	SeriesName      string  `json:"series_name,omitempty"`
 	SeasonNumber    int     `json:"season_number,omitempty"`
 	EpisodeNumber   int     `json:"episode_number,omitempty"`
+	ProductionYear  int     `json:"production_year,omitempty"`
+	TMDBID          string  `json:"tmdb_id,omitempty"`
+	IMDBID          string  `json:"imdb_id,omitempty"`
+	SeriesTMDBID    string  `json:"series_tmdb_id,omitempty"`
+	SeriesIMDBID    string  `json:"series_imdb_id,omitempty"`
 	PositionTicks   int64   `json:"position_ticks"`
 	RuntimeTicks    int64   `json:"runtime_ticks"`
 	ProgressPercent float64 `json:"progress_percent"`
@@ -137,34 +407,13 @@ func watchPositionMeetsAutoPlayed(positionTicks, runtimeTicks int64) bool {
 	return positionTicks*watchHistoryAutoPlayedRatioDen >= runtimeTicks*watchHistoryAutoPlayedRatioNum
 }
 
-func formatWatchHistoryDisplayTitle(item ShareWatchHistoryItem) string {
-	name := strings.TrimSpace(item.Title)
-	series := strings.TrimSpace(item.SeriesName)
-	if strings.EqualFold(item.ItemType, "Episode") && series != "" {
-		if item.SeasonNumber >= 0 && item.EpisodeNumber > 0 {
-			ep := fmt.Sprintf("S%02dE%02d", item.SeasonNumber, item.EpisodeNumber)
-			if name != "" && !strings.EqualFold(name, series) && !strings.Contains(name, ep) {
-				return fmt.Sprintf("%s %s · %s", series, ep, name)
-			}
-			return fmt.Sprintf("%s %s", series, ep)
-		}
-		if name != "" && !strings.EqualFold(name, series) {
-			return series + " · " + name
-		}
-		return series
-	}
-	if name != "" {
-		return name
-	}
-	return item.ItemID
-}
-
 // ---------------------------------------------------------------------------
-// Database persistence
+// Database persistence (unified per-user watch history + per-site item_id map)
 
 type watchProgressUpsert struct {
 	ShareUserID    int64
 	SiteID         int64
+	SiteName       string
 	ItemID         string
 	PositionTicks  int64
 	HasPosition    bool
@@ -173,25 +422,101 @@ type watchProgressUpsert struct {
 	LastPlayedAtMS int64
 }
 
+func (d *DB) lookupMediaKeyBySiteItem(siteID int64, itemID string) string {
+	if d == nil || d.db == nil || siteID <= 0 || itemID == "" {
+		return ""
+	}
+	var key string
+	err := d.db.QueryRow(
+		`SELECT media_key FROM share_watch_site_map WHERE site_id=? AND item_id=? ORDER BY checked_at_ms DESC LIMIT 1`,
+		siteID, itemID,
+	).Scan(&key)
+	if err != nil {
+		return ""
+	}
+	return key
+}
+
+func (d *DB) upsertShareWatchSiteMap(siteID int64, mediaKey, itemID string, checkedAtMS int64) {
+	if d == nil || d.db == nil || siteID <= 0 || strings.TrimSpace(mediaKey) == "" {
+		return
+	}
+	if checkedAtMS <= 0 {
+		checkedAtMS = time.Now().UnixMilli()
+	}
+	_, _ = d.db.Exec(
+		`INSERT INTO share_watch_site_map(site_id, media_key, item_id, checked_at_ms) VALUES(?,?,?,?)
+		 ON CONFLICT(site_id, media_key) DO UPDATE SET item_id=excluded.item_id, checked_at_ms=excluded.checked_at_ms`,
+		siteID, mediaKey, strings.TrimSpace(itemID), checkedAtMS,
+	)
+}
+
+func (d *DB) lookupShareWatchSiteMap(siteID int64, mediaKey string) (itemID string, checkedAtMS int64, found bool) {
+	if d == nil || d.db == nil || siteID <= 0 || strings.TrimSpace(mediaKey) == "" {
+		return "", 0, false
+	}
+	err := d.db.QueryRow(
+		`SELECT item_id, checked_at_ms FROM share_watch_site_map WHERE site_id=? AND media_key=?`,
+		siteID, mediaKey,
+	).Scan(&itemID, &checkedAtMS)
+	if err != nil {
+		return "", 0, false
+	}
+	return itemID, checkedAtMS, true
+}
+
+func (d *DB) resolveUserMediaKeyForSiteItem(userID, siteID int64, itemID string) string {
+	if mapped := d.lookupMediaKeyBySiteItem(siteID, itemID); mapped != "" {
+		// Verify user actually has this key or use canonical mapped key so cross-server plays merge immediately.
+		return mapped
+	}
+	// Also check if user already has a row whose last site_id+item_id matches.
+	var key string
+	if err := d.db.QueryRow(
+		`SELECT media_key FROM share_watch_history WHERE share_user_id=? AND site_id=? AND item_id=? LIMIT 1`,
+		userID, siteID, itemID,
+	).Scan(&key); err == nil && key != "" {
+		return key
+	}
+	return tempWatchMediaKey(siteID, itemID)
+}
+
+func (d *DB) siteNameSnapshot(siteID int64, fallback string) string {
+	if strings.TrimSpace(fallback) != "" {
+		return strings.TrimSpace(fallback)
+	}
+	if d == nil || d.db == nil || siteID <= 0 {
+		return ""
+	}
+	var name string
+	if err := d.db.QueryRow(`SELECT name FROM sites WHERE id=?`, siteID).Scan(&name); err == nil {
+		return name
+	}
+	return ""
+}
+
 func (d *DB) upsertShareWatchHistoryProgress(u watchProgressUpsert) (becamePlayed bool, seriesID string, err error) {
 	if d == nil || d.db == nil || u.ShareUserID <= 0 || u.SiteID <= 0 || !validPlaybackTitlePathID(u.ItemID) {
 		return false, "", nil
 	}
+	watchHistoryWriteMu.Lock()
+	defer watchHistoryWriteMu.Unlock()
 	nowMS := u.LastPlayedAtMS
 	if nowMS <= 0 {
 		nowMS = time.Now().UnixMilli()
 	}
 	posTicks := max(int64(0), u.PositionTicks)
 	deltaSec := max(int64(0), u.WatchedDelta)
+	mediaKey := d.resolveUserMediaKeyForSiteItem(u.ShareUserID, u.SiteID, u.ItemID)
+	siteName := d.siteNameSnapshot(u.SiteID, u.SiteName)
 
 	var existingRuntime, existingPos int64
 	var existingPlayed, existingPlayCount int
 	var existingSeriesID string
 	scanErr := d.db.QueryRow(
-		`SELECT runtime_ticks, position_ticks, played, play_count, series_id FROM share_watch_history WHERE share_user_id=? AND site_id=? AND item_id=?`,
-		u.ShareUserID, u.SiteID, u.ItemID,
+		`SELECT runtime_ticks, position_ticks, played, play_count, series_id FROM share_watch_history WHERE share_user_id=? AND media_key=?`,
+		u.ShareUserID, mediaKey,
 	).Scan(&existingRuntime, &existingPos, &existingPlayed, &existingPlayCount, &existingSeriesID)
-
 	if scanErr != nil && scanErr != sql.ErrNoRows {
 		return false, "", scanErr
 	}
@@ -211,7 +536,6 @@ func (d *DB) upsertShareWatchHistoryProgress(u watchProgressUpsert) (becamePlaye
 		nextPlayed = 1
 		nextPos = 0
 	} else if u.HasPosition && posTicks > 0 && !watchPositionMeetsAutoPlayed(posTicks, existingRuntime) {
-		// User actively resumed or rewound an item; make sure it shows as in-progress.
 		if existingPlayed == 1 && (existingRuntime <= 0 || posTicks < existingRuntime*85/100) {
 			nextPlayed = 0
 		}
@@ -219,82 +543,200 @@ func (d *DB) upsertShareWatchHistoryProgress(u watchProgressUpsert) (becamePlaye
 
 	if scanErr == sql.ErrNoRows {
 		_, err = d.db.Exec(
-			`INSERT INTO share_watch_history(share_user_id, site_id, item_id, position_ticks, played, play_count, watched_seconds, last_played_at_ms, updated_at)
-			 VALUES(?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)`,
-			u.ShareUserID, u.SiteID, u.ItemID, nextPos, nextPlayed, nextPlayCount, deltaSec, nowMS,
+			`INSERT INTO share_watch_history(
+				share_user_id, media_key, site_id, site_name, item_id,
+				position_ticks, played, play_count, watched_seconds, last_played_at_ms, updated_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)`,
+			u.ShareUserID, mediaKey, u.SiteID, siteName, u.ItemID,
+			nextPos, nextPlayed, nextPlayCount, deltaSec, nowMS,
 		)
 		if err != nil {
 			return false, "", err
 		}
+		d.upsertShareWatchSiteMap(u.SiteID, mediaKey, u.ItemID, nowMS)
 		d.pruneShareWatchHistoryForUser(u.ShareUserID)
 		return becamePlayed, existingSeriesID, nil
 	}
 
 	_, err = d.db.Exec(
 		`UPDATE share_watch_history
-		 SET position_ticks=?, played=?, play_count=?, watched_seconds=watched_seconds+?, last_played_at_ms=MAX(last_played_at_ms, ?), updated_at=CURRENT_TIMESTAMP
-		 WHERE share_user_id=? AND site_id=? AND item_id=?`,
-		nextPos, nextPlayed, nextPlayCount, deltaSec, nowMS, u.ShareUserID, u.SiteID, u.ItemID,
+		 SET site_id=?, site_name=CASE WHEN ?<>'' THEN ? ELSE site_name END, item_id=?,
+		     position_ticks=?, played=?, play_count=?, watched_seconds=watched_seconds+?,
+		     last_played_at_ms=MAX(last_played_at_ms, ?), updated_at=CURRENT_TIMESTAMP
+		 WHERE share_user_id=? AND media_key=?`,
+		u.SiteID, siteName, siteName, u.ItemID,
+		nextPos, nextPlayed, nextPlayCount, deltaSec, nowMS,
+		u.ShareUserID, mediaKey,
 	)
+	if err == nil {
+		d.upsertShareWatchSiteMap(u.SiteID, mediaKey, u.ItemID, nowMS)
+	}
 	return becamePlayed, existingSeriesID, err
 }
 
-func (d *DB) enrichShareWatchHistoryMetadata(userID, siteID int64, itemID string, meta playbackItemMetadata) (becamePlayed bool, err error) {
+func (d *DB) enrichShareWatchHistoryMetadata(userID, siteID int64, siteName, itemID string, meta playbackItemMetadata) (becamePlayed bool, err error) {
 	if d == nil || d.db == nil || userID <= 0 || siteID <= 0 || !validPlaybackTitlePathID(itemID) {
 		return false, nil
 	}
-	if meta.title == "" && meta.itemName == "" && meta.runtimeTicks <= 0 && meta.seriesID == "" {
+	if meta.title == "" && meta.itemName == "" && meta.runtimeTicks <= 0 && meta.seriesID == "" && meta.tmdbID == "" {
 		return false, nil
 	}
-	var existingPos int64
-	var existingPlayed, existingPlayCount int
-	scanErr := d.db.QueryRow(
-		`SELECT position_ticks, played, play_count FROM share_watch_history WHERE share_user_id=? AND site_id=? AND item_id=?`,
-		userID, siteID, itemID,
-	).Scan(&existingPos, &existingPlayed, &existingPlayCount)
-	if scanErr == sql.ErrNoRows {
-		return false, nil
-	}
-	if scanErr != nil {
-		return false, scanErr
-	}
-	nextPos := existingPos
-	nextPlayed := existingPlayed
-	nextPlayCount := existingPlayCount
-	if meta.runtimeTicks > 0 && existingPlayed == 0 && watchPositionMeetsAutoPlayed(existingPos, meta.runtimeTicks) {
-		becamePlayed = true
-		nextPlayed = 1
-		nextPos = 0
-		nextPlayCount = max(existingPlayCount+1, 1)
-	}
+	watchHistoryWriteMu.Lock()
+	defer watchHistoryWriteMu.Unlock()
+
+	nowMS := time.Now().UnixMilli()
 	title := strings.TrimSpace(meta.itemName)
 	if title == "" {
 		title = strings.TrimSpace(meta.title)
 	}
+	seriesKey := buildCanonicalSeriesKey(meta.seriesTmdbID, meta.seriesImdbID, meta.seriesName)
+	canonicalKey := buildCanonicalMediaKey(
+		meta.itemType, title, meta.productionYear,
+		meta.tmdbID, meta.imdbID,
+		meta.seriesTmdbID, meta.seriesImdbID, meta.seriesName,
+		meta.seasonNumber, meta.episodeNumber,
+		siteID, itemID,
+	)
+	tempKey := tempWatchMediaKey(siteID, itemID)
+	siteName = d.siteNameSnapshot(siteID, siteName)
+
+	// Locate current row (either already under canonicalKey, or still under tempKey).
+	type rowState struct {
+		id, posTicks, runtimeTicks, watchedSec, lastPlayedMS int64
+		played, playCount                                    int
+	}
+	readRow := func(k string) (*rowState, error) {
+		var s rowState
+		err := d.db.QueryRow(
+			`SELECT id, position_ticks, runtime_ticks, played, play_count, watched_seconds, last_played_at_ms
+			 FROM share_watch_history WHERE share_user_id=? AND media_key=?`,
+			userID, k,
+		).Scan(&s.id, &s.posTicks, &s.runtimeTicks, &s.played, &s.playCount, &s.watchedSec, &s.lastPlayedMS)
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &s, nil
+	}
+
+	canonRow, err := readRow(canonicalKey)
+	if err != nil {
+		return false, err
+	}
+	var tempRow *rowState
+	if tempKey != canonicalKey {
+		tempRow, err = readRow(tempKey)
+		if err != nil {
+			return false, err
+		}
+	}
+	if canonRow == nil && tempRow == nil {
+		return false, nil
+	}
+
+	// Merge tempRow into canonRow if both exist (cross-server merge!), or promote tempRow -> canonicalKey!
+	var finalPos, finalWatched, finalLastMS int64
+	var finalPlayed, finalPlayCount int
+	var prevPlayed int
+
+	switch {
+	case canonRow != nil && tempRow != nil:
+		prevPlayed = canonRow.played
+		if tempRow.lastPlayedMS >= canonRow.lastPlayedMS {
+			finalPos = tempRow.posTicks
+			finalPlayed = tempRow.played
+			finalLastMS = tempRow.lastPlayedMS
+		} else {
+			finalPos = canonRow.posTicks
+			finalPlayed = canonRow.played
+			finalLastMS = canonRow.lastPlayedMS
+		}
+		finalPlayCount = max(canonRow.playCount, tempRow.playCount)
+		finalWatched = canonRow.watchedSec + tempRow.watchedSec
+		_, _ = d.db.Exec(`DELETE FROM share_watch_history WHERE id=?`, tempRow.id)
+		_, _ = d.db.Exec(`DELETE FROM share_watch_site_map WHERE site_id=? AND media_key=?`, siteID, tempKey)
+	case canonRow != nil:
+		prevPlayed = canonRow.played
+		finalPos = canonRow.posTicks
+		finalPlayed = canonRow.played
+		finalPlayCount = canonRow.playCount
+		finalWatched = canonRow.watchedSec
+		finalLastMS = canonRow.lastPlayedMS
+	default:
+		// Only tempRow exists -> promote media_key in place to canonicalKey!
+		prevPlayed = tempRow.played
+		finalPos = tempRow.posTicks
+		finalPlayed = tempRow.played
+		finalPlayCount = tempRow.playCount
+		finalWatched = tempRow.watchedSec
+		finalLastMS = tempRow.lastPlayedMS
+		if _, err := d.db.Exec(`UPDATE share_watch_history SET media_key=? WHERE id=?`, canonicalKey, tempRow.id); err != nil {
+			return false, err
+		}
+		_, _ = d.db.Exec(`DELETE FROM share_watch_site_map WHERE site_id=? AND media_key=?`, siteID, tempKey)
+	}
+
+	if meta.runtimeTicks > 0 && finalPlayed == 0 && watchPositionMeetsAutoPlayed(finalPos, meta.runtimeTicks) {
+		if prevPlayed == 0 {
+			becamePlayed = true
+		}
+		finalPlayed = 1
+		finalPos = 0
+		finalPlayCount = max(finalPlayCount+1, 1)
+	}
+
 	_, err = d.db.Exec(
 		`UPDATE share_watch_history
-		 SET item_type=CASE WHEN ?<>'' THEN ? ELSE item_type END,
+		 SET series_key=CASE WHEN ?<>'' THEN ? ELSE series_key END,
+		     site_id=?,
+		     site_name=CASE WHEN ?<>'' THEN ? ELSE site_name END,
+		     item_id=?,
+		     item_type=CASE WHEN ?<>'' THEN ? ELSE item_type END,
 		     title=CASE WHEN ?<>'' THEN ? ELSE title END,
 		     series_id=CASE WHEN ?<>'' THEN ? ELSE series_id END,
 		     series_name=CASE WHEN ?<>'' THEN ? ELSE series_name END,
 		     season_number=CASE WHEN ?>0 OR ?<>'' THEN ? ELSE season_number END,
 		     episode_number=CASE WHEN ?>0 THEN ? ELSE episode_number END,
+		     production_year=CASE WHEN ?>0 THEN ? ELSE production_year END,
+		     tmdb_id=CASE WHEN ?<>'' THEN ? ELSE tmdb_id END,
+		     imdb_id=CASE WHEN ?<>'' THEN ? ELSE imdb_id END,
+		     series_tmdb_id=CASE WHEN ?<>'' THEN ? ELSE series_tmdb_id END,
+		     series_imdb_id=CASE WHEN ?<>'' THEN ? ELSE series_imdb_id END,
 		     runtime_ticks=CASE WHEN ?>0 THEN ? ELSE runtime_ticks END,
 		     position_ticks=?,
 		     played=?,
 		     play_count=?,
+		     watched_seconds=?,
+		     last_played_at_ms=MAX(last_played_at_ms, ?),
 		     updated_at=CURRENT_TIMESTAMP
-		 WHERE share_user_id=? AND site_id=? AND item_id=?`,
+		 WHERE share_user_id=? AND media_key=?`,
+		seriesKey, seriesKey,
+		siteID,
+		siteName, siteName,
+		itemID,
 		meta.itemType, meta.itemType,
 		title, title,
 		meta.seriesID, meta.seriesID,
 		meta.seriesName, meta.seriesName,
 		meta.seasonNumber, meta.seriesID, meta.seasonNumber,
 		meta.episodeNumber, meta.episodeNumber,
+		meta.productionYear, meta.productionYear,
+		meta.tmdbID, meta.tmdbID,
+		meta.imdbID, meta.imdbID,
+		meta.seriesTmdbID, meta.seriesTmdbID,
+		meta.seriesImdbID, meta.seriesImdbID,
 		meta.runtimeTicks, meta.runtimeTicks,
-		nextPos, nextPlayed, nextPlayCount,
-		userID, siteID, itemID,
+		finalPos, finalPlayed, finalPlayCount, finalWatched, finalLastMS,
+		userID, canonicalKey,
 	)
+	if err == nil {
+		d.upsertShareWatchSiteMap(siteID, canonicalKey, itemID, nowMS)
+		if seriesKey != "" && validPlaybackTitlePathID(meta.seriesID) {
+			d.upsertShareWatchSiteMap(siteID, seriesKey, meta.seriesID, nowMS)
+		}
+	}
 	return becamePlayed, err
 }
 
@@ -302,25 +744,31 @@ func (d *DB) setShareWatchHistoryNextItem(userID, siteID int64, itemID, nextItem
 	if d == nil || d.db == nil || userID <= 0 || siteID <= 0 || !validPlaybackTitlePathID(itemID) || !validPlaybackTitlePathID(nextItemID) {
 		return nil
 	}
+	mediaKey := d.resolveUserMediaKeyForSiteItem(userID, siteID, itemID)
 	_, err := d.db.Exec(
-		`UPDATE share_watch_history SET next_item_id=?, updated_at=CURRENT_TIMESTAMP WHERE share_user_id=? AND site_id=? AND item_id=?`,
-		nextItemID, userID, siteID, itemID,
+		`UPDATE share_watch_history SET next_item_id=?, updated_at=CURRENT_TIMESTAMP WHERE share_user_id=? AND media_key=?`,
+		nextItemID, userID, mediaKey,
 	)
 	return err
 }
 
-func (d *DB) setShareWatchHistoryPlayed(userID, siteID int64, itemID string, played bool, nowMS int64) (ShareWatchHistoryItem, error) {
+func (d *DB) setShareWatchHistoryPlayed(userID, siteID int64, siteName, itemID string, played bool, nowMS int64) (ShareWatchHistoryItem, error) {
 	if d == nil || d.db == nil || userID <= 0 || siteID <= 0 || !validPlaybackTitlePathID(itemID) {
 		return ShareWatchHistoryItem{}, nil
 	}
+	watchHistoryWriteMu.Lock()
+	defer watchHistoryWriteMu.Unlock()
 	if nowMS <= 0 {
 		nowMS = time.Now().UnixMilli()
 	}
+	mediaKey := d.resolveUserMediaKeyForSiteItem(userID, siteID, itemID)
+	siteName = d.siteNameSnapshot(siteID, siteName)
+
 	var existingPlayCount int
 	var existingRuntime int64
 	scanErr := d.db.QueryRow(
-		`SELECT play_count, runtime_ticks FROM share_watch_history WHERE share_user_id=? AND site_id=? AND item_id=?`,
-		userID, siteID, itemID,
+		`SELECT play_count, runtime_ticks FROM share_watch_history WHERE share_user_id=? AND media_key=?`,
+		userID, mediaKey,
 	).Scan(&existingPlayCount, &existingRuntime)
 	if scanErr != nil && scanErr != sql.ErrNoRows {
 		return ShareWatchHistoryItem{}, scanErr
@@ -333,28 +781,35 @@ func (d *DB) setShareWatchHistoryPlayed(userID, siteID int64, itemID string, pla
 	}
 	if scanErr == sql.ErrNoRows {
 		_, err := d.db.Exec(
-			`INSERT INTO share_watch_history(share_user_id, site_id, item_id, position_ticks, played, play_count, last_played_at_ms, updated_at)
-			 VALUES(?,?,?,0,?,?,?,CURRENT_TIMESTAMP)`,
-			userID, siteID, itemID, nextPlayed, nextPlayCount, nowMS,
+			`INSERT INTO share_watch_history(
+				share_user_id, media_key, site_id, site_name, item_id,
+				position_ticks, played, play_count, last_played_at_ms, updated_at
+			) VALUES(?,?,?,?,?,0,?,?,?,CURRENT_TIMESTAMP)`,
+			userID, mediaKey, siteID, siteName, itemID, nextPlayed, nextPlayCount, nowMS,
 		)
 		if err != nil {
 			return ShareWatchHistoryItem{}, err
 		}
+		d.upsertShareWatchSiteMap(siteID, mediaKey, itemID, nowMS)
 		d.pruneShareWatchHistoryForUser(userID)
 	} else {
 		_, err := d.db.Exec(
 			`UPDATE share_watch_history
-			 SET position_ticks=0, played=?, play_count=?, last_played_at_ms=MAX(last_played_at_ms, ?), updated_at=CURRENT_TIMESTAMP
-			 WHERE share_user_id=? AND site_id=? AND item_id=?`,
-			nextPlayed, nextPlayCount, nowMS, userID, siteID, itemID,
+			 SET site_id=?, site_name=CASE WHEN ?<>'' THEN ? ELSE site_name END, item_id=?,
+			     position_ticks=0, played=?, play_count=?, last_played_at_ms=MAX(last_played_at_ms, ?), updated_at=CURRENT_TIMESTAMP
+			 WHERE share_user_id=? AND media_key=?`,
+			siteID, siteName, siteName, itemID, nextPlayed, nextPlayCount, nowMS, userID, mediaKey,
 		)
 		if err != nil {
 			return ShareWatchHistoryItem{}, err
 		}
+		d.upsertShareWatchSiteMap(siteID, mediaKey, itemID, nowMS)
 	}
 	return ShareWatchHistoryItem{
 		ShareUserID:    userID,
+		MediaKey:       mediaKey,
 		SiteID:         siteID,
+		SiteName:       siteName,
 		ItemID:         itemID,
 		PositionTicks:  0,
 		RuntimeTicks:   existingRuntime,
@@ -380,82 +835,224 @@ func (d *DB) pruneShareWatchHistoryForUser(userID int64) {
 	)
 }
 
-func (d *DB) lookupShareWatchHistoryByItemIDs(userID, siteID int64, itemIDs []string) (map[string]ShareWatchHistoryItem, error) {
-	result := make(map[string]ShareWatchHistoryItem)
-	if d == nil || d.db == nil || userID <= 0 || siteID <= 0 || len(itemIDs) == 0 {
-		return result, nil
+// userWatchIndex provides O(1) cross-server matching of Emby response items
+// against a user's single unified watch history.
+type userWatchIndex struct {
+	byMediaKey      map[string]ShareWatchHistoryItem
+	bySiteItemID    map[string]ShareWatchHistoryItem
+	byMovieTMDB     map[string]ShareWatchHistoryItem
+	byMovieIMDB     map[string]ShareWatchHistoryItem
+	byMovieNameYear map[string]ShareWatchHistoryItem
+	byMovieName     map[string]ShareWatchHistoryItem
+	byEpSeriesName  map[string]ShareWatchHistoryItem
+	byEpTMDB        map[string]ShareWatchHistoryItem
+	byEpIMDB        map[string]ShareWatchHistoryItem
+}
+
+func (d *DB) loadUserWatchIndexForSite(userID, siteID int64) (*userWatchIndex, error) {
+	idx := &userWatchIndex{
+		byMediaKey:      make(map[string]ShareWatchHistoryItem),
+		bySiteItemID:    make(map[string]ShareWatchHistoryItem),
+		byMovieTMDB:     make(map[string]ShareWatchHistoryItem),
+		byMovieIMDB:     make(map[string]ShareWatchHistoryItem),
+		byMovieNameYear: make(map[string]ShareWatchHistoryItem),
+		byMovieName:     make(map[string]ShareWatchHistoryItem),
+		byEpSeriesName:  make(map[string]ShareWatchHistoryItem),
+		byEpTMDB:        make(map[string]ShareWatchHistoryItem),
+		byEpIMDB:        make(map[string]ShareWatchHistoryItem),
 	}
-	dedup := make([]string, 0, len(itemIDs))
-	seen := make(map[string]struct{}, len(itemIDs))
-	for _, id := range itemIDs {
-		trimmed := strings.TrimSpace(id)
-		if trimmed == "" {
-			continue
-		}
-		if _, ok := seen[trimmed]; ok {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		dedup = append(dedup, trimmed)
+	if d == nil || d.db == nil || userID <= 0 {
+		return idx, nil
 	}
-	if len(dedup) == 0 {
-		return result, nil
-	}
-	idsJSON, err := json.Marshal(dedup)
-	if err != nil {
-		return nil, err
-	}
+
 	rows, err := d.db.Query(
-		`SELECT id, item_id, item_type, title, series_id, series_name, season_number, episode_number,
+		`SELECT id, media_key, series_key, site_id, site_name, item_id, item_type, title,
+		        series_id, series_name, season_number, episode_number, production_year,
+		        tmdb_id, imdb_id, series_tmdb_id, series_imdb_id,
 		        position_ticks, runtime_ticks, played, play_count, watched_seconds, next_item_id, last_played_at_ms
 		 FROM share_watch_history
-		 WHERE share_user_id=? AND site_id=? AND item_id IN (SELECT value FROM json_each(?))`,
-		userID, siteID, string(idsJSON),
+		 WHERE share_user_id=?
+		 ORDER BY last_played_at_ms DESC`,
+		userID,
 	)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var item ShareWatchHistoryItem
 		var played int
 		if err := rows.Scan(
-			&item.ID, &item.ItemID, &item.ItemType, &item.Title, &item.SeriesID, &item.SeriesName,
-			&item.SeasonNumber, &item.EpisodeNumber, &item.PositionTicks, &item.RuntimeTicks,
-			&played, &item.PlayCount, &item.WatchedSeconds, &item.NextItemID, &item.LastPlayedAtMS,
+			&item.ID, &item.MediaKey, &item.SeriesKey, &item.SiteID, &item.SiteName, &item.ItemID,
+			&item.ItemType, &item.Title, &item.SeriesID, &item.SeriesName,
+			&item.SeasonNumber, &item.EpisodeNumber, &item.ProductionYear,
+			&item.TMDBID, &item.IMDBID, &item.SeriesTMDBID, &item.SeriesIMDBID,
+			&item.PositionTicks, &item.RuntimeTicks, &played, &item.PlayCount,
+			&item.WatchedSeconds, &item.NextItemID, &item.LastPlayedAtMS,
 		); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		item.ShareUserID = userID
-		item.SiteID = siteID
 		item.Played = played != 0
 		item.ProgressPercent = computeWatchProgressPercent(item.PositionTicks, item.RuntimeTicks, item.Played)
 		if item.LastPlayedAtMS > 0 {
 			item.LastPlayedAt = time.UnixMilli(item.LastPlayedAtMS).UTC().Format(time.RFC3339)
 		}
-		result[item.ItemID] = item
+		idx.byMediaKey[item.MediaKey] = item
+		if item.SiteID == siteID && item.ItemID != "" {
+			idx.bySiteItemID[item.ItemID] = item
+		}
+		if strings.EqualFold(item.ItemType, "Episode") {
+			if item.TMDBID != "" {
+				idx.byEpTMDB[item.TMDBID] = item
+			}
+			if item.IMDBID != "" {
+				idx.byEpIMDB[strings.ToLower(item.IMDBID)] = item
+			}
+			if normSeries := normalizeWatchKeyText(item.SeriesName); normSeries != "" && item.EpisodeNumber > 0 {
+				epNameKey := fmt.Sprintf("%s:s%de%d", normSeries, max(0, item.SeasonNumber), item.EpisodeNumber)
+				if _, exists := idx.byEpSeriesName[epNameKey]; !exists {
+					idx.byEpSeriesName[epNameKey] = item
+				}
+			}
+		} else {
+			if item.TMDBID != "" {
+				idx.byMovieTMDB[item.TMDBID] = item
+			}
+			if item.IMDBID != "" {
+				idx.byMovieIMDB[strings.ToLower(item.IMDBID)] = item
+			}
+			if normTitle := normalizeWatchKeyText(item.Title); normTitle != "" {
+				if item.ProductionYear > 1800 {
+					idx.byMovieNameYear[fmt.Sprintf("%s:%d", normTitle, item.ProductionYear)] = item
+				}
+				if _, exists := idx.byMovieName[normTitle]; !exists {
+					idx.byMovieName[normTitle] = item
+				}
+			}
+		}
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, err
 	}
-	return result, nil
+	rows.Close()
+
+	if siteID > 0 && len(idx.byMediaKey) > 0 {
+		mRows, err := d.db.Query(
+			`SELECT media_key, item_id FROM share_watch_site_map WHERE site_id=? AND item_id<>''`,
+			siteID,
+		)
+		if err == nil {
+			for mRows.Next() {
+				var mk, iid string
+				if mRows.Scan(&mk, &iid) == nil {
+					if rec, ok := idx.byMediaKey[mk]; ok {
+						idx.bySiteItemID[iid] = rec
+					}
+				}
+			}
+			mRows.Close()
+		}
+	}
+	return idx, nil
 }
 
-func (d *DB) listShareResumeItems(userID, siteID int64, limit int) ([]ShareWatchHistoryItem, error) {
-	if d == nil || d.db == nil || userID <= 0 || siteID <= 0 {
+func (idx *userWatchIndex) matchEmbyItem(item map[string]any) (ShareWatchHistoryItem, bool, bool) {
+	if idx == nil || len(idx.byMediaKey) == 0 {
+		return ShareWatchHistoryItem{}, false, false
+	}
+	idStr, _ := item["Id"].(string)
+	if idStr != "" {
+		if rec, ok := idx.bySiteItemID[idStr]; ok {
+			return rec, true, false
+		}
+	}
+	itemType, _ := item["Type"].(string)
+	tmdbID, imdbID := extractProviderIDsFromMap(item["ProviderIds"])
+
+	if strings.EqualFold(itemType, "Episode") {
+		if tmdbID != "" {
+			if rec, ok := idx.byEpTMDB[tmdbID]; ok {
+				return rec, true, true
+			}
+		}
+		if imdbID != "" {
+			if rec, ok := idx.byEpIMDB[imdbID]; ok {
+				return rec, true, true
+			}
+		}
+		seriesName, _ := item["SeriesName"].(string)
+		seasonNum := jsonIntField(item["ParentIndexNumber"])
+		epNum := jsonIntField(item["IndexNumber"])
+		if normSeries := normalizeWatchKeyText(seriesName); normSeries != "" && epNum > 0 {
+			epNameKey := fmt.Sprintf("%s:s%de%d", normSeries, max(0, seasonNum), epNum)
+			if rec, ok := idx.byEpSeriesName[epNameKey]; ok {
+				return rec, true, true
+			}
+		}
+		return ShareWatchHistoryItem{}, false, false
+	}
+
+	// Movie or other video item.
+	if tmdbID != "" {
+		if rec, ok := idx.byMovieTMDB[tmdbID]; ok {
+			return rec, true, true
+		}
+	}
+	if imdbID != "" {
+		if rec, ok := idx.byMovieIMDB[imdbID]; ok {
+			return rec, true, true
+		}
+	}
+	name, _ := item["Name"].(string)
+	year := jsonIntField(item["ProductionYear"])
+	if normTitle := normalizeWatchKeyText(name); normTitle != "" {
+		if year > 1800 {
+			if rec, ok := idx.byMovieNameYear[fmt.Sprintf("%s:%d", normTitle, year)]; ok {
+				return rec, true, true
+			}
+		}
+		if rec, ok := idx.byMovieName[normTitle]; ok {
+			// If both have years and they disagree, avoid false match across remakes.
+			if year <= 1800 || rec.ProductionYear <= 1800 || year == rec.ProductionYear {
+				return rec, true, true
+			}
+		}
+	}
+	return ShareWatchHistoryItem{}, false, false
+}
+
+func jsonIntField(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+func (d *DB) listUserGlobalResumeItems(userID int64, limit int) ([]ShareWatchHistoryItem, error) {
+	if d == nil || d.db == nil || userID <= 0 {
 		return nil, nil
 	}
 	if limit <= 0 || limit > watchHistoryMaxBatchIDs {
 		limit = 20
 	}
 	rows, err := d.db.Query(
-		`SELECT id, item_id, item_type, title, series_id, series_name, season_number, episode_number,
+		`SELECT id, media_key, series_key, site_id, site_name, item_id, item_type, title,
+		        series_id, series_name, season_number, episode_number, production_year,
+		        tmdb_id, imdb_id, series_tmdb_id, series_imdb_id,
 		        position_ticks, runtime_ticks, played, play_count, watched_seconds, next_item_id, last_played_at_ms
 		 FROM share_watch_history
-		 WHERE share_user_id=? AND site_id=? AND played=0 AND position_ticks>0
+		 WHERE share_user_id=? AND played=0 AND position_ticks>0
 		 ORDER BY last_played_at_ms DESC
 		 LIMIT ?`,
-		userID, siteID, limit,
+		userID, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -466,14 +1063,16 @@ func (d *DB) listShareResumeItems(userID, siteID int64, limit int) ([]ShareWatch
 		var item ShareWatchHistoryItem
 		var played int
 		if err := rows.Scan(
-			&item.ID, &item.ItemID, &item.ItemType, &item.Title, &item.SeriesID, &item.SeriesName,
-			&item.SeasonNumber, &item.EpisodeNumber, &item.PositionTicks, &item.RuntimeTicks,
-			&played, &item.PlayCount, &item.WatchedSeconds, &item.NextItemID, &item.LastPlayedAtMS,
+			&item.ID, &item.MediaKey, &item.SeriesKey, &item.SiteID, &item.SiteName, &item.ItemID,
+			&item.ItemType, &item.Title, &item.SeriesID, &item.SeriesName,
+			&item.SeasonNumber, &item.EpisodeNumber, &item.ProductionYear,
+			&item.TMDBID, &item.IMDBID, &item.SeriesTMDBID, &item.SeriesIMDBID,
+			&item.PositionTicks, &item.RuntimeTicks, &played, &item.PlayCount,
+			&item.WatchedSeconds, &item.NextItemID, &item.LastPlayedAtMS,
 		); err != nil {
 			return nil, err
 		}
 		item.ShareUserID = userID
-		item.SiteID = siteID
 		item.Played = played != 0
 		item.ProgressPercent = computeWatchProgressPercent(item.PositionTicks, item.RuntimeTicks, item.Played)
 		if item.LastPlayedAtMS > 0 {
@@ -484,68 +1083,78 @@ func (d *DB) listShareResumeItems(userID, siteID int64, limit int) ([]ShareWatch
 	return out, rows.Err()
 }
 
-func (d *DB) listShareNextUpItemIDs(userID, siteID int64, seriesIDFilter string, limit int) ([]string, error) {
-	if d == nil || d.db == nil || userID <= 0 || siteID <= 0 {
+type nextUpTarget struct {
+	baseItem      ShareWatchHistoryItem
+	targetMedia   string // canonical media_key of the episode to show
+	targetSeason  int
+	targetEpisode int
+	wantNextAfter bool // true if baseItem was played and we want the next episode
+}
+
+func (d *DB) listUserGlobalNextUpTargets(userID int64, seriesKeyFilter string, limit int) ([]nextUpTarget, error) {
+	if d == nil || d.db == nil || userID <= 0 {
 		return nil, nil
 	}
 	if limit <= 0 || limit > watchHistoryMaxBatchIDs {
 		limit = 20
 	}
-	seriesIDFilter = strings.TrimSpace(seriesIDFilter)
-	var rows *sql.Rows
-	var err error
-	if seriesIDFilter != "" {
-		rows, err = d.db.Query(
-			`SELECT item_id, series_id, played, position_ticks, next_item_id
-			 FROM share_watch_history
-			 WHERE share_user_id=? AND site_id=? AND series_id=?
-			 ORDER BY last_played_at_ms DESC
-			 LIMIT 20`,
-			userID, siteID, seriesIDFilter,
-		)
-	} else {
-		rows, err = d.db.Query(
-			`SELECT item_id, series_id, played, position_ticks, next_item_id
-			 FROM share_watch_history
-			 WHERE share_user_id=? AND site_id=? AND series_id<>''
-			 ORDER BY last_played_at_ms DESC
-			 LIMIT 120`,
-			userID, siteID,
-		)
-	}
+	seriesKeyFilter = strings.TrimSpace(seriesKeyFilter)
+	rows, err := d.db.Query(
+		`SELECT id, media_key, series_key, site_id, site_name, item_id, item_type, title,
+		        series_id, series_name, season_number, episode_number, production_year,
+		        tmdb_id, imdb_id, series_tmdb_id, series_imdb_id,
+		        position_ticks, runtime_ticks, played, play_count, watched_seconds, next_item_id, last_played_at_ms
+		 FROM share_watch_history
+		 WHERE share_user_id=? AND series_key<>'' AND (?='' OR series_key=?)
+		 ORDER BY last_played_at_ms DESC
+		 LIMIT 160`,
+		userID, seriesKeyFilter, seriesKeyFilter,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
 	seenSeries := make(map[string]struct{})
-	seenItems := make(map[string]struct{})
-	out := make([]string, 0, limit)
+	out := make([]nextUpTarget, 0, limit)
 	for rows.Next() {
-		var itemID, seriesID, nextItemID string
+		var item ShareWatchHistoryItem
 		var played int
-		var positionTicks int64
-		if err := rows.Scan(&itemID, &seriesID, &played, &positionTicks, &nextItemID); err != nil {
+		if err := rows.Scan(
+			&item.ID, &item.MediaKey, &item.SeriesKey, &item.SiteID, &item.SiteName, &item.ItemID,
+			&item.ItemType, &item.Title, &item.SeriesID, &item.SeriesName,
+			&item.SeasonNumber, &item.EpisodeNumber, &item.ProductionYear,
+			&item.TMDBID, &item.IMDBID, &item.SeriesTMDBID, &item.SeriesIMDBID,
+			&item.PositionTicks, &item.RuntimeTicks, &played, &item.PlayCount,
+			&item.WatchedSeconds, &item.NextItemID, &item.LastPlayedAtMS,
+		); err != nil {
 			return nil, err
 		}
-		if _, done := seenSeries[seriesID]; done {
+		item.ShareUserID = userID
+		item.Played = played != 0
+		if _, done := seenSeries[item.SeriesKey]; done {
 			continue
 		}
-		seenSeries[seriesID] = struct{}{}
-		var candidate string
-		if played == 0 && positionTicks > 0 {
-			candidate = itemID
-		} else if played != 0 && strings.TrimSpace(nextItemID) != "" {
-			candidate = strings.TrimSpace(nextItemID)
+		seenSeries[item.SeriesKey] = struct{}{}
+		if !item.Played && item.PositionTicks > 0 {
+			out = append(out, nextUpTarget{
+				baseItem:      item,
+				targetMedia:   item.MediaKey,
+				targetSeason:  item.SeasonNumber,
+				targetEpisode: item.EpisodeNumber,
+				wantNextAfter: false,
+			})
+		} else if item.Played {
+			nextEp := item.EpisodeNumber + 1
+			targetMK := buildEpisodeMediaKey(item.SeriesKey, item.SeasonNumber, nextEp)
+			out = append(out, nextUpTarget{
+				baseItem:      item,
+				targetMedia:   targetMK,
+				targetSeason:  item.SeasonNumber,
+				targetEpisode: nextEp,
+				wantNextAfter: true,
+			})
 		}
-		if candidate == "" {
-			continue
-		}
-		if _, dup := seenItems[candidate]; dup {
-			continue
-		}
-		seenItems[candidate] = struct{}{}
-		out = append(out, candidate)
 		if len(out) >= limit {
 			break
 		}
@@ -571,7 +1180,7 @@ func (d *DB) listShareWatchHistory(userID int64, filter shareWatchHistoryFilter,
 	}
 	offset := max(0, filter.Offset)
 
-	// 1. Overall summary for this user.
+	// 1. Overall summary for this user (unified across all servers).
 	_ = d.db.QueryRow(
 		`SELECT COUNT(*),
 		        COALESCE(SUM(CASE WHEN played=0 AND position_ticks>0 THEN 1 ELSE 0 END), 0),
@@ -581,12 +1190,12 @@ func (d *DB) listShareWatchHistory(userID int64, filter shareWatchHistoryFilter,
 		userID,
 	).Scan(&resp.Summary.TotalItems, &resp.Summary.WatchingCount, &resp.Summary.PlayedCount, &resp.Summary.TotalWatchedSeconds)
 
-	// 2. Site filter facets.
+	// 2. Last-watched site facets (survives deleted sites via site_name snapshot).
 	siteRows, err := d.db.Query(
-		`SELECT h.site_id, COALESCE(s.name, ''), COUNT(*)
+		`SELECT h.site_id, COALESCE(NULLIF(s.name, ''), NULLIF(h.site_name, ''), ''), COUNT(*)
 		 FROM share_watch_history h
 		 LEFT JOIN sites s ON s.id = h.site_id
-		 WHERE h.share_user_id=?
+		 WHERE h.share_user_id=? AND h.site_id > 0
 		 GROUP BY h.site_id
 		 ORDER BY COUNT(*) DESC, h.site_id ASC`,
 		userID,
@@ -601,13 +1210,13 @@ func (d *DB) listShareWatchHistory(userID int64, filter shareWatchHistoryFilter,
 			return resp, err
 		}
 		if opt.SiteName == "" {
-			opt.SiteName = fmt.Sprintf("站点 #%d", opt.SiteID)
+			opt.SiteName = fmt.Sprintf("已移除站点 #%d", opt.SiteID)
 		}
 		resp.Sites = append(resp.Sites, opt)
 	}
 	siteRows.Close()
 
-	// 3. Filtered total & page items (fully static SQL for strict SQL safety).
+	// 3. Filtered total & page items (fully static SQL).
 	statusFilter := strings.ToLower(strings.TrimSpace(filter.Status))
 	if statusFilter != "watching" && statusFilter != "played" {
 		statusFilter = ""
@@ -632,8 +1241,10 @@ func (d *DB) listShareWatchHistory(userID int64, filter shareWatchHistoryFilter,
 	}
 
 	rows, err := d.db.Query(
-		`SELECT h.id, h.site_id, COALESCE(s.name, ''), h.item_id, h.item_type, h.title,
-		        h.series_id, h.series_name, h.season_number, h.episode_number,
+		`SELECT h.id, h.media_key, h.site_id, COALESCE(NULLIF(s.name, ''), NULLIF(h.site_name, ''), ''),
+		        h.item_id, h.item_type, h.title,
+		        h.series_id, h.series_name, h.season_number, h.episode_number, h.production_year,
+		        h.tmdb_id, h.imdb_id, h.series_tmdb_id, h.series_imdb_id,
 		        h.position_ticks, h.runtime_ticks, h.played, h.play_count, h.watched_seconds, h.last_played_at_ms
 		 FROM share_watch_history h
 		 LEFT JOIN sites s ON s.id = h.site_id
@@ -656,14 +1267,15 @@ func (d *DB) listShareWatchHistory(userID int64, filter shareWatchHistoryFilter,
 		var item ShareWatchHistoryItem
 		var played int
 		if err := rows.Scan(
-			&item.ID, &item.SiteID, &item.SiteName, &item.ItemID, &item.ItemType, &item.Title,
-			&item.SeriesID, &item.SeriesName, &item.SeasonNumber, &item.EpisodeNumber,
+			&item.ID, &item.MediaKey, &item.SiteID, &item.SiteName, &item.ItemID, &item.ItemType, &item.Title,
+			&item.SeriesID, &item.SeriesName, &item.SeasonNumber, &item.EpisodeNumber, &item.ProductionYear,
+			&item.TMDBID, &item.IMDBID, &item.SeriesTMDBID, &item.SeriesIMDBID,
 			&item.PositionTicks, &item.RuntimeTicks, &played, &item.PlayCount, &item.WatchedSeconds, &item.LastPlayedAtMS,
 		); err != nil {
 			return resp, err
 		}
-		if item.SiteName == "" {
-			item.SiteName = fmt.Sprintf("站点 #%d", item.SiteID)
+		if item.SiteName == "" && item.SiteID > 0 {
+			item.SiteName = fmt.Sprintf("已移除站点 #%d", item.SiteID)
 		}
 		item.Played = played != 0
 		item.ProgressPercent = computeWatchProgressPercent(item.PositionTicks, item.RuntimeTicks, item.Played)
@@ -749,6 +1361,7 @@ type watchThrottleKey struct {
 }
 
 type watchThrottleEntry struct {
+	siteName      string
 	lastFlushAt   time.Time
 	lastReportAt  time.Time
 	lastPosTicks  int64
@@ -768,7 +1381,7 @@ func newWatchHistoryTracker() *watchHistoryTracker {
 	return &watchHistoryTracker{entries: make(map[watchThrottleKey]*watchThrottleEntry)}
 }
 
-func (t *watchHistoryTracker) record(key watchThrottleKey, posTicks int64, hasPos bool, isStart, isStop bool, paused *bool, now time.Time) (watchProgressUpsert, bool) {
+func (t *watchHistoryTracker) record(key watchThrottleKey, siteName string, posTicks int64, hasPos bool, isStart, isStop bool, paused *bool, now time.Time) (watchProgressUpsert, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.entries) >= watchHistoryMaxTrackedKeys {
@@ -784,6 +1397,9 @@ func (t *watchHistoryTracker) record(key watchThrottleKey, posTicks int64, hasPo
 		entry = &watchThrottleEntry{}
 		t.entries[key] = entry
 	}
+	if siteName != "" {
+		entry.siteName = siteName
+	}
 
 	isPaused := entry.lastPaused
 	pausedChanged := false
@@ -797,7 +1413,6 @@ func (t *watchHistoryTracker) record(key watchThrottleKey, posTicks int64, hasPo
 		isPaused = false
 	}
 
-	// Accumulate real watched seconds (capped at 30s per report interval).
 	if !entry.lastReportAt.IsZero() && !entry.lastPaused && !isStart {
 		elapsedSec := int64(now.Sub(entry.lastReportAt).Seconds())
 		if elapsedSec > 0 && elapsedSec <= 30 {
@@ -833,6 +1448,7 @@ func (t *watchHistoryTracker) record(key watchThrottleKey, posTicks int64, hasPo
 	upsert := watchProgressUpsert{
 		ShareUserID:    key.userID,
 		SiteID:         key.siteID,
+		SiteName:       entry.siteName,
 		ItemID:         key.itemID,
 		PositionTicks:  entry.lastPosTicks,
 		HasPosition:    entry.hasPos,
@@ -861,6 +1477,7 @@ func (t *watchHistoryTracker) drainDirty() []watchProgressUpsert {
 		out = append(out, watchProgressUpsert{
 			ShareUserID:    k.userID,
 			SiteID:         k.siteID,
+			SiteName:       e.siteName,
 			ItemID:         k.itemID,
 			PositionTicks:  e.lastPosTicks,
 			HasPosition:    e.hasPos,
@@ -875,7 +1492,7 @@ func (t *watchHistoryTracker) drainDirty() []watchProgressUpsert {
 }
 
 // ---------------------------------------------------------------------------
-// Emby request classification & interception helpers
+// Emby request classification helpers
 
 func isEmbyResumePath(pathValue string) bool {
 	p := normalizeEmbyRelativePath(pathValue)
@@ -887,12 +1504,10 @@ func isEmbyNextUpPath(pathValue string) bool {
 	return normalizeEmbyRelativePath(pathValue) == "/shows/nextup"
 }
 
-// parseEmbyPlayedItemsPath matches POST/DELETE /Users/{uid}/PlayedItems/{itemId}.
 func parseEmbyPlayedItemsPath(pathValue string) (string, bool) {
 	p := normalizeEmbyRelativePath(pathValue)
 	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
 	if len(segs) == 4 && segs[0] == "users" && segs[1] != "" && segs[2] == "playeditems" && segs[3] != "" {
-		// Preserve original item ID casing from the raw URL path!
 		rawParts := strings.Split(strings.Trim(pathValue, "/"), "/")
 		if len(rawParts) > 0 {
 			id := rawParts[len(rawParts)-1]
@@ -904,9 +1519,6 @@ func parseEmbyPlayedItemsPath(pathValue string) (string, bool) {
 	return "", false
 }
 
-// parseEmbyLegacyPlayingItemsPath matches legacy Emby endpoints:
-// POST/DELETE /Users/{uid}/PlayingItems/{itemId} and
-// POST /Users/{uid}/PlayingItems/{itemId}/Progress.
 func parseEmbyLegacyPlayingItemsPath(pathValue string) (itemID string, isProgress bool, ok bool) {
 	p := normalizeEmbyRelativePath(pathValue)
 	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
@@ -951,6 +1563,325 @@ func isEmbyWatchUserDataPath(pathValue string) bool {
 }
 
 // ---------------------------------------------------------------------------
+// Cross-server item resolution on target Emby server
+
+func (rt *shareUserRuntime) resolveItemOnSite(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent string, rec ShareWatchHistoryItem, targetMediaKey string, targetSeason, targetEpisode int, wantNextAfter bool) string {
+	if rt == nil || rt.db == nil || inst == nil {
+		return ""
+	}
+	siteID := inst.Site.ID
+	nowMS := time.Now().UnixMilli()
+
+	// 1. Check same-site direct ID when no next-episode jump is needed.
+	if !wantNextAfter && rec.SiteID == siteID && validPlaybackTitlePathID(rec.ItemID) {
+		return rec.ItemID
+	}
+
+	// 2. Check persistent site_map cache (both hits and negative misses).
+	if targetMediaKey != "" {
+		if mappedID, checkedMS, found := rt.db.lookupShareWatchSiteMap(siteID, targetMediaKey); found {
+			if mappedID != "" {
+				return mappedID
+			}
+			if nowMS-checkedMS < watchSiteMapMissTTL.Milliseconds() {
+				return ""
+			}
+		}
+	}
+
+	// 3. Same-site next_item_id fast path if already cached on baseItem.
+	if wantNextAfter && rec.SiteID == siteID && validPlaybackTitlePathID(rec.NextItemID) {
+		if targetMediaKey != "" {
+			rt.db.upsertShareWatchSiteMap(siteID, targetMediaKey, rec.NextItemID, nowMS)
+		}
+		return rec.NextItemID
+	}
+
+	// 4. Live lookup against target site's Emby API (only for canonical cross-server items).
+	var foundID string
+	if strings.EqualFold(rec.ItemType, "Episode") || rec.SeriesKey != "" {
+		foundID = rt.resolveEpisodeOnSite(ctx, inst, upstreamUID, token, userAgent, rec, targetMediaKey, targetSeason, targetEpisode, wantNextAfter)
+	} else {
+		foundID = rt.resolveMovieOnSite(ctx, inst, upstreamUID, token, userAgent, rec)
+	}
+
+	if targetMediaKey != "" && !isTempWatchMediaKey(targetMediaKey) {
+		rt.db.upsertShareWatchSiteMap(siteID, targetMediaKey, foundID, nowMS)
+	}
+	return foundID
+}
+
+func (rt *shareUserRuntime) resolveMovieOnSite(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent string, rec ShareWatchHistoryItem) string {
+	// Tier 1: TMDB ProviderId
+	if rec.TMDBID != "" {
+		if items := queryUpstreamEmbyItems(ctx, inst, upstreamUID, token, userAgent, url.Values{
+			"Recursive":           {"true"},
+			"IncludeItemTypes":    {"Movie"},
+			"AnyProviderIdEquals": {"tmdb." + rec.TMDBID},
+			"Fields":              {"ProviderIds"},
+			"Limit":               {"5"},
+		}); len(items) > 0 {
+			if id, _ := items[0]["Id"].(string); validPlaybackTitlePathID(id) {
+				return id
+			}
+		}
+	}
+	// Tier 2: IMDB ProviderId
+	if rec.IMDBID != "" {
+		if items := queryUpstreamEmbyItems(ctx, inst, upstreamUID, token, userAgent, url.Values{
+			"Recursive":           {"true"},
+			"IncludeItemTypes":    {"Movie"},
+			"AnyProviderIdEquals": {"imdb." + rec.IMDBID},
+			"Fields":              {"ProviderIds"},
+			"Limit":               {"5"},
+		}); len(items) > 0 {
+			if id, _ := items[0]["Id"].(string); validPlaybackTitlePathID(id) {
+				return id
+			}
+		}
+	}
+	// Tier 3: SearchTerm exact normalized title (+ year when present)
+	if strings.TrimSpace(rec.Title) != "" {
+		wantNorm := normalizeWatchKeyText(rec.Title)
+		items := queryUpstreamEmbyItems(ctx, inst, upstreamUID, token, userAgent, url.Values{
+			"Recursive":        {"true"},
+			"IncludeItemTypes": {"Movie"},
+			"SearchTerm":       {rec.Title},
+			"Fields":           {"ProviderIds"},
+			"Limit":            {"10"},
+		})
+		for _, it := range items {
+			id, _ := it["Id"].(string)
+			if !validPlaybackTitlePathID(id) {
+				continue
+			}
+			tID, iID := extractProviderIDsFromMap(it["ProviderIds"])
+			if (rec.TMDBID != "" && tID == rec.TMDBID) || (rec.IMDBID != "" && iID == strings.ToLower(rec.IMDBID)) {
+				return id
+			}
+			name, _ := it["Name"].(string)
+			year := jsonIntField(it["ProductionYear"])
+			if normalizeWatchKeyText(name) == wantNorm {
+				if rec.ProductionYear <= 1800 || year <= 1800 || year == rec.ProductionYear {
+					return id
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (rt *shareUserRuntime) resolveSeriesIDOnSite(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent string, rec ShareWatchHistoryItem) string {
+	siteID := inst.Site.ID
+	if rec.SiteID == siteID && validPlaybackTitlePathID(rec.SeriesID) {
+		return rec.SeriesID
+	}
+	nowMS := time.Now().UnixMilli()
+	if rec.SeriesKey != "" {
+		if mappedID, checkedMS, found := rt.db.lookupShareWatchSiteMap(siteID, rec.SeriesKey); found {
+			if mappedID != "" {
+				return mappedID
+			}
+			if nowMS-checkedMS < watchSiteMapMissTTL.Milliseconds() {
+				return ""
+			}
+		}
+	}
+
+	var foundSeriesID string
+	if rec.SeriesTMDBID != "" {
+		if items := queryUpstreamEmbyItems(ctx, inst, upstreamUID, token, userAgent, url.Values{
+			"Recursive":           {"true"},
+			"IncludeItemTypes":    {"Series"},
+			"AnyProviderIdEquals": {"tmdb." + rec.SeriesTMDBID},
+			"Fields":              {"ProviderIds"},
+			"Limit":               {"5"},
+		}); len(items) > 0 {
+			if id, _ := items[0]["Id"].(string); validPlaybackTitlePathID(id) {
+				foundSeriesID = id
+			}
+		}
+	}
+	if foundSeriesID == "" && rec.SeriesIMDBID != "" {
+		if items := queryUpstreamEmbyItems(ctx, inst, upstreamUID, token, userAgent, url.Values{
+			"Recursive":           {"true"},
+			"IncludeItemTypes":    {"Series"},
+			"AnyProviderIdEquals": {"imdb." + rec.SeriesIMDBID},
+			"Fields":              {"ProviderIds"},
+			"Limit":               {"5"},
+		}); len(items) > 0 {
+			if id, _ := items[0]["Id"].(string); validPlaybackTitlePathID(id) {
+				foundSeriesID = id
+			}
+		}
+	}
+	if foundSeriesID == "" && strings.TrimSpace(rec.SeriesName) != "" {
+		wantNorm := normalizeWatchKeyText(rec.SeriesName)
+		items := queryUpstreamEmbyItems(ctx, inst, upstreamUID, token, userAgent, url.Values{
+			"Recursive":        {"true"},
+			"IncludeItemTypes": {"Series"},
+			"SearchTerm":       {rec.SeriesName},
+			"Fields":           {"ProviderIds"},
+			"Limit":            {"10"},
+		})
+		for _, it := range items {
+			id, _ := it["Id"].(string)
+			if !validPlaybackTitlePathID(id) {
+				continue
+			}
+			tID, iID := extractProviderIDsFromMap(it["ProviderIds"])
+			if (rec.SeriesTMDBID != "" && tID == rec.SeriesTMDBID) || (rec.SeriesIMDBID != "" && iID == strings.ToLower(rec.SeriesIMDBID)) {
+				foundSeriesID = id
+				break
+			}
+			name, _ := it["Name"].(string)
+			if normalizeWatchKeyText(name) == wantNorm {
+				foundSeriesID = id
+				break
+			}
+		}
+	}
+
+	if rec.SeriesKey != "" {
+		rt.db.upsertShareWatchSiteMap(siteID, rec.SeriesKey, foundSeriesID, nowMS)
+	}
+	return foundSeriesID
+}
+
+func (rt *shareUserRuntime) resolveEpisodeOnSite(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent string, rec ShareWatchHistoryItem, targetMediaKey string, targetSeason, targetEpisode int, wantNextAfter bool) string {
+	seriesID := rt.resolveSeriesIDOnSite(ctx, inst, upstreamUID, token, userAgent, rec)
+	if seriesID == "" {
+		return ""
+	}
+	siteID := inst.Site.ID
+	nowMS := time.Now().UnixMilli()
+
+	// Fetch episodes for the series (or target season) and cache every episode's mapping on this site!
+	findInEpisodes := func(eps []map[string]any, wantSeason, wantEp int) string {
+		var matched string
+		for _, ep := range eps {
+			id, _ := ep["Id"].(string)
+			if !validPlaybackTitlePathID(id) {
+				continue
+			}
+			sNum := jsonIntField(ep["ParentIndexNumber"])
+			eNum := jsonIntField(ep["IndexNumber"])
+			if rec.SeriesKey != "" && eNum > 0 {
+				epMK := buildEpisodeMediaKey(rec.SeriesKey, sNum, eNum)
+				rt.db.upsertShareWatchSiteMap(siteID, epMK, id, nowMS)
+			}
+			if sNum == wantSeason && eNum == wantEp && matched == "" {
+				matched = id
+			}
+		}
+		return matched
+	}
+
+	eps := queryUpstreamShowEpisodes(ctx, inst, upstreamUID, token, userAgent, seriesID)
+	if len(eps) == 0 {
+		return ""
+	}
+	if id := findInEpisodes(eps, targetSeason, targetEpisode); id != "" {
+		return id
+	}
+	// If looking for next episode after the final episode of season S, check S+1 E1!
+	if wantNextAfter {
+		if id := findInEpisodes(eps, targetSeason+1, 1); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func queryUpstreamEmbyItems(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent string, query url.Values) []map[string]any {
+	if inst == nil || inst.egressTransport == nil || inst.upstreamTarget == nil || token == "" || !validPlaybackTitlePathID(upstreamUID) {
+		return nil
+	}
+	endpoint := *inst.upstreamTarget
+	endpoint.Path = singleJoiningSlash(inst.upstreamTarget.Path, "/Users/"+upstreamUID+"/Items")
+	endpoint.RawPath = ""
+	endpoint.RawQuery = query.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil
+	}
+	applyUpstreamEmbyJSONHeaders(req, ctx, inst, token, userAgent)
+	client := &http.Client{
+		Transport: inst.egressTransport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	// #nosec G704 -- authority comes from configured site upstreamTarget; redirects disabled.
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	data, err := readDecompressedLimited(resp, playbackTitleBodyLimit)
+	if err != nil {
+		return nil
+	}
+	var env struct {
+		Items []map[string]any `json:"Items"`
+	}
+	if json.Unmarshal(data, &env) != nil {
+		return nil
+	}
+	return env.Items
+}
+
+func queryUpstreamShowEpisodes(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent, seriesID string) []map[string]any {
+	if inst == nil || inst.egressTransport == nil || inst.upstreamTarget == nil || token == "" || !validPlaybackTitlePathID(seriesID) {
+		return nil
+	}
+	endpoint := *inst.upstreamTarget
+	endpoint.Path = singleJoiningSlash(inst.upstreamTarget.Path, "/Shows/"+seriesID+"/Episodes")
+	endpoint.RawPath = ""
+	q := url.Values{}
+	q.Set("UserId", upstreamUID)
+	q.Set("Fields", "ProviderIds")
+	q.Set("Limit", "200")
+	endpoint.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil
+	}
+	applyUpstreamEmbyJSONHeaders(req, ctx, inst, token, userAgent)
+	client := &http.Client{
+		Transport: inst.egressTransport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	// #nosec G704 -- authority comes from configured site upstreamTarget; redirects disabled.
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	data, err := readDecompressedLimited(resp, playbackTitleBodyLimit)
+	if err != nil {
+		return nil
+	}
+	var env struct {
+		Items []map[string]any `json:"Items"`
+	}
+	if json.Unmarshal(data, &env) != nil {
+		return nil
+	}
+	return env.Items
+}
+
+// ---------------------------------------------------------------------------
 // Runtime methods on shareUserRuntime
 
 func (rt *shareUserRuntime) isWatchHistoryIsolated(userID int64) bool {
@@ -979,7 +1910,6 @@ func (rt *shareUserRuntime) recordPlaybackWatchEvent(ctx context.Context, inst *
 	}
 	itemID := strings.TrimSpace(report.identity.itemID)
 	if itemID == "" {
-		// Try resolving from currently playing item in activity state (e.g. Stopped without ItemId).
 		rt.mu.RLock()
 		if act := rt.activity[tokenHash]; act != nil && act.mediaTitle.current != nil {
 			itemID = act.mediaTitle.current.identity.itemID
@@ -1002,9 +1932,13 @@ func (rt *shareUserRuntime) recordPlaybackWatchEvent(ctx context.Context, inst *
 	if now.IsZero() {
 		now = time.Now()
 	}
+	siteName := ""
+	if inst != nil {
+		siteName = inst.Site.Name
+	}
 	upsert, shouldFlush := rt.watchTracker.record(
 		watchThrottleKey{userID: user.id, siteID: siteID, itemID: itemID},
-		posTicks, hasPos, report.start, report.stop, report.paused, now,
+		siteName, posTicks, hasPos, report.start, report.stop, report.paused, now,
 	)
 	if !shouldFlush {
 		return
@@ -1015,7 +1949,7 @@ func (rt *shareUserRuntime) recordPlaybackWatchEvent(ctx context.Context, inst *
 	}
 	if becamePlayed || report.stop {
 		if rt.pm != nil && rt.pm.homeMetadataCache != nil {
-			rt.pm.homeMetadataCache.invalidateSite(siteID)
+			rt.pm.homeMetadataCache.clear()
 		}
 	}
 	if becamePlayed && seriesID != "" && inst != nil {
@@ -1027,13 +1961,17 @@ func (rt *shareUserRuntime) enrichWatchHistoryFromMetadata(ctx context.Context, 
 	if rt == nil || rt.db == nil || userID <= 0 || siteID <= 0 {
 		return
 	}
-	becamePlayed, err := rt.db.enrichShareWatchHistoryMetadata(userID, siteID, itemID, meta)
+	siteName := ""
+	if inst != nil {
+		siteName = inst.Site.Name
+	}
+	becamePlayed, err := rt.db.enrichShareWatchHistoryMetadata(userID, siteID, siteName, itemID, meta)
 	if err != nil {
 		return
 	}
 	if becamePlayed {
 		if rt.pm != nil && rt.pm.homeMetadataCache != nil {
-			rt.pm.homeMetadataCache.invalidateSite(siteID)
+			rt.pm.homeMetadataCache.clear()
 		}
 		if meta.seriesID != "" && inst != nil {
 			rt.scheduleNextEpisodeLookup(ctx, inst, tokenHash, userID, siteID, meta.seriesID, itemID, userAgent)
@@ -1071,7 +2009,7 @@ func (rt *shareUserRuntime) scheduleWatchMetadataLookup(ctx context.Context, ins
 		if meta == (playbackItemMetadata{}) || lookupCtx.Err() != nil {
 			return
 		}
-		_, _ = rt.db.enrichShareWatchHistoryMetadata(userID, siteID, itemID, meta)
+		_, _ = rt.db.enrichShareWatchHistoryMetadata(userID, siteID, inst.Site.Name, itemID, meta)
 		if fetchNextIfEpisode && meta.seriesID != "" {
 			if nextID := fetchNextEpisodeID(lookupCtx, inst, entry.upstreamUID, entry.upstreamToken, meta.seriesID, itemID, userAgent); nextID != "" {
 				_ = rt.db.setShareWatchHistoryNextItem(userID, siteID, itemID, nextID)
@@ -1136,7 +2074,7 @@ func fetchNextEpisodeID(ctx context.Context, inst *ProxyInstance, upstreamUID, t
 			return http.ErrUseLastResponse
 		},
 	}
-	// #nosec G704 -- authority comes from the configured site target; validated IDs only extend path/query and redirects are disabled.
+	// #nosec G704 -- authority comes from configured site upstreamTarget; redirects disabled.
 	resp, err := client.Do(req)
 	if err != nil {
 		return ""
@@ -1208,7 +2146,7 @@ func readDecompressedLimited(resp *http.Response, limit int64) ([]byte, error) {
 }
 
 // ---------------------------------------------------------------------------
-// Layer B: Intercept write mutations & serve isolated Resume/NextUp
+// Layer B: Intercept write mutations & serve unified cross-server Resume/NextUp
 
 func (rt *shareUserRuntime) handleIsolatedWatchWrite(w http.ResponseWriter, r *http.Request, inst *ProxyInstance, user *shareUserState, tokenHash string) bool {
 	if rt == nil || rt.db == nil || user == nil || inst == nil || r == nil || r.URL == nil {
@@ -1222,19 +2160,17 @@ func (rt *shareUserRuntime) handleIsolatedWatchWrite(w http.ResponseWriter, r *h
 		if itemID, ok := parseEmbyPlayedItemsPath(r.URL.Path); ok && !isShareSwitchAnyVirtualID(itemID) && !isShareProfileAnyVirtualID(itemID) {
 			played := r.Method == http.MethodPost
 			if !isolated {
-				// Non-isolated: let upstream handle it, and record passively after handler succeeds via context callback?
-				// We record right away with best-effort since PlayedItems is idempotent and tiny.
-				_, _ = rt.db.setShareWatchHistoryPlayed(user.id, siteID, itemID, played, time.Now().UnixMilli())
+				_, _ = rt.db.setShareWatchHistoryPlayed(user.id, siteID, inst.Site.Name, itemID, played, time.Now().UnixMilli())
 				rt.scheduleWatchMetadataLookup(r.Context(), inst, tokenHash, user.id, siteID, itemID, r.UserAgent(), played)
 				return false
 			}
-			rec, err := rt.db.setShareWatchHistoryPlayed(user.id, siteID, itemID, played, time.Now().UnixMilli())
+			rec, err := rt.db.setShareWatchHistoryPlayed(user.id, siteID, inst.Site.Name, itemID, played, time.Now().UnixMilli())
 			if err != nil {
 				writeShareJSONError(w, http.StatusInternalServerError, "观影状态保存失败")
 				return true
 			}
 			if rt.pm != nil && rt.pm.homeMetadataCache != nil {
-				rt.pm.homeMetadataCache.invalidateSite(siteID)
+				rt.pm.homeMetadataCache.clear()
 			}
 			rt.scheduleWatchMetadataLookup(r.Context(), inst, tokenHash, user.id, siteID, itemID, r.UserAgent(), played)
 			ud := map[string]any{
@@ -1340,22 +2276,129 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 		}
 	}
 
-	var orderedIDs []string
+	rt.mu.RLock()
+	entry, ok := rt.sessions[tokenHash]
+	rt.mu.RUnlock()
+	if !ok || entry.upstreamUID == "" || entry.upstreamToken == "" {
+		writeEmbyEmptyItemsList(w, startIndex)
+		return true
+	}
+
+	type resolveJob struct {
+		rec           ShareWatchHistoryItem
+		targetMedia   string
+		targetSeason  int
+		targetEpisode int
+		wantNextAfter bool
+	}
+	var jobs []resolveJob
+
 	if isResume {
-		items, err := rt.db.listShareResumeItems(user.id, inst.Site.ID, watchHistoryMaxBatchIDs)
+		items, err := rt.db.listUserGlobalResumeItems(user.id, watchHistoryMaxBatchIDs)
 		if err != nil {
 			return false
 		}
 		for _, item := range items {
-			orderedIDs = append(orderedIDs, item.ItemID)
+			jobs = append(jobs, resolveJob{
+				rec:           item,
+				targetMedia:   item.MediaKey,
+				targetSeason:  item.SeasonNumber,
+				targetEpisode: item.EpisodeNumber,
+				wantNextAfter: false,
+			})
 		}
 	} else {
-		seriesFilter := queryParamCaseInsensitive(r, "SeriesId")
-		ids, err := rt.db.listShareNextUpItemIDs(user.id, inst.Site.ID, seriesFilter, watchHistoryMaxBatchIDs)
+		seriesKeyFilter := ""
+		if rawSeriesID := strings.TrimSpace(queryParamCaseInsensitive(r, "SeriesId")); rawSeriesID != "" && validPlaybackTitlePathID(rawSeriesID) {
+			seriesKeyFilter = rt.resolveSeriesKeyForSiteSeriesID(r.Context(), inst, entry.upstreamUID, entry.upstreamToken, r.UserAgent(), rawSeriesID)
+			if seriesKeyFilter == "" {
+				writeEmbyEmptyItemsList(w, startIndex)
+				return true
+			}
+		}
+		targets, err := rt.db.listUserGlobalNextUpTargets(user.id, seriesKeyFilter, watchHistoryMaxBatchIDs)
 		if err != nil {
 			return false
 		}
-		orderedIDs = ids
+		for _, tgt := range targets {
+			jobs = append(jobs, resolveJob{
+				rec:           tgt.baseItem,
+				targetMedia:   tgt.targetMedia,
+				targetSeason:  tgt.targetSeason,
+				targetEpisode: tgt.targetEpisode,
+				wantNextAfter: tgt.wantNextAfter,
+			})
+		}
+	}
+
+	if len(jobs) == 0 {
+		writeEmbyEmptyItemsList(w, startIndex)
+		return true
+	}
+
+	// Resolve each unified history target into an item_id on the CURRENT site (bounded concurrency + timeout).
+	resolvedIDs := make([]string, len(jobs))
+	resolveCtx, cancelResolve := context.WithTimeout(r.Context(), watchHistoryResolveTimeout)
+	defer cancelResolve()
+
+	sem := make(chan struct{}, watchHistoryResolveConcurrency)
+	var wg sync.WaitGroup
+	remoteBudget := 0
+
+	for i, job := range jobs {
+		// Fast local path without spawning goroutines: same site direct or already cached in site_map.
+		if !job.wantNextAfter && job.rec.SiteID == inst.Site.ID && validPlaybackTitlePathID(job.rec.ItemID) {
+			resolvedIDs[i] = job.rec.ItemID
+			continue
+		}
+		if job.targetMedia != "" {
+			if mappedID, checkedMS, found := rt.db.lookupShareWatchSiteMap(inst.Site.ID, job.targetMedia); found {
+				if mappedID != "" {
+					resolvedIDs[i] = mappedID
+					continue
+				}
+				if time.Now().UnixMilli()-checkedMS < watchSiteMapMissTTL.Milliseconds() {
+					continue
+				}
+			}
+		}
+		if job.wantNextAfter && job.rec.SiteID == inst.Site.ID && validPlaybackTitlePathID(job.rec.NextItemID) {
+			resolvedIDs[i] = job.rec.NextItemID
+			continue
+		}
+		if remoteBudget >= watchHistoryMaxCrossResolve {
+			continue
+		}
+		remoteBudget++
+		wg.Add(1)
+		go func(idx int, jb resolveJob) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-resolveCtx.Done():
+				return
+			}
+			resolvedIDs[idx] = rt.resolveItemOnSite(
+				resolveCtx, inst, entry.upstreamUID, entry.upstreamToken, r.UserAgent(),
+				jb.rec, jb.targetMedia, jb.targetSeason, jb.targetEpisode, jb.wantNextAfter,
+			)
+		}(i, job)
+	}
+	wg.Wait()
+
+	// Deduplicate resolved item IDs while preserving the user's exact recency order.
+	seen := make(map[string]struct{}, len(resolvedIDs))
+	orderedIDs := make([]string, 0, len(resolvedIDs))
+	for _, id := range resolvedIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		orderedIDs = append(orderedIDs, id)
 	}
 
 	totalCount := len(orderedIDs)
@@ -1365,15 +2408,7 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 	}
 	pageIDs := orderedIDs[startIndex:min(startIndex+limit, totalCount)]
 
-	rt.mu.RLock()
-	entry, ok := rt.sessions[tokenHash]
-	rt.mu.RUnlock()
-	if !ok || entry.upstreamUID == "" || entry.upstreamToken == "" {
-		writeEmbyEmptyItemsList(w, startIndex)
-		return true
-	}
-
-	// Single batched upstream lookup for the user's own Resume / NextUp item IDs.
+	// Single batched upstream fetch for the resolved item IDs on the current site.
 	endpoint := *inst.upstreamTarget
 	endpoint.Path = singleJoiningSlash(inst.upstreamTarget.Path, "/Users/"+entry.upstreamUID+"/Items")
 	endpoint.RawPath = ""
@@ -1435,7 +2470,7 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 		}
 	}
 
-	historyMap, _ := rt.db.lookupShareWatchHistoryByItemIDs(user.id, inst.Site.ID, pageIDs)
+	watchIdx, _ := rt.db.loadUserWatchIndexForSite(user.id, inst.Site.ID)
 	var virtualServerID string
 	if routeUserID, isPersonal := shareRouteUserFromContext(r.Context()); isPersonal {
 		virtualServerID = rt.personalVirtualServerID(routeUserID)
@@ -1447,7 +2482,7 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 		if !found {
 			continue
 		}
-		applyIsolatedUserDataToItem(m, historyMap)
+		applyIsolatedUserDataToItem(m, watchIdx, rt.db, inst.Site.ID)
 		if virtualServerID != "" {
 			if _, has := m["ServerId"]; has {
 				m["ServerId"] = virtualServerID
@@ -1472,6 +2507,23 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 	return true
 }
 
+func (rt *shareUserRuntime) resolveSeriesKeyForSiteSeriesID(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent, seriesID string) string {
+	if mapped := rt.db.lookupMediaKeyBySiteItem(inst.Site.ID, seriesID); strings.HasPrefix(mapped, "series:") {
+		return mapped
+	}
+	if inst.fetchPlaybackTitle == nil {
+		return ""
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, watchHistoryResolveTimeout)
+	defer cancel()
+	meta := inst.fetchPlaybackTitle(lookupCtx, upstreamUID, token, seriesID, userAgent)
+	seriesKey := buildCanonicalSeriesKey(meta.tmdbID, meta.imdbID, firstNonEmptyString(meta.itemName, meta.title))
+	if seriesKey != "" {
+		rt.db.upsertShareWatchSiteMap(inst.Site.ID, seriesKey, seriesID, time.Now().UnixMilli())
+	}
+	return seriesKey
+}
+
 func writeEmbyEmptyItemsList(w http.ResponseWriter, startIndex int) {
 	body := fmt.Sprintf(`{"Items":[],"TotalRecordCount":0,"StartIndex":%d}`, startIndex)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -1482,7 +2534,7 @@ func writeEmbyEmptyItemsList(w http.ResponseWriter, startIndex int) {
 }
 
 // ---------------------------------------------------------------------------
-// Layer B: ModifyResponse UserData isolation for general Emby item endpoints
+// Layer B: ModifyResponse UserData isolation & opportunistic cross-server matching
 
 func (rt *shareUserRuntime) shouldForceWatchIsolationIdentity(r *http.Request, user *shareUserState) bool {
 	if rt == nil || r == nil || r.URL == nil || user == nil || r.Method != http.MethodGet {
@@ -1556,13 +2608,7 @@ func (rt *shareUserRuntime) rewriteIsolatedUserDataResponse(resp *http.Response,
 		return nil
 	}
 
-	ids := make([]string, 0, len(itemMaps))
-	for _, m := range itemMaps {
-		if idStr, _ := m["Id"].(string); idStr != "" && !isShareSwitchAnyVirtualID(idStr) && !isShareProfileAnyVirtualID(idStr) {
-			ids = append(ids, idStr)
-		}
-	}
-	historyMap, err := rt.db.lookupShareWatchHistoryByItemIDs(user.id, siteID, ids)
+	watchIdx, err := rt.db.loadUserWatchIndexForSite(user.id, siteID)
 	if err != nil {
 		resp.Body = io.NopCloser(bytes.NewReader(rawBody))
 		return nil
@@ -1573,7 +2619,7 @@ func (rt *shareUserRuntime) rewriteIsolatedUserDataResponse(resp *http.Response,
 		if idStr, _ := m["Id"].(string); idStr == "" || isShareSwitchAnyVirtualID(idStr) || isShareProfileAnyVirtualID(idStr) {
 			continue
 		}
-		if applyIsolatedUserDataToItem(m, historyMap) {
+		if applyIsolatedUserDataToItem(m, watchIdx, rt.db, siteID) {
 			changed = true
 		}
 	}
@@ -1631,15 +2677,18 @@ func collectEmbyItemMaps(parsed any) []map[string]any {
 	return nil
 }
 
-func applyIsolatedUserDataToItem(item map[string]any, historyMap map[string]ShareWatchHistoryItem) bool {
+func applyIsolatedUserDataToItem(item map[string]any, watchIdx *userWatchIndex, db *DB, siteID int64) bool {
 	idStr, _ := item["Id"].(string)
 	if idStr == "" {
 		return false
 	}
+	rec, hasRec, newlyMapped := watchIdx.matchEmbyItem(item)
+	if hasRec && newlyMapped && db != nil && siteID > 0 && rec.MediaKey != "" {
+		db.upsertShareWatchSiteMap(siteID, rec.MediaKey, idStr, time.Now().UnixMilli())
+	}
+
 	ud, ok := item["UserData"].(map[string]any)
 	if !ok || ud == nil {
-		// Only inject UserData if we have local watch state or item already exposed UserData.
-		rec, hasRec := historyMap[idStr]
 		if !hasRec {
 			return false
 		}
@@ -1648,7 +2697,6 @@ func applyIsolatedUserDataToItem(item map[string]any, historyMap map[string]Shar
 		applyRecordToUserDataMap(ud, rec, item)
 		return true
 	}
-	rec, hasRec := historyMap[idStr]
 	if hasRec {
 		applyRecordToUserDataMap(ud, rec, item)
 		return true
@@ -1727,11 +2775,7 @@ func (a *App) handleShareWatchHistoryAction(w http.ResponseWriter, r *http.Reque
 				return
 			}
 			if a.pm != nil && a.pm.homeMetadataCache != nil {
-				if siteID > 0 {
-					a.pm.homeMetadataCache.invalidateSite(siteID)
-				} else {
-					a.pm.homeMetadataCache.clear()
-				}
+				a.pm.homeMetadataCache.clear()
 			}
 			a.jsonOK(w, map[string]any{"deleted": deleted})
 		default:
@@ -1751,7 +2795,7 @@ func (a *App) handleShareWatchHistoryAction(w http.ResponseWriter, r *http.Reque
 			a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		siteID, ok, err := a.db.deleteShareWatchHistoryItem(user.ID, recordID)
+		_, ok, err := a.db.deleteShareWatchHistoryItem(user.ID, recordID)
 		if err != nil {
 			a.jsonErr(w, http.StatusInternalServerError, "删除观影记录失败")
 			return
@@ -1760,8 +2804,8 @@ func (a *App) handleShareWatchHistoryAction(w http.ResponseWriter, r *http.Reque
 			a.jsonErr(w, http.StatusNotFound, "观影记录不存在")
 			return
 		}
-		if siteID > 0 && a.pm != nil && a.pm.homeMetadataCache != nil {
-			a.pm.homeMetadataCache.invalidateSite(siteID)
+		if a.pm != nil && a.pm.homeMetadataCache != nil {
+			a.pm.homeMetadataCache.clear()
 		}
 		a.jsonOK(w, map[string]bool{"deleted": true})
 		return
@@ -1778,7 +2822,7 @@ func (a *App) handleShareWatchHistoryAction(w http.ResponseWriter, r *http.Reque
 			a.jsonErr(w, http.StatusBadRequest, "invalid request")
 			return
 		}
-		siteID, ok, err := a.db.toggleShareWatchHistoryPlayedByID(user.ID, recordID, req.Played)
+		_, ok, err := a.db.toggleShareWatchHistoryPlayedByID(user.ID, recordID, req.Played)
 		if err != nil {
 			a.jsonErr(w, http.StatusInternalServerError, "更新观影状态失败")
 			return
@@ -1787,8 +2831,8 @@ func (a *App) handleShareWatchHistoryAction(w http.ResponseWriter, r *http.Reque
 			a.jsonErr(w, http.StatusNotFound, "观影记录不存在")
 			return
 		}
-		if siteID > 0 && a.pm != nil && a.pm.homeMetadataCache != nil {
-			a.pm.homeMetadataCache.invalidateSite(siteID)
+		if a.pm != nil && a.pm.homeMetadataCache != nil {
+			a.pm.homeMetadataCache.clear()
 		}
 		a.jsonOK(w, map[string]any{"updated": true, "played": req.Played})
 		return

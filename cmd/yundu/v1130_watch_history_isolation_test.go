@@ -278,8 +278,8 @@ func TestV1130WatchHistoryAndPlayerIsolationE2E(t *testing.T) {
 	// Wait briefly for async metadata + next-episode lookup to settle.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		items, _ := db.lookupShareWatchHistoryByItemIDs(bobID, site.ID, []string{"movie-b", "ep-1"})
-		if items["movie-b"].Title == "Inception" && items["ep-1"].NextItemID == "ep-2" {
+		idx, _ := db.loadUserWatchIndexForSite(bobID, site.ID)
+		if idx != nil && idx.bySiteItemID["movie-b"].Title == "Inception" && idx.bySiteItemID["ep-1"].NextItemID == "ep-2" {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -464,22 +464,22 @@ func TestV1130WatchHistoryThrottleAndAutoPlayed(t *testing.T) {
 	t0 := time.Date(2026, 12, 27, 16, 0, 0, 0, time.UTC)
 
 	// Start flushes immediately.
-	u, flush := tracker.record(key, 0, true, true, false, nil, t0)
+	u, flush := tracker.record(key, "SiteA", 0, true, true, false, nil, t0)
 	if !flush || u.PositionTicks != 0 {
 		t.Fatalf("start should flush immediately: flush=%v u=%+v", flush, u)
 	}
 	// +10s steady heartbeat is throttled (no SQLite write yet), accumulates 10s.
-	_, flush = tracker.record(key, 10*embyTicksPerSecond, true, false, false, nil, t0.Add(10*time.Second))
+	_, flush = tracker.record(key, "SiteA", 10*embyTicksPerSecond, true, false, false, nil, t0.Add(10*time.Second))
 	if flush {
 		t.Fatalf("10s steady progress should be throttled")
 	}
 	// +20s steady heartbeat flushes with accumulated 20s watched time.
-	u, flush = tracker.record(key, 20*embyTicksPerSecond, true, false, false, nil, t0.Add(20*time.Second))
+	u, flush = tracker.record(key, "SiteA", 20*embyTicksPerSecond, true, false, false, nil, t0.Add(20*time.Second))
 	if !flush || u.WatchedDelta != 20 || u.PositionTicks != 20*embyTicksPerSecond {
 		t.Fatalf("20s progress flush mismatch: flush=%v u=%+v", flush, u)
 	}
 	// Seek forward by 60s flushes immediately.
-	u, flush = tracker.record(key, 80*embyTicksPerSecond, true, false, false, nil, t0.Add(25*time.Second))
+	u, flush = tracker.record(key, "SiteA", 80*embyTicksPerSecond, true, false, false, nil, t0.Add(25*time.Second))
 	if !flush || u.PositionTicks != 80*embyTicksPerSecond {
 		t.Fatalf("seek should flush immediately: flush=%v u=%+v", flush, u)
 	}

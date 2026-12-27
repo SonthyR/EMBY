@@ -456,7 +456,7 @@ async function saveSites() {
         <div><dt>登录设备</dt><dd class="num">{{ detail.session_count }}{{ detail.max_devices ? ` / ${detail.max_devices} 台` : ' 台' }}</dd></div>
         <div><dt>同时播放</dt><dd class="num">{{ detail.active_streams || 0 }}{{ detail.max_concurrent_streams ? ` / ${detail.max_concurrent_streams} 路` : ' 路（不限）' }}</dd></div>
         <div><dt>全局限速</dt><dd>{{ detail.speed_limit ? `${detail.speed_limit} Mbps` : '不限' }}</dd></div>
-        <div><dt>独立进度</dt><dd>{{ detail.isolate_watch_history ? '已开启（播放器进度隔离）' : '未开启（共用源站进度）' }}</dd></div>
+        <div><dt>独立进度</dt><dd>{{ detail.isolate_watch_history ? '已开启（跨服统一 + 播放器隔离）' : '未开启（共用源站进度）' }}</dd></div>
         <div>
           <dt>登录密码</dt>
           <dd class="secret">
@@ -695,7 +695,7 @@ async function saveSites() {
       <section class="block">
         <h3>账号管理</h3>
         <div class="menu">
-          <button type="button" :disabled="!!busy" @click="toggleIsolateWatchHistory">{{ detail.isolate_watch_history ? '关闭独立观影进度（恢复共用源站进度）' : '开启独立观影进度（播放器进度隔离）' }}<ChevronRight /></button>
+          <button type="button" :disabled="!!busy" @click="toggleIsolateWatchHistory">{{ detail.isolate_watch_history ? '关闭统一独立观影进度（恢复共用源站）' : '开启统一独立观影进度（跨服同步 + 隔离）' }}<ChevronRight /></button>
           <button type="button" :disabled="!!busy" @click="toggleAdminOwner">{{ detail.is_admin ? '取消管理员自用标记' : '设为管理员自用账号' }}<ChevronRight /></button>
           <button type="button" :disabled="!!busy" @click="renew(30)">续期 30 天<ChevronRight /></button>
           <button type="button" :disabled="!!busy" @click="renew(365)">续期 1 年<ChevronRight /></button>

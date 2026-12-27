@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -60,8 +61,21 @@ type playbackItemMetadata struct {
 	seriesName      string
 	seasonNumber    int
 	episodeNumber   int
+	productionYear  int
+	tmdbID          string
+	imdbID          string
+	seriesTmdbID    string
+	seriesImdbID    string
 	runtimeTicks    int64
 }
+
+type cachedSeriesProvider struct {
+	tmdbID    string
+	imdbID    string
+	expiresAt time.Time
+}
+
+var seriesProviderCache sync.Map
 
 // Guarded by shareUserRuntime.mu. The previous identity only suppresses late reports.
 type sharePlaybackTitleState struct {
@@ -350,16 +364,57 @@ func newPlaybackTitleFetchFunc(transport http.RoundTripper, target *url.URL, pol
 			SeriesName        string
 			ParentIndexNumber *int
 			IndexNumber       *int
+			ProductionYear    int
+			ProviderIds       map[string]any
 			RunTimeTicks      int64
 		}
 		if json.Unmarshal(data, &item) != nil {
 			return playbackItemMetadata{}
 		}
+		tmdbID, imdbID := extractProviderIDsFromMap(item.ProviderIds)
 		itemName := strings.TrimSpace(item.Name)
 		seriesName := strings.TrimSpace(item.SeriesName)
 		seriesID := strings.TrimSpace(item.SeriesId)
 		if !validPlaybackTitlePathID(seriesID) {
 			seriesID = ""
+		}
+		var seriesTmdbID, seriesImdbID string
+		if strings.EqualFold(item.Type, "Episode") && seriesID != "" {
+			cacheKey := target.String() + "|" + seriesID
+			if cached, ok := seriesProviderCache.Load(cacheKey); ok {
+				if entry, ok2 := cached.(cachedSeriesProvider); ok2 && time.Now().Before(entry.expiresAt) {
+					seriesTmdbID = entry.tmdbID
+					seriesImdbID = entry.imdbID
+				}
+			}
+			if seriesTmdbID == "" && seriesImdbID == "" {
+				sEnd := *target
+				sEnd.Path = singleJoiningSlash(target.Path, "/Users/"+upstreamUID+"/Items/"+seriesID)
+				sEnd.RawPath = ""
+				sEnd.RawQuery = ""
+				if sReq, sErr := http.NewRequestWithContext(ctx, http.MethodGet, sEnd.String(), nil); sErr == nil {
+					sReq.Header = req.Header.Clone()
+					// #nosec G704 -- authority comes from the configured site target; validated seriesID only extends its path and redirects are disabled.
+					if sResp, doErr := client.Do(sReq); doErr == nil {
+						if sResp.StatusCode == http.StatusOK {
+							if sData, rErr := readDecompressedLimited(sResp, playbackTitleBodyLimit); rErr == nil {
+								var sObj struct {
+									ProviderIds map[string]any
+								}
+								if json.Unmarshal(sData, &sObj) == nil {
+									seriesTmdbID, seriesImdbID = extractProviderIDsFromMap(sObj.ProviderIds)
+								}
+							}
+						}
+						_ = sResp.Body.Close()
+					}
+				}
+				seriesProviderCache.Store(cacheKey, cachedSeriesProvider{
+					tmdbID:    seriesTmdbID,
+					imdbID:    seriesImdbID,
+					expiresAt: time.Now().Add(24 * time.Hour),
+				})
+			}
 		}
 		seasonNum := 0
 		if item.ParentIndexNumber != nil && *item.ParentIndexNumber >= 0 {
@@ -396,6 +451,11 @@ func newPlaybackTitleFetchFunc(transport http.RoundTripper, target *url.URL, pol
 			seriesName:      seriesName,
 			seasonNumber:    seasonNum,
 			episodeNumber:   episodeNum,
+			productionYear:  item.ProductionYear,
+			tmdbID:          tmdbID,
+			imdbID:          imdbID,
+			seriesTmdbID:    seriesTmdbID,
+			seriesImdbID:    seriesImdbID,
 			runtimeTicks:    max(int64(0), item.RunTimeTicks),
 		}
 	}
