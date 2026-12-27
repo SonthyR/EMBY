@@ -330,10 +330,11 @@ export const shareApi = {
     api.post<{ configured: boolean; created: boolean; user: ShareUser }>('/api/share-users/admin-owner', payload),
   setAdminOwner: (userId: number, payload: { is_admin?: boolean; all_sites?: boolean } = { is_admin: true, all_sites: true }) =>
     api.post<ShareUser>(`/api/share-users/${id(userId)}/admin-owner`, payload),
-  history: (userId: number, params: { site_id?: number; status?: string; limit?: number; offset?: number } = {}) => {
+  history: (userId: number, params: { site_id?: number; status?: string; q?: string; limit?: number; offset?: number } = {}) => {
     const query = new URLSearchParams()
     if (params.site_id) query.set('site_id', String(params.site_id))
     if (params.status && params.status !== 'all') query.set('status', params.status)
+    if (params.q) query.set('q', params.q)
     if (params.limit) query.set('limit', String(params.limit))
     if (params.offset) query.set('offset', String(params.offset))
     const qs = query.toString()

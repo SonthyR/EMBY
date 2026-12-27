@@ -145,6 +145,11 @@ describe('v1.13.2 Vue async race & timer guards', () => {
     resolvers[0](mkHist('InitialMovie'))
     await flushPromises()
 
+    const historyTab = wrapper.findAll('[role="tab"]').find(b => b.text().includes('观影记录'))
+    expect(historyTab).toBeTruthy()
+    await historyTab!.trigger('click')
+    await flushPromises()
+
     // Rapidly click "在追" then "已看完" before "在追" resolves
     const watchingTab = wrapper.findAll('button').find(b => b.text().trim() === '在追')
     const playedTab = wrapper.findAll('button').find(b => b.text().trim() === '已看完')

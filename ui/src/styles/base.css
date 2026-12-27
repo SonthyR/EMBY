@@ -111,6 +111,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .muted { color: var(--text-2); }
 .faint { color: var(--text-3); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
 
 .input, .select, .textarea {
   width: 100%;

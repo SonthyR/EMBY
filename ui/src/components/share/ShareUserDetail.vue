@@ -1,13 +1,37 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { Copy, Pencil, Eye, EyeOff, MonitorSmartphone, ChevronRight, X, GripVertical, Plus, ArrowUpToLine, History, Trash2, CheckCircle2 } from '@lucide/vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import {
+  ArrowLeft,
+  ArrowUpToLine,
+  CheckCircle2,
+  Copy,
+  Eye,
+  EyeOff,
+  GripVertical,
+  History,
+  MonitorSmartphone,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from '@lucide/vue'
 import UiDrawer from '@/components/ui/UiDrawer.vue'
 import UiButton from '@/components/ui/UiButton.vue'
 import UiProgress from '@/components/ui/UiProgress.vue'
-import { shareApi, shareUserToInput, type DanmakuSource, type ShareSession, type ShareUser, type Site, type WatchHistoryItem, type WatchHistoryResponse } from '@/api'
+import {
+  shareApi,
+  shareUserToInput,
+  type DanmakuSource,
+  type ShareSession,
+  type ShareUser,
+  type Site,
+  type WatchHistoryItem,
+  type WatchHistoryResponse,
+} from '@/api'
 import { confirm } from '@/stores/confirm'
 import { errorMessage, toast } from '@/stores/toast'
-import { copyText, daysUntil, dateOnly, formatBytes, relativeTime } from '@/utils/format'
+import { copyText, dateOnly, daysUntil, formatBytes, relativeTime } from '@/utils/format'
 import { STATUS_LABEL, STATUS_TONE } from './shareStatus'
 
 interface DraftSite {
@@ -15,32 +39,107 @@ interface DraftSite {
   site_account_id: number
 }
 
+type DetailTab = 'history' | 'sites' | 'devices'
+
+const HISTORY_PAGE_SIZE = 10
+
 const props = withDefaults(
-  defineProps<{ open: boolean; user: ShareUser | null; sites?: Site[]; danmakuSources?: DanmakuSource[] }>(),
-  { sites: () => [], danmakuSources: () => [] },
+  defineProps<{
+    open: boolean
+    inline?: boolean
+    user: ShareUser | null
+    users?: ShareUser[]
+    sites?: Site[]
+    danmakuSources?: DanmakuSource[]
+  }>(),
+  { inline: false, users: () => [], sites: () => [], danmakuSources: () => [] },
 )
-const emit = defineEmits<{ close: []; edit: []; changed: []; deleted: []; copyShare: [] }>()
+const emit = defineEmits<{
+  close: []
+  edit: []
+  changed: []
+  deleted: []
+  copyShare: []
+  selectUser: [userId: number]
+}>()
+
 const detail = ref<ShareUser | null>(null)
 const draftSites = ref<DraftSite[]>([])
 const baselineAccounts = ref<Record<number, number>>({})
 const busy = ref('')
 const reveal = ref(false)
+const activeTab = ref<DetailTab>(props.inline ? 'history' : 'sites')
 const draggingIdx = ref<number | null>(null)
 const dragOverIdx = ref<number | null>(null)
 const dragListEl = ref<HTMLElement | null>(null)
-const watchHistory = ref<WatchHistoryResponse | null>(null)
-const historyBusy = ref(false)
-let detailReqGen = 0
 
-async function loadWatchHistory(userId: number, gen: number) {
+// Watch history state with search, status/site filter & pagination
+const watchHistory = ref<WatchHistoryResponse | null>(null)
+const historyLoading = ref(false)
+const historyBusy = ref(false)
+const historyQuery = ref('')
+const historyStatus = ref<'all' | 'watching' | 'played'>('all')
+const historySiteId = ref<number>(0)
+const historyPage = ref(1)
+let detailReqGen = 0
+let historyReqGen = 0
+let historySearchTimer: ReturnType<typeof setTimeout> | undefined
+
+onBeforeUnmount(() => {
+  clearTimeout(historySearchTimer)
+})
+
+async function loadWatchHistory(userId: number, resetPage = false) {
+  if (resetPage) historyPage.value = 1
+  const gen = ++historyReqGen
+  historyLoading.value = true
   try {
-    const res = await shareApi.history(userId, { limit: 15 })
-    if (gen !== detailReqGen || !props.open || detail.value?.id !== userId) return
+    const res = await shareApi.history(userId, {
+      site_id: historySiteId.value || undefined,
+      status: historyStatus.value !== 'all' ? historyStatus.value : undefined,
+      q: historyQuery.value.trim() || undefined,
+      limit: HISTORY_PAGE_SIZE,
+      offset: (historyPage.value - 1) * HISTORY_PAGE_SIZE,
+    })
+    if (gen !== historyReqGen || !props.open || detail.value?.id !== userId) return
     watchHistory.value = res
+    const maxPage = Math.max(1, Math.ceil((res.total || 0) / HISTORY_PAGE_SIZE))
+    if (historyPage.value > maxPage) {
+      historyPage.value = maxPage
+    }
   } catch {
-    if (gen === detailReqGen) watchHistory.value = null
+    if (gen === historyReqGen) watchHistory.value = null
+  } finally {
+    if (gen === historyReqGen) historyLoading.value = false
   }
 }
+
+watch(historyQuery, () => {
+  clearTimeout(historySearchTimer)
+  historySearchTimer = setTimeout(() => {
+    if (detail.value) loadWatchHistory(detail.value.id, true)
+  }, 240)
+})
+
+function setHistoryStatus(next: 'all' | 'watching' | 'played') {
+  if (historyStatus.value === next) return
+  historyStatus.value = next
+  if (detail.value) loadWatchHistory(detail.value.id, true)
+}
+
+function onHistorySiteChange(event: Event) {
+  historySiteId.value = Number((event.target as HTMLSelectElement).value) || 0
+  if (detail.value) loadWatchHistory(detail.value.id, true)
+}
+
+function stepHistoryPage(delta: number) {
+  const next = historyPage.value + delta
+  if (next < 1 || next > historyTotalPages.value) return
+  historyPage.value = next
+  if (detail.value) loadWatchHistory(detail.value.id, false)
+}
+
+const historyTotalPages = computed(() => Math.max(1, Math.ceil((watchHistory.value?.total || 0) / HISTORY_PAGE_SIZE)))
 
 function formatWatchDuration(seconds: number): string {
   if (!seconds || seconds <= 0) return '0 分钟'
@@ -48,6 +147,15 @@ function formatWatchDuration(seconds: number): string {
   const m = Math.floor((seconds % 3600) / 60)
   if (h > 0) return m > 0 ? `${h} 小时 ${m} 分钟` : `${h} 小时`
   return `${Math.max(1, m)} 分钟`
+}
+
+function formatTicks(ticks: number): string {
+  const sec = Math.max(0, Math.floor((ticks || 0) / 10_000_000))
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = sec % 60
+  const pad = (v: number) => String(v).padStart(2, '0')
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`
 }
 
 function formatHistoryTitle(item: WatchHistoryItem): string {
@@ -67,18 +175,41 @@ async function toggleIsolateWatchHistory() {
     () => shareApi.update(u.id, shareUserToInput(u, { isolate_watch_history: next })),
     next ? '已开启独立观影进度（播放器隔离）' : '已关闭独立观影进度',
   )
-  if (ok && detail.value) loadWatchHistory(detail.value.id, detailReqGen)
+  if (ok && detail.value) loadWatchHistory(detail.value.id, false)
+}
+
+async function toggleUserHistoryPlayed(item: WatchHistoryItem) {
+  const u = detail.value
+  if (!u || historyBusy.value) return
+  historyBusy.value = true
+  try {
+    await shareApi.toggleHistoryPlayed(u.id, item.id, !item.played)
+    toast.success(item.played ? '已改回在追' : '已标记为已看完')
+    await loadWatchHistory(u.id, false)
+  } catch (error) {
+    toast.error(errorMessage(error))
+  } finally {
+    historyBusy.value = false
+  }
 }
 
 async function clearUserHistory() {
   const u = detail.value
   if (!u || historyBusy.value) return
-  if (!(await confirm({ title: `清空 ${u.username} 的观影记录？`, message: '会清空该账号保存在云渡的观影历史与独立播放进度，操作不可撤销。', confirmText: '清空', danger: true }))) return
+  if (
+    !(await confirm({
+      title: `清空 ${u.username} 的观影记录？`,
+      message: '会清空该账号保存在云渡的观影历史与独立播放进度，操作不可撤销。',
+      confirmText: '清空',
+      danger: true,
+    }))
+  )
+    return
   historyBusy.value = true
   try {
     await shareApi.clearHistory(u.id)
     toast.success('已清空观影记录')
-    await loadWatchHistory(u.id, detailReqGen)
+    await loadWatchHistory(u.id, true)
   } catch (error) {
     toast.error(errorMessage(error))
   } finally {
@@ -92,7 +223,7 @@ async function removeUserHistoryItem(item: WatchHistoryItem) {
   historyBusy.value = true
   try {
     await shareApi.deleteHistory(u.id, item.id)
-    await loadWatchHistory(u.id, detailReqGen)
+    await loadWatchHistory(u.id, false)
   } catch (error) {
     toast.error(errorMessage(error))
   } finally {
@@ -165,6 +296,11 @@ watch(
     if (detail.value?.id !== user.id) {
       reveal.value = false
       watchHistory.value = null
+      historyQuery.value = ''
+      historyStatus.value = 'all'
+      historySiteId.value = 0
+      historyPage.value = 1
+      if (!props.inline) activeTab.value = 'sites'
     }
     const prevDetail = detail.value?.id === user.id ? detail.value : null
     detail.value = {
@@ -173,7 +309,7 @@ watch(
       sessions: prevDetail?.sessions,
     }
     if (userChanged || !sitesDirty.value) syncDraftSites(detail.value)
-    loadWatchHistory(user.id, gen)
+    loadWatchHistory(user.id, false)
     try {
       const fresh = await shareApi.get(user.id)
       if (gen !== detailReqGen || !props.open || detail.value?.id !== user.id) return
@@ -215,13 +351,15 @@ async function run(key: string, action: () => Promise<unknown>, success: string)
     if (busy.value === key) busy.value = ''
   }
 }
+
 const toggle = () => {
   const u = detail.value!
   return run('toggle', () => shareApi.update(u.id, shareUserToInput(u, { enabled: !u.enabled })), u.enabled ? '已停用，在线设备已断开' : '已启用')
 }
 const renew = (days: number) => run('renew', () => shareApi.renew(detail.value!.id, days), days === 365 ? '已续期 1 年' : `已续期 ${days} 天`)
 async function resetTraffic() {
-  if (await confirm({ title: '清零已用流量？', message: '本周期的已用流量会归零，额度重新计算。', confirmText: '清零' })) run('reset', () => shareApi.resetTraffic(detail.value!.id), '已清零')
+  if (await confirm({ title: '清零已用流量？', message: '本周期的已用流量会归零，额度重新计算。', confirmText: '清零' }))
+    run('reset', () => shareApi.resetTraffic(detail.value!.id), '已清零')
 }
 async function resetDanmakuToken() {
   const u = detail.value
@@ -318,11 +456,7 @@ function removeDraftSite(site: Site) {
     toast.error('至少保留一个源站')
     return
   }
-  if (
-    detail.value?.route_prefix &&
-    site.enabled &&
-    !remaining.some(item => siteMap.value.get(item.site_id)?.enabled)
-  ) {
+  if (detail.value?.route_prefix && site.enabled && !remaining.some(item => siteMap.value.get(item.site_id)?.enabled)) {
     toast.error('专属入口账号至少保留一个已启用源站')
     return
   }
@@ -419,10 +553,497 @@ async function saveSites() {
     syncDraftSites(detail.value)
   }
 }
+
+function onSwitchUser(event: Event) {
+  const nextId = Number((event.target as HTMLSelectElement).value)
+  if (nextId && nextId !== detail.value?.id) emit('selectUser', nextId)
+}
 </script>
 
 <template>
-  <UiDrawer :open="open" :width="470" @close="emit('close')">
+  <!-- Mode A: Full Dual-Column Workspace (inline) -->
+  <div v-if="inline && open && detail" class="ws">
+    <div class="ws-topbar">
+      <div class="ws-crumb">
+        <UiButton size="sm" variant="secondary" @click="emit('close')"><ArrowLeft />账号列表</UiButton>
+        <span class="crumb-sep">/</span>
+        <select
+          v-if="users.length > 1"
+          class="select ws-switcher"
+          :value="detail.id"
+          aria-label="快捷切换分享账号"
+          @change="onSwitchUser"
+        >
+          <option v-for="u in users" :key="u.id" :value="u.id">
+            {{ u.username }}{{ u.is_admin ? '（管理员）' : '' }} · {{ STATUS_LABEL[u.status] }}
+          </option>
+        </select>
+        <strong v-else class="ws-title-inline">{{ detail.username }}</strong>
+      </div>
+      <div class="ws-top-acts">
+        <UiButton size="sm" variant="primary" @click="emit('copyShare')"><Copy />复制分享信息</UiButton>
+        <UiButton size="sm" variant="secondary" :disabled="!!busy" @click="emit('edit')"><Pencil />编辑资料</UiButton>
+      </div>
+    </div>
+
+    <div class="ws-grid">
+      <!-- Left Fixed Profile Card -->
+      <aside class="ws-side">
+        <div class="ws-card profile-card">
+          <div class="profile-head">
+            <div class="profile-title-wrap">
+              <h2>{{ detail.username }}</h2>
+              <div class="profile-badges">
+                <span v-if="detail.is_admin" class="admin-pill">管理员自用</span>
+                <span class="status-pill" :class="STATUS_TONE[detail.status]">
+                  <span class="dot" :class="STATUS_TONE[detail.status]" />
+                  {{ STATUS_LABEL[detail.status] }}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <section class="usage-card">
+            <div class="usage-row">
+              <span class="faint">本周期已用流量</span>
+              <span class="big num">{{ formatBytes(detail.traffic_used) }}</span>
+            </div>
+            <div class="faint">
+              {{ detail.traffic_quota ? `总额度 ${formatBytes(detail.traffic_quota)}` : '流量不限' }}
+              <template v-if="detail.next_reset_at"> · {{ detail.next_reset_at }} 重置</template>
+            </div>
+            <UiProgress v-if="detail.traffic_quota" :value="detail.traffic_used" :max="detail.traffic_quota" />
+          </section>
+
+          <dl class="props">
+            <div v-if="detail.route_prefix">
+              <dt>专属地址</dt>
+              <dd class="secret">
+                <span class="mono">{{ detail.route_url || detail.route_prefix }}</span>
+                <button type="button" aria-label="复制专属地址" @click="copyRouteURL"><Copy /></button>
+              </dd>
+            </div>
+            <div v-if="detail.route_prefix && detail.active_site_name">
+              <dt>当前生效</dt>
+              <dd><span class="active-chip">{{ detail.active_site_name }}</span></dd>
+            </div>
+            <div>
+              <dt>到期时间</dt>
+              <dd>{{ expiry.text }}<span v-if="expiry.sub" class="faint"> · {{ expiry.sub }}</span></dd>
+            </div>
+            <div>
+              <dt>设备 / 并发</dt>
+              <dd class="num">
+                {{ detail.session_count }}{{ detail.max_devices ? `/${detail.max_devices}` : '' }} 台 ·
+                {{ detail.active_streams || 0 }}{{ detail.max_concurrent_streams ? `/${detail.max_concurrent_streams}` : '' }} 路播
+              </dd>
+            </div>
+            <div><dt>全局限速</dt><dd>{{ detail.speed_limit ? `${detail.speed_limit} Mbps` : '不限' }}</dd></div>
+            <div><dt>独立进度</dt><dd>{{ detail.isolate_watch_history ? '跨服统一 + 隔离' : '共用源站进度' }}</dd></div>
+            <div>
+              <dt>登录密码</dt>
+              <dd class="secret">
+                <span class="mono">{{ reveal ? detail.password || '无法读取' : '••••••••' }}</span>
+                <button type="button" :aria-label="reveal ? '隐藏' : '显示'" @click="reveal = !reveal">
+                  <EyeOff v-if="reveal" /><Eye v-else />
+                </button>
+                <button v-if="detail.password" type="button" aria-label="复制密码" @click="copyPassword"><Copy /></button>
+              </dd>
+            </div>
+            <div v-if="detail.danmaku_sources?.length">
+              <dt>专属弹幕</dt>
+              <dd class="dm-links">
+                <div v-for="dm in detail.danmaku_sources" :key="dm.id" class="secret">
+                  <span class="mono" :title="dm.url">{{ dm.name }}：{{ dm.url }}</span>
+                  <button type="button" aria-label="复制弹幕地址" @click="copyDanmakuURL(dm.url)"><Copy /></button>
+                </div>
+              </dd>
+            </div>
+            <div v-if="detail.note"><dt>备注信息</dt><dd>{{ detail.note }}</dd></div>
+          </dl>
+
+          <!-- Compact 2x4 Quick Operations -->
+          <div class="ops-section">
+            <h3>快捷操作</h3>
+            <div class="ops-grid">
+              <button type="button" :disabled="!!busy" @click="renew(30)">续期 +30 天</button>
+              <button type="button" :disabled="!!busy" @click="renew(365)">续期 +1 年</button>
+              <button type="button" :disabled="!!busy" @click="resetTraffic">清零流量</button>
+              <button type="button" :disabled="!!busy || !detail.session_count" @click="kick">断开全部设备</button>
+              <button type="button" :disabled="!!busy" @click="toggleIsolateWatchHistory">
+                {{ detail.isolate_watch_history ? '关闭独立进度' : '开启独立进度' }}
+              </button>
+              <button type="button" :disabled="!!busy" @click="resetDanmakuToken">重置弹幕链接</button>
+              <button type="button" :disabled="!!busy" @click="toggleAdminOwner">
+                {{ detail.is_admin ? '取消管理员标记' : '设为管理员自用' }}
+              </button>
+              <button type="button" :disabled="!!busy" @click="toggle">{{ detail.enabled ? '停用账号' : '启用账号' }}</button>
+            </div>
+            <button v-if="!detail.is_admin" type="button" class="ops-danger" :disabled="!!busy" @click="remove">删除该分享账号</button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Right Tabbed Workspace -->
+      <section class="ws-card ws-main">
+        <div class="ws-tabs no-scrollbar" role="tablist" aria-label="账号详情工作区">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'history'"
+            :class="{ on: activeTab === 'history' }"
+            @click="activeTab = 'history'"
+          >
+            <span>观影记录</span>
+            <span v-if="watchHistory?.summary?.total_items" class="tab-badge num">{{ watchHistory.summary.total_items }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'sites'"
+            :class="{ on: activeTab === 'sites' }"
+            @click="activeTab = 'sites'"
+          >
+            <span>源站与弹幕</span>
+            <span class="tab-badge num">{{ assignedSites.length }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'devices'"
+            :class="{ on: activeTab === 'devices' }"
+            @click="activeTab = 'devices'"
+          >
+            <span>在线设备</span>
+            <span class="tab-badge num">{{ detail.sessions?.length ?? detail.session_count }}</span>
+          </button>
+        </div>
+
+        <div class="ws-body">
+          <!-- Tab 1: Watch History -->
+          <div v-if="activeTab === 'history'" class="tab-pane">
+            <div class="pane-head">
+              <div class="pane-title-row">
+                <h3>个人观影记录</h3>
+                <span class="all-sites-badge">
+                  {{ detail.isolate_watch_history ? '跨服统一 · 进度独立' : '已记录观看行为' }}
+                </span>
+              </div>
+              <UiButton
+                v-if="watchHistory?.summary?.total_items"
+                size="sm"
+                variant="ghost"
+                :disabled="historyBusy"
+                @click="clearUserHistory"
+              >
+                清空记录
+              </UiButton>
+            </div>
+
+            <div v-if="watchHistory?.summary" class="hist-stats">
+              <div class="stat-box">
+                <span class="faint">累计观看</span>
+                <strong class="num">{{ watchHistory.summary.total_items }} 条</strong>
+              </div>
+              <div class="stat-box">
+                <span class="faint">正在追</span>
+                <strong class="num accent">{{ watchHistory.summary.watching_count }}</strong>
+              </div>
+              <div class="stat-box">
+                <span class="faint">已看完</span>
+                <strong class="num good">{{ watchHistory.summary.played_count }}</strong>
+              </div>
+              <div class="stat-box">
+                <span class="faint">累计时长</span>
+                <strong class="num">{{ formatWatchDuration(watchHistory.summary.total_watched_seconds) }}</strong>
+              </div>
+            </div>
+
+            <div class="hist-filters">
+              <label class="hist-search">
+                <Search />
+                <input
+                  v-model="historyQuery"
+                  type="search"
+                  placeholder="搜索片名或剧集…"
+                  aria-label="搜索观影记录"
+                />
+              </label>
+              <div class="hist-filter-right">
+                <div class="seg-mini" role="tablist" aria-label="按观看状态筛选">
+                  <button type="button" :class="{ on: historyStatus === 'all' }" @click="setHistoryStatus('all')">全部</button>
+                  <button type="button" :class="{ on: historyStatus === 'watching' }" @click="setHistoryStatus('watching')">在追</button>
+                  <button type="button" :class="{ on: historyStatus === 'played' }" @click="setHistoryStatus('played')">已看完</button>
+                </div>
+                <select
+                  v-if="watchHistory?.sites?.length"
+                  class="select hist-site-sel"
+                  :value="historySiteId"
+                  aria-label="按站点筛选"
+                  @change="onHistorySiteChange"
+                >
+                  <option :value="0">全部站点</option>
+                  <option v-for="s in watchHistory.sites" :key="s.site_id" :value="s.site_id">
+                    {{ s.site_name }} ({{ s.count }})
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            <p v-if="historyLoading && !watchHistory" class="faint none">正在加载观影记录…</p>
+            <ul v-else-if="watchHistory?.items?.length" class="history-list">
+              <li v-for="item in watchHistory.items" :key="item.id" class="history-row">
+                <span class="hist-pct num" :class="{ done: item.played }">
+                  <CheckCircle2 v-if="item.played" />
+                  <template v-else>{{ item.progress_percent > 0 ? `${item.progress_percent}%` : '打开' }}</template>
+                </span>
+                <div class="history-main">
+                  <span class="history-title" :title="formatHistoryTitle(item)">{{ formatHistoryTitle(item) }}</span>
+                  <small class="faint">
+                    {{ item.site_name }}
+                    <template v-if="!item.played && item.position_ticks > 0">
+                      · {{ formatTicks(item.position_ticks) }}<template v-if="item.runtime_ticks > 0"> / {{ formatTicks(item.runtime_ticks) }}</template>
+                    </template>
+                    <template v-else-if="item.played"> · 已看完</template>
+                    <template v-if="item.last_played_at"> · {{ relativeTime(item.last_played_at) }}</template>
+                  </small>
+                  <div v-if="!item.played && item.progress_percent > 0" class="hist-bar">
+                    <span :style="{ width: `${Math.min(100, item.progress_percent)}%` }" />
+                  </div>
+                </div>
+                <div class="hist-acts">
+                  <button
+                    type="button"
+                    class="hist-pill-btn"
+                    :disabled="historyBusy"
+                    :aria-label="item.played ? '改回在追' : '标记为已看'"
+                    @click="toggleUserHistoryPlayed(item)"
+                  >
+                    {{ item.played ? '改未看' : '标已看' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="kick-one"
+                    :disabled="historyBusy"
+                    title="删除记录"
+                    aria-label="删除记录"
+                    @click="removeUserHistoryItem(item)"
+                  >
+                    <Trash2 />
+                  </button>
+                </div>
+              </li>
+            </ul>
+            <p v-else class="faint none">
+              {{ historyQuery || historyStatus !== 'all' || historySiteId ? '没有匹配的观影记录' : '暂无观影记录' }}
+            </p>
+
+            <div v-if="watchHistory && watchHistory.total > HISTORY_PAGE_SIZE" class="hist-pager">
+              <span class="faint num">共 {{ watchHistory.total }} 条 · 第 {{ historyPage }} / {{ historyTotalPages }} 页</span>
+              <div class="pager-btns">
+                <UiButton size="sm" variant="secondary" :disabled="historyPage <= 1 || historyLoading" @click="stepHistoryPage(-1)">上一页</UiButton>
+                <UiButton size="sm" variant="secondary" :disabled="historyPage >= historyTotalPages || historyLoading" @click="stepHistoryPage(1)">下一页</UiButton>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Sites & Danmaku -->
+          <div v-else-if="activeTab === 'sites'" class="tab-pane">
+            <section class="sub-block">
+              <div class="block-head">
+                <h3>首选 Emby 服与源站优先级<span v-if="detail.all_sites" class="all-sites-badge">全站点自动跟随</span></h3>
+                <span class="faint hint">{{ assignedSites.length > 1 ? '按住拖拽排序 · 第 1 位为首选' : '点击下方可继续添加' }}</span>
+              </div>
+
+              <div
+                v-if="assignedSites.length"
+                ref="dragListEl"
+                class="drag-list"
+                @touchmove="onTouchMove"
+                @touchend="onTouchEnd"
+                @touchcancel="onTouchEnd"
+              >
+                <div
+                  v-for="({ site }, index) in assignedSites"
+                  :key="site.id"
+                  data-drag-row
+                  class="drag-row"
+                  :class="{
+                    first: index === 0,
+                    off: !site.enabled,
+                    draggable: assignedSites.length > 1 && !busy,
+                    dragging: draggingIdx === index,
+                    over: dragOverIdx === index && draggingIdx !== null && draggingIdx !== index,
+                  }"
+                  :draggable="assignedSites.length > 1 && !busy"
+                  @dragstart="onDragStart(index, $event)"
+                  @dragover="onDragOver(index, $event)"
+                  @dragend="onDragEnd"
+                >
+                  <span class="grip" :title="assignedSites.length > 1 ? '按住拖拽调整顺序' : ''" @touchstart.stop="onTouchStart(index)">
+                    <GripVertical />
+                  </span>
+                  <span class="rank-pill num" :class="{ primary: index === 0 }">
+                    {{ index === 0 ? '首选' : `#${index + 1}` }}
+                  </span>
+                  <div class="site-info">
+                    <span class="site-name" :title="site.name">{{ site.name }}</span>
+                    <span v-if="!site.enabled" class="off-tag">停用</span>
+                    <span v-else-if="detail.route_prefix && detail.active_site_id === site.id && !sitesDirty" class="active-tag">生效中</span>
+                  </div>
+                  <div class="row-tools">
+                    <button
+                      v-if="index > 0 && site.enabled"
+                      type="button"
+                      class="tool-btn"
+                      :disabled="!!busy"
+                      title="一键置顶为首选"
+                      aria-label="置顶为首选"
+                      @click="promoteDraftSite(site.id)"
+                    >
+                      <ArrowUpToLine />
+                    </button>
+                    <button
+                      type="button"
+                      class="tool-btn remove"
+                      :disabled="!!busy"
+                      title="移出该源站"
+                      aria-label="移出该源站"
+                      @click="removeDraftSite(site)"
+                    >
+                      <X />
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <p v-else class="faint none">{{ detail.sites.map(s => s.site_name).join('、') || '暂无可用源站' }}</p>
+
+              <div v-if="unassignedSites.length" class="unassigned-wrap">
+                <span class="unassigned-label">可添加其他 Emby 源站</span>
+                <div class="unassigned-chips">
+                  <button
+                    v-for="site in unassignedSites"
+                    :key="site.id"
+                    type="button"
+                    class="add-chip"
+                    :class="{ off: !site.enabled }"
+                    :disabled="!!busy"
+                    @click="addDraftSite(site)"
+                  >
+                    <Plus />
+                    <span>{{ site.name }}</span>
+                    <small v-if="!site.enabled">停用</small>
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="sitesDirty" class="site-save-bar">
+                <UiButton size="sm" variant="accent" :loading="busy === 'sites'" :disabled="!!busy && busy !== 'sites'" @click="saveSites">保存源站顺序</UiButton>
+                <UiButton size="sm" variant="ghost" :disabled="!!busy" @click="resetDraftSites">取消更改</UiButton>
+              </div>
+            </section>
+
+            <section v-if="danmakuSources.length" class="sub-block divider-top">
+              <div class="block-head">
+                <h3>分配的弹幕服务</h3>
+                <span class="faint hint">跨站通用 · 随账号有效期联动</span>
+              </div>
+              <div v-if="assignedDanmakuList.length" class="drag-list">
+                <div v-for="{ source, url } in assignedDanmakuList" :key="source.id" class="drag-row" :class="{ off: !source.enabled }">
+                  <div class="site-info">
+                    <span class="site-name" :title="source.name">{{ source.name }}</span>
+                    <span class="active-tag">{{ source.egress_name || (source.egress_node_id > 0 ? `节点 #${source.egress_node_id}` : '主机直出') }}</span>
+                    <span v-if="!source.enabled" class="off-tag">停用</span>
+                  </div>
+                  <div class="row-tools">
+                    <button
+                      v-if="url"
+                      type="button"
+                      class="tool-btn"
+                      :disabled="!!busy"
+                      title="复制该用户专属弹幕地址"
+                      aria-label="复制弹幕地址"
+                      @click="copyDanmakuURL(url)"
+                    >
+                      <Copy />
+                    </button>
+                    <button
+                      type="button"
+                      class="tool-btn remove"
+                      :disabled="!!busy"
+                      title="取消分配该弹幕源"
+                      aria-label="取消分配弹幕源"
+                      @click="unassignDanmaku(source)"
+                    >
+                      <X />
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <p v-else class="faint none">暂未分配弹幕服务</p>
+
+              <div v-if="unassignedDanmakuList.length" class="unassigned-wrap">
+                <span class="unassigned-label">点击分配弹幕服务</span>
+                <div class="unassigned-chips">
+                  <button
+                    v-for="dm in unassignedDanmakuList"
+                    :key="dm.id"
+                    type="button"
+                    class="add-chip"
+                    :class="{ off: !dm.enabled }"
+                    :disabled="!!busy"
+                    @click="assignDanmaku(dm)"
+                  >
+                    <Plus />
+                    <span>{{ dm.name }}</span>
+                    <small v-if="!dm.enabled">停用</small>
+                  </button>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <!-- Tab 3: Online Devices -->
+          <div v-else class="tab-pane">
+            <div class="pane-head">
+              <h3>已登录设备（{{ detail.sessions?.length ?? detail.session_count }}{{ detail.max_devices ? ` / ${detail.max_devices}` : '' }} 台）</h3>
+              <UiButton v-if="detail.sessions?.length" size="sm" variant="ghost" :disabled="!!busy" @click="kick">全部断开</UiButton>
+            </div>
+            <ul v-if="detail.sessions?.length" class="devices">
+              <li v-for="(s, i) in detail.sessions" :key="s.session_id || i">
+                <MonitorSmartphone />
+                <div>
+                  <span>
+                    {{ s.device_name || '未知设备' }}
+                    <small v-if="s.draining" class="tag warn">观影后切换</small>
+                    <small v-else-if="s.playing" class="tag good">播放中{{ s.node_name ? ` · ${s.node_name}` : '' }}</small>
+                    <small v-else-if="s.node_name" class="tag">{{ s.node_name }}</small>
+                  </span>
+                  <small class="faint" :title="s.client_ip">{{ [s.client, s.site_name, s.client_region || s.client_ip].filter(Boolean).join(' · ') }}</small>
+                </div>
+                <small class="faint">{{ relativeTime(s.last_seen_at) }}</small>
+                <button
+                  v-if="s.session_id"
+                  type="button"
+                  class="kick-one"
+                  :disabled="!!busy"
+                  title="断开该设备"
+                  aria-label="断开该设备"
+                  @click="kickOne(s)"
+                >
+                  <X />
+                </button>
+              </li>
+            </ul>
+            <p v-else class="faint none">当前没有在线设备</p>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Mode B: Drawer Fallback (Preserves standalone component usage & tests) -->
+  <UiDrawer v-else :open="open" :width="500" @close="emit('close')">
     <template #title>
       <div v-if="detail" class="title">
         <h2>{{ detail.username }}</h2>
@@ -439,49 +1060,6 @@ async function saveSites() {
         <UiButton variant="primary" @click="emit('copyShare')"><Copy />复制分享信息</UiButton>
         <UiButton icon aria-label="编辑" title="编辑" :disabled="!!busy" @click="emit('edit')"><Pencil /></UiButton>
       </div>
-
-      <section class="usage-card">
-        <div class="big num">{{ formatBytes(detail.traffic_used) }}</div>
-        <div class="faint">{{ detail.traffic_quota ? `总额度 ${formatBytes(detail.traffic_quota)}` : '流量不限' }}<template v-if="detail.next_reset_at"> · {{ detail.next_reset_at }} 重置</template></div>
-        <UiProgress v-if="detail.traffic_quota" :value="detail.traffic_used" :max="detail.traffic_quota" />
-      </section>
-
-      <dl class="props">
-        <div v-if="detail.route_prefix">
-          <dt>专属地址</dt>
-          <dd class="secret">
-            <span class="mono">{{ detail.route_url || detail.route_prefix }}</span>
-            <button type="button" aria-label="复制专属地址" @click="copyRouteURL"><Copy /></button>
-          </dd>
-        </div>
-        <div v-if="detail.route_prefix && detail.active_site_name">
-          <dt>当前生效</dt>
-          <dd><span class="active-chip">{{ detail.active_site_name }}</span></dd>
-        </div>
-        <div><dt>到期时间</dt><dd>{{ expiry.text }}<span v-if="expiry.sub" class="faint"> · {{ expiry.sub }}</span></dd></div>
-        <div><dt>登录设备</dt><dd class="num">{{ detail.session_count }}{{ detail.max_devices ? ` / ${detail.max_devices} 台` : ' 台' }}</dd></div>
-        <div><dt>同时播放</dt><dd class="num">{{ detail.active_streams || 0 }}{{ detail.max_concurrent_streams ? ` / ${detail.max_concurrent_streams} 路` : ' 路（不限）' }}</dd></div>
-        <div><dt>全局限速</dt><dd>{{ detail.speed_limit ? `${detail.speed_limit} Mbps` : '不限' }}</dd></div>
-        <div><dt>独立进度</dt><dd>{{ detail.isolate_watch_history ? '已开启（跨服统一 + 播放器隔离）' : '未开启（共用源站进度）' }}</dd></div>
-        <div>
-          <dt>登录密码</dt>
-          <dd class="secret">
-            <span class="mono">{{ reveal ? detail.password || '无法读取' : '••••••••' }}</span>
-            <button type="button" :aria-label="reveal ? '隐藏' : '显示'" @click="reveal = !reveal"><EyeOff v-if="reveal" /><Eye v-else /></button>
-            <button v-if="detail.password" type="button" aria-label="复制密码" @click="copyPassword"><Copy /></button>
-          </dd>
-        </div>
-        <div v-if="detail.danmaku_sources?.length">
-          <dt>专属弹幕</dt>
-          <dd class="dm-links">
-            <div v-for="dm in detail.danmaku_sources" :key="dm.id" class="secret">
-              <span class="mono" :title="dm.url">{{ dm.name }}：{{ dm.url }}</span>
-              <button type="button" aria-label="复制弹幕地址" @click="copyDanmakuURL(dm.url)"><Copy /></button>
-            </div>
-          </dd>
-        </div>
-        <div v-if="detail.note"><dt>备注信息</dt><dd>{{ detail.note }}</dd></div>
-      </dl>
 
       <section class="block sites-block">
         <div class="block-head">
@@ -514,11 +1092,7 @@ async function saveSites() {
             @dragover="onDragOver(index, $event)"
             @dragend="onDragEnd"
           >
-            <span
-              class="grip"
-              :title="assignedSites.length > 1 ? '按住拖拽调整顺序' : ''"
-              @touchstart.stop="onTouchStart(index)"
-            >
+            <span class="grip" :title="assignedSites.length > 1 ? '按住拖拽调整顺序' : ''" @touchstart.stop="onTouchStart(index)">
               <GripVertical />
             </span>
             <span class="rank-pill num" :class="{ primary: index === 0 }">
@@ -554,169 +1128,254 @@ async function saveSites() {
             </div>
           </div>
         </div>
-        <p v-else class="faint none">{{ detail.sites.map(s => s.site_name).join('、') || '暂无可用源站' }}</p>
-
-        <div v-if="unassignedSites.length" class="unassigned-wrap">
-          <span class="unassigned-label">可添加其他 Emby 源站</span>
-          <div class="unassigned-chips">
-            <button
-              v-for="site in unassignedSites"
-              :key="site.id"
-              type="button"
-              class="add-chip"
-              :class="{ off: !site.enabled }"
-              :disabled="!!busy"
-              @click="addDraftSite(site)"
-            >
-              <Plus />
-              <span>{{ site.name }}</span>
-              <small v-if="!site.enabled">停用</small>
-            </button>
-          </div>
-        </div>
-
         <div v-if="sitesDirty" class="site-save-bar">
           <UiButton size="sm" variant="accent" :loading="busy === 'sites'" :disabled="!!busy && busy !== 'sites'" @click="saveSites">保存源站顺序</UiButton>
           <UiButton size="sm" variant="ghost" :disabled="!!busy" @click="resetDraftSites">取消更改</UiButton>
         </div>
       </section>
 
-      <section v-if="danmakuSources.length" class="block sites-block">
-        <div class="block-head">
-          <h3>分配的弹幕服务</h3>
-          <span class="faint hint">跨站通用 · 随账号有效期联动</span>
-        </div>
-        <div v-if="assignedDanmakuList.length" class="drag-list">
-          <div v-for="{ source, url } in assignedDanmakuList" :key="source.id" class="drag-row" :class="{ off: !source.enabled }">
-            <div class="site-info">
-              <span class="site-name" :title="source.name">{{ source.name }}</span>
-              <span class="active-tag">{{ source.egress_name || (source.egress_node_id > 0 ? `节点 #${source.egress_node_id}` : '主机直出') }}</span>
-              <span v-if="!source.enabled" class="off-tag">停用</span>
-            </div>
-            <div class="row-tools">
-              <button
-                v-if="url"
-                type="button"
-                class="tool-btn"
-                :disabled="!!busy"
-                title="复制该用户专属弹幕地址"
-                aria-label="复制弹幕地址"
-                @click="copyDanmakuURL(url)"
-              >
-                <Copy />
-              </button>
-              <button
-                type="button"
-                class="tool-btn remove"
-                :disabled="!!busy"
-                title="取消分配该弹幕源"
-                aria-label="取消分配弹幕源"
-                @click="unassignDanmaku(source)"
-              >
-                <X />
-              </button>
-            </div>
-          </div>
-        </div>
-        <p v-else class="faint none">暂未分配弹幕服务</p>
-
-        <div v-if="unassignedDanmakuList.length" class="unassigned-wrap">
-          <span class="unassigned-label">点击分配弹幕服务</span>
-          <div class="unassigned-chips">
-            <button
-              v-for="dm in unassignedDanmakuList"
-              :key="dm.id"
-              type="button"
-              class="add-chip"
-              :class="{ off: !dm.enabled }"
-              :disabled="!!busy"
-              @click="assignDanmaku(dm)"
-            >
-              <Plus />
-              <span>{{ dm.name }}</span>
-              <small v-if="!dm.enabled">停用</small>
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <section class="block">
-        <h3>已登录设备</h3>
-        <ul v-if="detail.sessions?.length" class="devices">
-          <li v-for="(s, i) in detail.sessions" :key="s.session_id || i">
-            <MonitorSmartphone />
-            <div>
-              <span>
-                {{ s.device_name || '未知设备' }}
-                <small v-if="s.draining" class="tag warn">观影后切换</small>
-                <small v-else-if="s.playing" class="tag good">播放中{{ s.node_name ? ` · ${s.node_name}` : '' }}</small>
-                <small v-else-if="s.node_name" class="tag">{{ s.node_name }}</small>
-              </span>
-              <small class="faint" :title="s.client_ip">{{ [s.client, s.site_name, s.client_region || s.client_ip].filter(Boolean).join(' · ') }}</small>
-            </div>
-            <small class="faint">{{ relativeTime(s.last_seen_at) }}</small>
-            <button
-              v-if="s.session_id"
-              type="button"
-              class="kick-one"
-              :disabled="!!busy"
-              title="断开该设备"
-              aria-label="断开该设备"
-              @click="kickOne(s)"
-            >
-              <X />
-            </button>
-          </li>
-        </ul>
-        <p v-else class="faint none">没有设备登录</p>
-      </section>
-
       <section class="block">
         <div class="block-head">
-          <h3>个人观影记录<span v-if="watchHistory?.summary?.total_items" class="all-sites-badge">{{ watchHistory.summary.total_items }} 条 · {{ formatWatchDuration(watchHistory.summary.total_watched_seconds) }}</span></h3>
-          <UiButton v-if="watchHistory?.items?.length" size="sm" variant="ghost" :disabled="historyBusy" @click="clearUserHistory">清空</UiButton>
+          <h3>个人观影记录<span v-if="watchHistory?.summary?.total_items" class="all-sites-badge">{{ watchHistory.summary.total_items }} 条</span></h3>
         </div>
         <ul v-if="watchHistory?.items?.length" class="history-list">
           <li v-for="item in watchHistory.items" :key="item.id" class="history-row">
             <History class="history-ico" />
             <div class="history-main">
-              <span class="history-title" :title="formatHistoryTitle(item)">{{ formatHistoryTitle(item) }}</span>
-              <small class="faint">
-                {{ item.site_name }}
-                ·
-                <span v-if="item.played" class="hist-done"><CheckCircle2 />已看完</span>
-                <span v-else-if="item.progress_percent > 0">已看 {{ item.progress_percent }}%</span>
-                <span v-else>已打开</span>
-                <template v-if="item.last_played_at"> · {{ relativeTime(item.last_played_at) }}</template>
-              </small>
+              <span class="history-title">{{ formatHistoryTitle(item) }}</span>
+              <small class="faint">{{ item.site_name }}</small>
             </div>
-            <button type="button" class="kick-one" :disabled="historyBusy" title="删除记录" aria-label="删除记录" @click="removeUserHistoryItem(item)">
-              <Trash2 />
-            </button>
           </li>
         </ul>
         <p v-else class="faint none">暂无观影记录</p>
-      </section>
-
-      <section class="block">
-        <h3>账号管理</h3>
-        <div class="menu">
-          <button type="button" :disabled="!!busy" @click="toggleIsolateWatchHistory">{{ detail.isolate_watch_history ? '关闭统一独立观影进度（恢复共用源站）' : '开启统一独立观影进度（跨服同步 + 隔离）' }}<ChevronRight /></button>
-          <button type="button" :disabled="!!busy" @click="toggleAdminOwner">{{ detail.is_admin ? '取消管理员自用标记' : '设为管理员自用账号' }}<ChevronRight /></button>
-          <button type="button" :disabled="!!busy" @click="renew(30)">续期 30 天<ChevronRight /></button>
-          <button type="button" :disabled="!!busy" @click="renew(365)">续期 1 年<ChevronRight /></button>
-          <button type="button" :disabled="!!busy" @click="resetTraffic">清零已用流量<ChevronRight /></button>
-          <button type="button" :disabled="!!busy" @click="resetDanmakuToken">重置弹幕链接<ChevronRight /></button>
-          <button type="button" :disabled="!!busy || !detail.session_count" @click="kick">断开所有设备<ChevronRight /></button>
-          <button type="button" :disabled="!!busy" @click="toggle">{{ detail.enabled ? '停用账号' : '启用账号' }}<ChevronRight /></button>
-          <button v-if="!detail.is_admin" type="button" class="danger" :disabled="!!busy" @click="remove">删除账号<ChevronRight /></button>
-        </div>
       </section>
     </template>
   </UiDrawer>
 </template>
 
 <style scoped>
+.ws { display: flex; flex-direction: column; gap: 18px; }
+.ws-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.ws-crumb { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.crumb-sep { color: var(--text-3); font-size: 13px; }
+.ws-switcher { width: auto; min-width: 210px; max-width: 300px; height: 34px; font-weight: 600; background-color: var(--surface); }
+.ws-title-inline { font-size: 16px; font-weight: 700; }
+.ws-top-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.ws-grid {
+  display: grid;
+  grid-template-columns: 360px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.ws-side { position: sticky; top: 82px; }
+.ws-card {
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+}
+.profile-card { padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+.profile-title-wrap { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.profile-title-wrap h2 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-badges { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
+.ws-main { overflow: hidden; }
+.ws-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 18px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+.ws-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 11px 14px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.ws-tabs button:hover { color: var(--text); }
+.ws-tabs button.on { color: var(--accent); border-bottom-color: var(--accent); }
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+.ws-tabs button.on .tab-badge { background: var(--accent-soft); color: var(--accent); }
+.ws-body { padding: 20px; }
+.tab-pane { display: flex; flex-direction: column; gap: 16px; }
+.pane-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.pane-head h3 { margin: 0; font-size: 14.5px; font-weight: 700; color: var(--text); }
+.pane-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.hist-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.stat-box {
+  padding: 11px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.stat-box span { font-size: 11.5px; }
+.stat-box strong { font-size: 15px; font-weight: 700; }
+.stat-box strong.accent { color: var(--accent); }
+.stat-box strong.good { color: var(--good); }
+
+.hist-filters { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.hist-search {
+  flex: 1 1 200px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-3);
+}
+.hist-search:focus-within { background: var(--surface); border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.hist-search svg { width: 14px; height: 14px; flex: 0 0 auto; }
+.hist-search input { flex: 1; min-width: 0; border: 0; background: transparent; outline: none; font-size: 13px; color: var(--text); }
+.hist-filter-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.seg-mini {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.seg-mini button {
+  height: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.seg-mini button.on { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
+.hist-site-sel { width: auto; min-width: 136px; height: 34px; font-size: 12.5px; }
+
+.history-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
+.history-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 13px;
+}
+.hist-pct {
+  width: 40px;
+  height: 36px;
+  border-radius: 10px;
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 40px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.hist-pct.done { background: var(--good-soft); color: var(--good); }
+.hist-pct svg { width: 16px; height: 16px; }
+.history-ico { width: 15px; height: 15px; color: var(--text-3); flex: 0 0 15px; }
+.history-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.history-title { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-bar { width: 100%; max-width: 240px; height: 4px; border-radius: 999px; background: var(--border-strong); overflow: hidden; margin-top: 3px; }
+.hist-bar span { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
+.hist-acts { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.hist-pill-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.hist-pill-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.hist-pill-btn:disabled { opacity: 0.45; cursor: default; }
+
+.hist-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.pager-btns { display: flex; gap: 8px; }
+
+.ops-section { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--border); }
+.ops-section h3 { margin: 0; font-size: 12px; font-weight: 600; color: var(--text-3); }
+.ops-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.ops-grid button {
+  height: 35px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+.ops-grid button:hover:not(:disabled) { border-color: var(--border-strong); background: var(--surface-hover); }
+.ops-grid button:disabled { opacity: 0.42; cursor: default; }
+.ops-danger {
+  height: 36px;
+  border: 1px solid color-mix(in srgb, var(--bad) 26%, transparent);
+  border-radius: var(--radius-xs);
+  background: var(--bad-soft);
+  color: var(--bad);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ops-danger:hover:not(:disabled) { border-color: var(--bad); }
+
+.sub-block { display: flex; flex-direction: column; }
+.divider-top { padding-top: 20px; border-top: 1px solid var(--border); }
+
 .title { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .title h2 { margin: 0; font-size: 17px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .admin-pill {
@@ -734,22 +1393,14 @@ async function saveSites() {
 .all-sites-badge {
   display: inline-flex;
   align-items: center;
-  margin-left: 8px;
-  padding: 1px 7px;
+  margin-left: 6px;
+  padding: 2px 8px;
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent);
   font-size: 11px;
   font-weight: 600;
-  vertical-align: middle;
 }
-.history-list { margin: 10px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
-.history-row { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-radius: var(--radius-sm); background: var(--surface-2); font-size: 13px; }
-.history-ico { width: 15px; height: 15px; color: var(--text-3); flex: 0 0 15px; }
-.history-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.history-title { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hist-done { display: inline-flex; align-items: center; gap: 3px; color: var(--good); font-weight: 500; }
-.hist-done svg { width: 12px; height: 12px; }
 .status-pill {
   display: inline-flex;
   align-items: center;
@@ -774,18 +1425,19 @@ async function saveSites() {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 16px 18px;
+  padding: 14px 16px;
   border-radius: var(--radius);
   background: var(--surface-2);
   border: 1px solid var(--border);
-  margin-bottom: 14px;
 }
-.big { font-size: 28px; font-weight: 700; letter-spacing: -0.03em; line-height: 1.15; }
-.usage-card .faint { font-size: 12.5px; margin-bottom: 4px; }
+.usage-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.big { font-size: 22px; font-weight: 700; letter-spacing: -0.025em; }
+.usage-card .faint { font-size: 12px; }
 
-.props { margin: 0; padding: 6px 0 12px; border-bottom: 1px solid var(--border); }
-.props div { display: flex; align-items: center; gap: 14px; padding: 8px 0; font-size: 13.5px; }
-.props dt { flex: 0 0 72px; color: var(--text-3); font-size: 12.5px; }
+.props { margin: 0; }
+.props div { display: flex; align-items: center; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+.props div:last-child { border-bottom: 0; }
+.props dt { flex: 0 0 68px; color: var(--text-3); font-size: 12px; }
 .props dd { flex: 1; margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .active-chip {
   display: inline-flex;
@@ -799,18 +1451,17 @@ async function saveSites() {
 }
 .secret { display: flex; align-items: center; gap: 4px; }
 .dm-links { display: flex; flex-direction: column; gap: 4px; }
-.secret .mono { flex: 1; }
-.secret button { display: grid; place-items: center; width: 26px; height: 26px; border: 0; border-radius: 50%; background: transparent; color: var(--text-3); cursor: pointer; }
+.secret .mono { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.secret button { display: grid; place-items: center; width: 26px; height: 26px; border: 0; border-radius: 50%; background: transparent; color: var(--text-3); cursor: pointer; flex: 0 0 26px; }
 .secret button:hover { background: var(--surface-hover); color: var(--text); }
 .secret svg { width: 14px; height: 14px; }
 
-.block { padding-top: 20px; }
-.block-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
-.block-head h3 { margin: 0; }
-.hint { font-size: 11.5px; }
-h3 { margin: 0 0 10px; font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+.block { padding-top: 18px; }
+.block-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.block-head h3 { margin: 0; font-size: 13.5px; font-weight: 700; color: var(--text); }
+.hint { font-size: 12px; }
 
-.sites-block { padding-bottom: 20px; border-bottom: 1px solid var(--border); }
+.sites-block { padding-bottom: 18px; border-bottom: 1px solid var(--border); }
 .drag-list { display: flex; flex-direction: column; gap: 8px; }
 .drag-row {
   display: flex;
@@ -830,23 +1481,9 @@ h3 { margin: 0 0 10px; font-size: 12.5px; font-weight: 600; color: var(--text-2)
   border-color: var(--accent-border);
 }
 .drag-row.off { opacity: 0.62; }
-.drag-row.dragging {
-  opacity: 0.55;
-  transform: scale(0.985);
-  border-style: dashed;
-  border-color: var(--accent);
-}
-.drag-row.over {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-.grip {
-  display: grid;
-  place-items: center;
-  color: var(--text-3);
-  touch-action: none;
-  flex: 0 0 auto;
-}
+.drag-row.dragging { opacity: 0.55; transform: scale(0.985); border-style: dashed; border-color: var(--accent); }
+.drag-row.over { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.grip { display: grid; place-items: center; color: var(--text-3); touch-action: none; flex: 0 0 auto; }
 .grip svg { width: 15px; height: 15px; }
 .rank-pill {
   flex: 0 0 auto;
@@ -863,42 +1500,21 @@ h3 { margin: 0 0 10px; font-size: 12.5px; font-weight: 600; color: var(--text-2)
   font-weight: 700;
   color: var(--text-2);
 }
-.rank-pill.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #ffffff;
-}
-.site-info {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
+.rank-pill.primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+.site-info { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
 .site-name { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .active-tag { flex: 0 0 auto; font-size: 10.5px; padding: 1px 7px; border-radius: 999px; background: var(--good-soft); color: var(--good); font-weight: 600; }
 .off-tag { flex: 0 0 auto; font-size: 10.5px; padding: 1px 7px; border-radius: 999px; background: var(--bad-soft); color: var(--bad); font-weight: 600; }
 
 .row-tools { display: flex; align-items: center; gap: 3px; flex: 0 0 auto; }
-.tool-btn {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--text-3);
-  cursor: pointer;
-  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
-}
+.tool-btn { display: grid; place-items: center; width: 26px; height: 26px; border: 0; border-radius: 50%; background: transparent; color: var(--text-3); cursor: pointer; }
 .tool-btn:hover:not(:disabled) { background: var(--surface); color: var(--accent); }
 .tool-btn.remove:hover:not(:disabled) { background: var(--bad-soft); color: var(--bad); }
 .tool-btn:disabled { opacity: 0.4; cursor: default; }
 .tool-btn svg { width: 14px; height: 14px; }
 
 .unassigned-wrap { margin-top: 12px; display: flex; flex-direction: column; gap: 7px; }
-.unassigned-label { font-size: 11.5px; color: var(--text-3); }
+.unassigned-label { font-size: 12px; color: var(--text-3); }
 .unassigned-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .add-chip {
   display: inline-flex;
@@ -913,7 +1529,6 @@ h3 { margin: 0 0 10px; font-size: 12.5px; font-weight: 600; color: var(--text-2)
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: all var(--dur) var(--ease);
 }
 .add-chip:hover:not(:disabled) { border-style: solid; border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 .add-chip.off { opacity: 0.6; }
@@ -931,47 +1546,40 @@ h3 { margin: 0 0 10px; font-size: 12.5px; font-weight: 600; color: var(--text-2)
   border: 1px solid var(--accent-border);
 }
 
-.devices { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.devices { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
 .devices li {
   display: flex;
   align-items: center;
   gap: 11px;
-  padding: 10px 12px;
+  padding: 11px 13px;
   border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
   background: var(--surface-2);
   font-size: 13px;
 }
 .devices svg { width: 16px; height: 16px; color: var(--text-3); flex: 0 0 16px; }
 .devices div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.devices small { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10.5px; font-weight: 600; vertical-align: 1px; background: var(--surface); color: var(--text-2); }
+.devices small { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--surface); color: var(--text-2); }
 .tag.warn { background: var(--warn-soft); color: var(--warn); }
 .tag.good { background: var(--good-soft); color: var(--good); }
-.kick-one { display: grid; place-items: center; width: 26px; height: 26px; border: 0; border-radius: 50%; background: transparent; color: var(--text-3); cursor: pointer; flex: 0 0 26px; }
+.kick-one { display: grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: 50%; background: transparent; color: var(--text-3); cursor: pointer; flex: 0 0 28px; }
 .kick-one:hover:not(:disabled) { background: var(--bad-soft); color: var(--bad); }
 .kick-one:disabled { opacity: 0.4; cursor: default; }
 .kick-one svg { width: 14px; height: 14px; color: inherit; }
-.none { margin: 0; font-size: 13px; }
+.none { margin: 0; padding: 24px 0; text-align: center; font-size: 13px; }
 
-.menu { display: flex; flex-direction: column; gap: 4px; }
-.menu button {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 40px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  font-size: 13.5px;
-  font-weight: 500;
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--dur) var(--ease);
+@media (max-width: 960px) {
+  .ws-grid { grid-template-columns: 1fr; }
+  .ws-side { position: static; }
+  .hist-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-.menu button:hover:not(:disabled) { background: var(--surface-hover); }
-.menu button:disabled { opacity: 0.4; cursor: default; }
-.menu svg { width: 15px; height: 15px; color: var(--text-3); }
-.menu .danger { color: var(--bad); }
-.menu .danger:hover:not(:disabled) { background: var(--bad-soft); }
+@media (max-width: 600px) {
+  .ws-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 4px 6px 0; gap: 0; }
+  .ws-tabs button { padding: 10px 4px; font-size: 12.5px; }
+  .ws-body { padding: 14px; }
+  .ws-switcher { min-width: 0; flex: 1; }
+  .hist-filter-right { width: 100%; }
+  .hist-site-sel { flex: 1; }
+}
 </style>

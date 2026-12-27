@@ -47,7 +47,11 @@ describe('仪表盘用户播放详情', () => {
       global: {
         plugins: [router],
         stubs: {
-          ShareUserDetail: { props: ['open', 'user'], template: '<div v-if="open" data-test="detail">{{ user.username }}</div>' },
+          ShareUserDetail: {
+            props: ['open', 'user'],
+            emits: ['close'],
+            template: '<div v-if="open" data-test="detail">{{ user.username }}<button data-test="back" @click="$emit(\'close\')">返回</button></div>',
+          },
         },
       },
     })
@@ -63,7 +67,9 @@ describe('仪表盘用户播放详情', () => {
       await wrapper.get('.live-user').trigger('click')
       await flushPromises()
       expect(router.currentRoute.value.path).toBe('/share')
-      expect(wrapper.get('[data-test="detail"]').text()).toBe('小王')
+      expect(wrapper.get('[data-test="detail"]').text()).toContain('小王')
+      await wrapper.get('[data-test="back"]').trigger('click')
+      await flushPromises()
       expect(wrapper.get('.last-watch').text()).toContain('最后观影')
       expect(wrapper.get('.last-watch').text()).not.toContain('暂无记录')
     } finally {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { Activity, Plus, Search, Terminal, Copy, RefreshCw, Pencil, Trash2, Power, RotateCcw, ChevronDown, ArrowUpCircle, GripVertical, ShieldAlert } from '@lucide/vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { Activity, ArrowLeft, ArrowUpCircle, ChevronDown, ChevronRight, Copy, GripVertical, Pencil, Plus, Power, RefreshCw, RotateCcw, Search, ShieldAlert, Terminal, Trash2 } from '@lucide/vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import SpeedtestDrawer from '@/components/edge/SpeedtestDrawer.vue'
 import IspProbeDrawer from '@/components/edge/IspProbeDrawer.vue'
@@ -61,6 +61,10 @@ const errors = reactive<Record<string, string>>({})
 
 const installOpen = ref(false)
 const installNode = ref<EdgeNode | null>(null)
+const selectedNodeKey = ref<string | null>(null) // 'master' | String(node.id)
+const nodeTab = ref<'health' | 'deploy' | 'config'>('health')
+const workspaceDeployInfo = ref<EdgeNode | null>(null)
+let workspaceDeployGen = 0
 const upgradingId = ref<number | null>(null)
 const upgradingAll = ref(false)
 const DEFAULT_UNINSTALL_COMMAND = 'curl -fsSL https://raw.githubusercontent.com/SonthyR/EMBY/master/uninstall-agent.sh | sh'
@@ -240,6 +244,62 @@ onBeforeUnmount(() => clearInterval(timer))
 
 const allNodes = computed<EdgeNode[]>(() => (masterNode.value ? [masterNode.value, ...nodes.value] : [...nodes.value]))
 
+function nodeKey(node: EdgeNode): string {
+  return node.is_master ? 'master' : String(node.id)
+}
+
+const selectedNode = computed<EdgeNode | null>(() => {
+  if (!selectedNodeKey.value) return null
+  return allNodes.value.find(n => nodeKey(n) === selectedNodeKey.value) || null
+})
+
+function openNodeWorkspace(node: EdgeNode) {
+  if (pointerSort.shouldSuppressClick()) return
+  selectedNodeKey.value = nodeKey(node)
+  nodeTab.value = 'health'
+}
+
+watch(
+  () => [selectedNodeKey.value, nodeTab.value] as const,
+  async ([key, tab]) => {
+    const gen = ++workspaceDeployGen
+    if (!key || key === 'master') {
+      workspaceDeployInfo.value = null
+      return
+    }
+    const target = nodes.value.find(n => String(n.id) === key)
+    if (!target) {
+      workspaceDeployInfo.value = null
+      return
+    }
+    if (tab !== 'deploy' && workspaceDeployInfo.value?.id === target.id) return
+    if (tab === 'deploy') {
+      try {
+        const fresh = await edgeApi.get(target.id)
+        if (gen === workspaceDeployGen && selectedNodeKey.value === key) {
+          workspaceDeployInfo.value = fresh
+        }
+      } catch {
+        /* fallback to basic node */
+      }
+    }
+  },
+)
+
+function onSwitchWorkspaceNode(event: Event) {
+  const val = (event.target as HTMLSelectElement).value
+  if (val) {
+    selectedNodeKey.value = val
+    workspaceDeployInfo.value = null
+  }
+}
+
+async function copyTextWithToast(text: string, msg: string) {
+  if (!text) return
+  if (await copyText(text)) toast.success(msg)
+  else toast.error('复制失败，请手动选中复制')
+}
+
 const counts = computed(() => {
   const result: Record<string, number> = { all: allNodes.value.length, online: 0, waiting: 0, offline: 0, quota: 0, disabled: 0 }
   for (const node of allNodes.value) {
@@ -282,7 +342,7 @@ function startEdgeSort(event: PointerEvent, node: EdgeNode) {
     },
     activeKey: node.id,
     scope: 'edge-nodes',
-    mode: 'grid',
+    mode: 'list',
     getList: () => nodes.value,
     getItemKey: item => item.id,
     applyList: next => {
@@ -613,6 +673,7 @@ async function removeNode(node: EdgeNode) {
   }))) return
   try {
     await edgeApi.remove(node.id)
+    if (selectedNodeKey.value === String(node.id)) selectedNodeKey.value = null
     toast.success('已删除从机')
     await load(true)
   } catch (error) {
@@ -689,7 +750,295 @@ async function resetNodeCircuit(node: EdgeNode) {
 
 <template>
   <div>
-    <PageHeader title="节点" description="统一查看主机与各从机节点的在线状态、回源延迟、三网回程测速与实时流量；添加从机后，视频播放自动就近卸载。">
+    <!-- Dual-Column Node Workspace -->
+    <div v-if="selectedNode" class="ws">
+      <div class="ws-topbar">
+        <div class="ws-crumb">
+          <UiButton size="sm" variant="secondary" @click="selectedNodeKey = null"><ArrowLeft />节点列表</UiButton>
+          <span class="crumb-sep">/</span>
+          <select
+            v-if="allNodes.length > 1"
+            class="select ws-switcher"
+            :value="nodeKey(selectedNode)"
+            aria-label="快捷切换节点"
+            @change="onSwitchWorkspaceNode"
+          >
+            <option v-for="item in allNodes" :key="nodeKey(item)" :value="nodeKey(item)">
+              {{ item.name }}{{ item.is_master ? '（主机）' : '' }} · {{ STATUS_LABEL[item.status] }}
+            </option>
+          </select>
+          <strong v-else class="ws-title-inline">{{ selectedNode.name }}</strong>
+        </div>
+        <div class="ws-top-acts">
+          <UiButton size="sm" variant="secondary" :disabled="!selectedNode.is_master && !selectedNode.online" @click="openSpeedtest(selectedNode.is_master ? 0 : selectedNode.id)">
+            <Activity />三网测速
+          </UiButton>
+          <UiButton v-if="selectedNode.is_master" size="sm" variant="secondary" :loading="probingMaster" @click="probeMaster">
+            <RefreshCw />刷新延迟
+          </UiButton>
+          <UiButton
+            v-else-if="selectedNode.online && selectedNode.probe_mode !== 'off'"
+            size="sm"
+            variant="secondary"
+            :loading="probingIspNodeId === selectedNode.id"
+            @click="probeNodeISP(selectedNode)"
+          >
+            <RefreshCw />复测三网
+          </UiButton>
+          <UiButton
+            v-if="isNodeUpgradeable(selectedNode)"
+            size="sm"
+            variant="primary"
+            :loading="upgradingId === selectedNode.id"
+            @click="upgradeNode(selectedNode)"
+          >
+            <ArrowUpCircle />升级 {{ selectedNode.master_version }}
+          </UiButton>
+          <UiButton size="sm" variant="secondary" @click="openEdit(selectedNode)"><Pencil />编辑配置</UiButton>
+        </div>
+      </div>
+
+      <div class="ws-grid">
+        <!-- Left Fixed Overview Card -->
+        <aside class="ws-side">
+          <div class="ws-card side-card">
+            <div class="side-badges">
+              <span class="status-pill" :class="STATUS_TONE[selectedNode.status]">
+                <span class="dot" />{{ STATUS_LABEL[selectedNode.status] }}
+              </span>
+              <span v-if="selectedNode.is_master" class="tag master-tag">主机</span>
+              <span v-if="!selectedNode.is_master && selectedNode.any_circuit_tripped" class="tag bad">已熔断</span>
+              <span v-if="!selectedNode.is_master && selectedNode.public_host && selectedNode.tls_active" class="tag good">HTTPS 自动证书</span>
+              <span v-if="!selectedNode.is_master && selectedNode.auto_https && selectedNode.cf_dns_status === 'synced'" class="tag good">CF DNS</span>
+            </div>
+
+            <div>
+              <h2 class="ws-node-name">{{ selectedNode.name }}</h2>
+              <div class="mono faint ws-node-url">{{ selectedNode.public_url || (selectedNode.is_master ? '本机运行' : `等待上报公网 IP（端口 ${selectedNode.public_port}）`) }}</div>
+            </div>
+
+            <div class="ws-usage">
+              <div class="ws-usage-row">
+                <span class="faint">本期已用流量</span>
+                <strong class="num">
+                  {{ formatBytes(selectedNode.traffic_used) }}<span v-if="selectedNode.traffic_quota > 0" class="faint"> / {{ formatBytes(selectedNode.traffic_quota) }}</span>
+                </strong>
+              </div>
+              <UiProgress v-if="selectedNode.traffic_quota > 0" :value="selectedNode.traffic_used" :max="selectedNode.traffic_quota" />
+              <div class="ws-usage-foot">
+                <span class="faint">{{ selectedNode.traffic_reset_day ? `每月 ${selectedNode.traffic_reset_day} 日重置` : '不自动重置' }}</span>
+                <button type="button" class="ws-link" @click="resetTraffic(selectedNode)">清零流量</button>
+              </div>
+            </div>
+
+            <dl class="ws-kv">
+              <div><dt>实时转发</dt><dd class="num">{{ selectedNode.active_streams }} 流 · {{ formatBps(selectedNode.current_bps) }}</dd></div>
+              <div v-if="selectedNode.agent_version"><dt>程序版本</dt><dd class="mono">{{ selectedNode.agent_version }}</dd></div>
+              <div v-if="selectedNode.memory_bytes"><dt>内存占用</dt><dd class="num">{{ formatBytes(selectedNode.memory_bytes) }}</dd></div>
+              <div v-if="selectedNode.uptime_sec"><dt>运行时长</dt><dd>{{ formatUptime(selectedNode.uptime_sec) }}</dd></div>
+              <div v-if="!selectedNode.is_master && selectedNode.last_seen_at"><dt>最近心跳</dt><dd>{{ relativeTime(selectedNode.last_seen_at) }}</dd></div>
+            </dl>
+
+            <p v-if="selectedNode.note" class="ws-note">{{ selectedNode.note }}</p>
+
+            <div v-if="!selectedNode.is_master" class="ws-ops-grid">
+              <button type="button" @click="showInstallCommand(selectedNode)">安装命令</button>
+              <button type="button" @click="resetToken(selectedNode)">重置密钥</button>
+              <button type="button" @click="toggleEnabled(selectedNode)">{{ selectedNode.enabled ? '停用节点' : '启用节点' }}</button>
+              <button type="button" class="danger" @click="removeNode(selectedNode)">删除节点</button>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Right 3-Tab Workspace -->
+        <section class="ws-card ws-main">
+          <div class="ws-tabs no-scrollbar" role="tablist" aria-label="节点工作台标签">
+            <button type="button" role="tab" :aria-selected="nodeTab === 'health'" :class="{ on: nodeTab === 'health' }" @click="nodeTab = 'health'">三网连通与测速</button>
+            <button type="button" role="tab" :aria-selected="nodeTab === 'deploy'" :class="{ on: nodeTab === 'deploy' }" @click="nodeTab = 'deploy'">部署与证书</button>
+            <button type="button" role="tab" :aria-selected="nodeTab === 'config'" :class="{ on: nodeTab === 'config' }" @click="nodeTab = 'config'">配置与限额</button>
+          </div>
+
+          <div class="ws-body">
+            <!-- Tab 1: 3-ISP Health & Speed -->
+            <div v-if="nodeTab === 'health'" class="ws-pane">
+              <div v-if="!selectedNode.is_master && selectedNode.any_circuit_tripped" class="ws-alert bad">
+                <div>
+                  <strong>检测到运营商连通阻断，已自动熔断切流</strong>
+                  <p>不影响其他畅通运营商；网络恢复后可手动解除熔断或重新探测。</p>
+                </div>
+                <div class="ws-alert-acts">
+                  <UiButton size="sm" variant="secondary" :loading="probingIspNodeId === selectedNode.id" @click="probeNodeISP(selectedNode)">立即复测</UiButton>
+                  <UiButton size="sm" variant="primary" :loading="resettingCircuitNodeId === selectedNode.id" @click="resetNodeCircuit(selectedNode)">解除熔断</UiButton>
+                </div>
+              </div>
+
+              <p v-if="upgradeStatusInfo(selectedNode)" class="upgrade-note" :class="upgradeStatusInfo(selectedNode)!.tone">
+                {{ upgradeStatusInfo(selectedNode)!.text }}
+              </p>
+
+              <!-- Direct 3-ISP Probe Matrix -->
+              <div class="ws-section">
+                <div class="ws-sec-head">
+                  <h3>三网北上广探活明细</h3>
+                  <span class="faint">
+                    {{
+                      selectedNode.is_master
+                        ? '主机默认参与三网兜底'
+                        : selectedNode.probe_mode === 'off'
+                          ? '已关闭主动探测'
+                          : `${selectedNode.probe_mode === 'icmp' ? 'ICMP Ping' : 'TCP 握手'} · ${selectedNode.auto_circuit_breaker === false ? '仅探测' : '自动熔断已开'}`
+                    }}
+                  </span>
+                </div>
+                <div v-if="selectedNode.isp_health?.length" class="isp-matrix">
+                  <div v-for="ih in selectedNode.isp_health" :key="ih.isp_group" class="isp-box" :class="{ bad: ih.tripped }">
+                    <div class="isp-box-head">
+                      <strong>{{ ih.isp_label }}</strong>
+                      <span class="lat-pill" :class="ispHealthTone(ih)">{{ ispHealthText(ih) }}</span>
+                    </div>
+                    <div v-if="ih.targets?.length" class="isp-cities">
+                      <div v-for="t in ih.targets" :key="t.target" class="isp-city-row">
+                        <span class="faint">{{ t.label || t.target }}</span>
+                        <span class="mono" :class="t.reachable && t.latency_ms > 0 ? latencyTone(t.latency_ms) : 'bad-txt'">
+                          {{ t.reachable && t.latency_ms > 0 ? `${t.latency_ms} ms` : '不通' }}
+                        </span>
+                      </div>
+                    </div>
+                    <div v-else class="faint isp-city-row">可达探针：{{ ih.reachable_count }} / {{ ih.total_count }}</div>
+                  </div>
+                </div>
+                <p v-else class="faint ws-empty">暂无三网探活数据。</p>
+              </div>
+
+              <!-- 3-ISP Speed Table -->
+              <div class="ws-section">
+                <div class="ws-sec-head">
+                  <h3>三网单线程实测成绩</h3>
+                  <UiButton size="sm" variant="ghost" :disabled="!selectedNode.is_master && !selectedNode.online" @click="openSpeedtest(selectedNode.is_master ? 0 : selectedNode.id)">去测速中心 →</UiButton>
+                </div>
+                <div v-if="selectedNode.speed_metrics?.length" class="speed-table">
+                  <div class="speed-row head">
+                    <span>运营商</span><span>回程下载</span><span>去程上传</span><span>RTT</span><span>重传</span>
+                  </div>
+                  <div v-for="sm in selectedNode.speed_metrics" :key="sm.isp_group" class="speed-row num">
+                    <strong>{{ sm.isp_label }}</strong>
+                    <span><span class="lat-pill" :class="speedPillTone(sm.avg_return_mbps)">{{ sm.avg_return_mbps.toFixed(1) }} Mbps</span></span>
+                    <span class="faint">{{ sm.avg_outbound_mbps.toFixed(1) }} Mbps</span>
+                    <span>{{ sm.avg_return_rtt_ms >= 0 ? `${sm.avg_return_rtt_ms} ms` : '—' }}</span>
+                    <span :class="{ 'bad-txt': sm.total_retrans > 10 }">{{ sm.total_retrans >= 0 ? sm.total_retrans : '—' }}</span>
+                  </div>
+                </div>
+                <p v-else class="faint ws-empty">尚未运行单线程测速，可点击右上角「三网测速」。</p>
+              </div>
+
+              <!-- Upstream Site Latencies -->
+              <div class="ws-section">
+                <div class="ws-sec-head">
+                  <h3>回源站点延迟</h3>
+                  <UiButton v-if="selectedNode.is_master" size="sm" variant="ghost" :loading="probingMaster" @click="probeMaster">刷新延迟</UiButton>
+                </div>
+                <div v-if="selectedNode.upstream_latencies?.length" class="up-grid">
+                  <div v-for="lat in selectedNode.upstream_latencies" :key="lat.site_name" class="up-pill-card">
+                    <span class="up-site-name">{{ lat.site_name }}</span>
+                    <span class="lat-pill" :class="latencyTone(lat.latency_ms)">{{ lat.latency_ms >= 0 ? `${lat.latency_ms}ms` : '不通' }}</span>
+                  </div>
+                </div>
+                <p v-else class="faint ws-empty">暂无回源延迟数据。</p>
+              </div>
+            </div>
+
+            <!-- Tab 2: Deploy & Certs -->
+            <div v-else-if="nodeTab === 'deploy'" class="ws-pane">
+              <template v-if="selectedNode.is_master">
+                <p class="faint ws-empty">当前为主控本机节点，无需安装从机代理；证书请在「设置 → 面板地址与证书」管理。</p>
+              </template>
+              <template v-else>
+                <div class="ws-section">
+                  <div class="ws-sec-head">
+                    <h3>一键安装 / 重装命令</h3>
+                    <UiButton size="sm" variant="primary" :disabled="!workspaceDeployInfo?.install_command" @click="copyTextWithToast(workspaceDeployInfo?.install_command || '', '一键安装命令已复制')">
+                      <Copy />复制安装命令
+                    </UiButton>
+                  </div>
+                  <pre class="cmd"><code>{{ workspaceDeployInfo?.install_command || '正在读取安装命令…' }}</code></pre>
+                </div>
+
+                <div class="ws-section">
+                  <div class="ws-sec-head">
+                    <h3>一键卸载命令</h3>
+                    <UiButton size="sm" variant="secondary" @click="copyTextWithToast(workspaceDeployInfo?.uninstall_command || DEFAULT_UNINSTALL_COMMAND, '一键卸载命令已复制')">
+                      <Copy />复制卸载命令
+                    </UiButton>
+                  </div>
+                  <pre class="cmd cmd-uninstall"><code>{{ workspaceDeployInfo?.uninstall_command || DEFAULT_UNINSTALL_COMMAND }}</code></pre>
+                </div>
+
+                <div class="policy-grid">
+                  <div class="policy-box">
+                    <span class="faint">HTTPS 与 CF DNS</span>
+                    <strong>
+                      {{
+                        selectedNode.public_host && selectedNode.tls_active
+                          ? 'HTTPS 自动证书已生效'
+                          : selectedNode.public_host && selectedNode.tls_mode === 'external'
+                            ? '外部反代 HTTPS'
+                            : selectedNode.auto_https
+                              ? '已开自动 HTTPS（等待同步）'
+                              : 'HTTP 明文接入'
+                      }}
+                    </strong>
+                    <small v-if="selectedNode.cf_dns_status" class="faint">CF DNS：{{ selectedNode.cf_dns_status }}</small>
+                  </div>
+                  <div class="policy-box">
+                    <span class="faint">NAT 端口映射</span>
+                    <strong>{{ selectedNode.listen_port && selectedNode.listen_port !== selectedNode.public_port ? `本机 ${selectedNode.listen_port} → 对外 ${selectedNode.public_port}` : `端口 ${selectedNode.public_port}` }}</strong>
+                    <small class="faint">版本：{{ selectedNode.agent_version || '未知' }}</small>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- Tab 3: Config Summary -->
+            <div v-else class="ws-pane">
+              <div class="ws-sec-head">
+                <h3>节点配置与限额概览</h3>
+                <UiButton size="sm" variant="primary" @click="openEdit(selectedNode)"><Pencil />编辑节点配置</UiButton>
+              </div>
+              <div class="policy-grid">
+                <div class="policy-box">
+                  <span class="faint">节点名称</span>
+                  <strong>{{ selectedNode.name }}</strong>
+                </div>
+                <div class="policy-box">
+                  <span class="faint">负载均衡承载上限</span>
+                  <strong class="num">{{ selectedNode.max_balance_streams || 2 }} 路</strong>
+                </div>
+                <div class="policy-box">
+                  <span class="faint">流量配额</span>
+                  <strong class="num">{{ selectedNode.traffic_quota > 0 ? formatBytes(selectedNode.traffic_quota) : '不限' }}</strong>
+                </div>
+                <div class="policy-box">
+                  <span class="faint">每月流量重置日</span>
+                  <strong>{{ selectedNode.traffic_reset_day ? `每月 ${selectedNode.traffic_reset_day} 日` : '不重置' }}</strong>
+                </div>
+                <div v-if="!selectedNode.is_master" class="policy-box">
+                  <span class="faint">三网探测方式</span>
+                  <strong>{{ selectedNode.probe_mode === 'icmp' ? 'ICMP Ping' : selectedNode.probe_mode === 'off' ? '已关闭' : 'TCP 握手' }}</strong>
+                </div>
+                <div v-if="!selectedNode.is_master" class="policy-box">
+                  <span class="faint">自动阻断熔断</span>
+                  <strong>{{ selectedNode.auto_circuit_breaker === false ? '仅探测不熔断' : '已开启自动熔断' }}</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- Node List View (Slim Scannable Horizontal Cards) -->
+    <template v-else>
+    <PageHeader title="节点" description="精简巡检视图，点击任意节点进入双栏工作台查看北上广三网探活矩阵与部署配置；支持拖拽排序。">
       <UiButton
         v-if="upgradeableNodes.length"
         variant="accent"
@@ -756,6 +1105,7 @@ async function resetNodeCircuit(node: EdgeNode) {
           dragging: !node.is_master && pointerSort.draggingScope.value === 'edge-nodes' && pointerSort.draggingKey.value === node.id,
           'is-sort-placeholder': !node.is_master && pointerSort.draggingScope.value === 'edge-nodes' && pointerSort.draggingKey.value === node.id,
         }"
+        @click="openNodeWorkspace(node)"
       >
         <div class="card-main">
           <div class="title-row">
@@ -882,7 +1232,7 @@ async function resetNodeCircuit(node: EdgeNode) {
           </div>
         </div>
 
-        <div class="card-actions">
+        <div class="card-actions" @click.stop>
           <template v-if="node.is_master">
             <UiButton size="sm" title="主机三网单线程测速" @click="openSpeedtest(0)">
               <Activity />测速
@@ -894,6 +1244,7 @@ async function resetNodeCircuit(node: EdgeNode) {
             <UiButton size="sm" variant="ghost" title="清零本期流量" @click="resetMasterTraffic">
               <RotateCcw />
             </UiButton>
+            <UiButton size="sm" variant="ghost" class="open-ws-btn" @click="openNodeWorkspace(node)">工作台<ChevronRight /></UiButton>
           </template>
           <template v-else>
             <UiButton
@@ -945,6 +1296,7 @@ async function resetNodeCircuit(node: EdgeNode) {
             <UiButton size="sm" variant="ghost" title="删除从机" @click="removeNode(node)">
               <Trash2 />
             </UiButton>
+            <UiButton size="sm" variant="ghost" class="open-ws-btn" @click="openNodeWorkspace(node)">工作台<ChevronRight /></UiButton>
           </template>
         </div>
       </article>
@@ -957,6 +1309,7 @@ async function resetNodeCircuit(node: EdgeNode) {
         <UiButton variant="primary" @click="openCreate"><Plus />添加第一个从机</UiButton>
       </article>
     </TransitionGroup>
+    </template>
 
     <UiDrawer
       :open="masterFormOpen"
@@ -1208,9 +1561,86 @@ async function resetNodeCircuit(node: EdgeNode) {
 .search svg { width: 14px; height: 14px; flex: 0 0 auto; }
 .search input { flex: 1; min-width: 0; border: 0; background: transparent; outline: none; font-size: 13px; color: var(--text); }
 .search input::placeholder { color: var(--text-3); }
-.list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-.card { display: flex; flex-direction: column; gap: 14px; padding: 20px 22px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-card); transition: border-color var(--dur) var(--ease); }
-.card:hover { border-color: var(--border-strong); }
+.list { display: flex; flex-direction: column; gap: 12px; }
+.card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 270px;
+  grid-template-rows: auto auto;
+  gap: 14px 20px;
+  padding: 18px 22px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  cursor: pointer;
+  transition: border-color var(--dur) var(--ease), transform var(--dur) var(--ease);
+}
+.card:hover { border-color: var(--accent-border); }
+.card-main { min-width: 0; }
+.card-metrics { display: grid; grid-template-columns: 1fr; gap: 8px; align-content: start; }
+.card-actions { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 12px; border-top: 1px solid var(--border); }
+.open-ws-btn { margin-left: auto; color: var(--accent); font-weight: 600; }
+
+/* Dual-Column Node Workspace */
+.ws { display: flex; flex-direction: column; gap: 18px; }
+.ws-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.ws-crumb { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.crumb-sep { color: var(--text-3); font-size: 13px; }
+.ws-switcher { width: auto; min-width: 210px; max-width: 300px; height: 34px; font-weight: 600; background-color: var(--surface); }
+.ws-title-inline { font-size: 16px; font-weight: 700; }
+.ws-top-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ws-grid { display: grid; grid-template-columns: 348px minmax(0, 1fr); gap: 20px; align-items: start; }
+.ws-side { position: sticky; top: 82px; }
+.ws-card { border-radius: var(--radius-lg); background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-card); }
+.side-card { padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+.side-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ws-node-name { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.02em; }
+.ws-node-url { font-size: 12px; margin-top: 3px; word-break: break-all; }
+.ws-usage { padding: 13px 15px; border-radius: var(--radius-sm); background: var(--surface-2); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
+.ws-usage-row, .ws-usage-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ws-link { border: 0; background: transparent; color: var(--accent); font-size: 12px; font-weight: 600; cursor: pointer; padding: 0; }
+.ws-link:hover { text-decoration: underline; }
+.ws-kv { margin: 0; }
+.ws-kv div { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+.ws-kv div:last-child { border-bottom: 0; }
+.ws-kv dt { color: var(--text-3); font-size: 12px; }
+.ws-kv dd { margin: 0; font-weight: 600; text-align: right; }
+.ws-note { margin: 0; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-2); font-size: 12.5px; color: var(--text-2); }
+.ws-ops-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; padding-top: 10px; border-top: 1px solid var(--border); }
+.ws-ops-grid button { height: 34px; border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--surface-2); color: var(--text); font-size: 12.5px; font-weight: 500; cursor: pointer; }
+.ws-ops-grid button:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+.ws-ops-grid button.danger { color: var(--bad); background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 25%, transparent); }
+
+.ws-main { overflow: hidden; }
+.ws-tabs { display: flex; align-items: center; gap: 6px; padding: 6px 18px 0; border-bottom: 1px solid var(--border); overflow-x: auto; }
+.ws-tabs button { padding: 11px 14px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text-2); font-size: 13.5px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.ws-tabs button:hover { color: var(--text); }
+.ws-tabs button.on { color: var(--accent); border-bottom-color: var(--accent); }
+.ws-body { padding: 20px; }
+.ws-pane { display: flex; flex-direction: column; gap: 18px; }
+.ws-alert { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 13px 15px; border-radius: var(--radius-sm); background: var(--bad-soft); color: var(--bad); font-size: 12.5px; }
+.ws-alert p { margin: 3px 0 0; color: var(--text-2); }
+.ws-alert-acts { display: flex; gap: 8px; }
+.ws-section { display: flex; flex-direction: column; gap: 10px; }
+.ws-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.ws-sec-head h3 { margin: 0; font-size: 14px; font-weight: 700; }
+.ws-empty { margin: 0; font-size: 13px; padding: 10px 0; }
+.isp-matrix { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.isp-box { padding: 13px 14px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface-2); display: flex; flex-direction: column; gap: 8px; }
+.isp-box.bad { border-color: color-mix(in srgb, var(--bad) 40%, var(--border)); background: color-mix(in srgb, var(--bad) 5%, var(--surface-2)); }
+.isp-box-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; }
+.isp-cities { display: flex; flex-direction: column; gap: 4px; }
+.isp-city-row { display: flex; justify-content: space-between; font-size: 12px; }
+.bad-txt { color: var(--bad); font-weight: 600; }
+.speed-table { border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+.speed-row { display: grid; grid-template-columns: 80px 1.2fr 1fr 78px 64px; gap: 8px; align-items: center; padding: 10px 14px; font-size: 12.5px; border-top: 1px solid var(--border); }
+.speed-row.head { border-top: 0; background: var(--surface-2); color: var(--text-3); font-weight: 600; font-size: 12px; }
+.up-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.up-pill-card { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-2); display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+.up-site-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.policy-box { padding: 12px 14px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface-2); display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.policy-box span { font-size: 11.5px; }
 .card.master { border-color: color-mix(in srgb, var(--accent) 32%, var(--border)); }
 .card.master:hover { border-color: color-mix(in srgb, var(--accent) 52%, var(--border)); }
 .card.add-hint { justify-content: center; align-items: flex-start; border-style: dashed; background: var(--surface-2); box-shadow: none; }
@@ -1308,11 +1738,9 @@ async function resetNodeCircuit(node: EdgeNode) {
 .upgrade-note.good { color: var(--good); }
 .upgrade-note.bad { color: var(--bad); }
 .note { margin: 8px 0 0; font-size: 12.5px; color: var(--text-3); }
-.card-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .metric { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface-2); }
 .metric .label { font-size: 11px; color: var(--text-3); }
 .metric .val { font-size: 13px; font-weight: 600; }
-.card-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 12px; border-top: 1px solid var(--border); margin-top: auto; }
 .empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 64px 20px; border-radius: var(--radius-lg); background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-card); text-align: center; }
 .empty h2 { margin: 0; font-size: 17px; font-weight: 700; }
 .empty p { max-width: 420px; margin: 0 0 8px; color: var(--text-2); line-height: 1.6; }
@@ -1335,7 +1763,22 @@ legend + * { clear: both; }
 .cmd-uninstall { margin-bottom: 0; }
 .tips { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--text-2); line-height: 1.55; }
 .tips code { font-family: var(--mono); font-size: 12px; padding: 1px 6px; border-radius: 5px; background: var(--surface-2); }
-@media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .list { grid-template-columns: 1fr; } }
-@media (max-width: 640px) { .search { width: 100%; } .card-metrics { grid-template-columns: 1fr; } }
+@media (max-width: 960px) {
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card { grid-template-columns: 1fr; }
+  .card-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ws-grid { grid-template-columns: 1fr; }
+  .ws-side { position: static; }
+  .isp-matrix, .up-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .search { width: 100%; }
+  .card-metrics, .policy-grid { grid-template-columns: 1fr; }
+  .ws-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 4px 4px 0; gap: 0; }
+  .ws-tabs button { padding: 10px 4px; font-size: 12px; }
+  .ws-body { padding: 14px; }
+  .ws-switcher { min-width: 0; flex: 1; }
+  .speed-row { grid-template-columns: 64px 1.2fr 1fr 64px 48px; padding: 9px 10px; font-size: 12px; }
+}
 @media (max-width: 520px) { .grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

@@ -182,9 +182,13 @@ describe('DanmakuDrawer & MyAccountView 弹幕服务 (v1.5.10)', () => {
 
     const activeWrapper = mount(MyAccountView)
     await flushPromises()
-    expect(activeWrapper.text()).toContain('弹幕服务')
+    expect(activeWrapper.text()).toContain('专属弹幕')
+    expect(activeWrapper.text()).toContain('JPCO 赠送弹幕')
     expect(activeWrapper.text()).toContain('https://emby.example.com/dm/1/deadbeef00112233')
-    expect(activeWrapper.text()).toContain('播放器填写指引')
+    const guideBtn = activeWrapper.find('.conn-guide-btn')
+    expect(guideBtn.exists()).toBe(true)
+    await guideBtn.trigger('click')
+    expect(activeWrapper.text()).toContain('SenPlayer / Forward')
     activeWrapper.unmount()
 
     mockMeApi.get.mockResolvedValueOnce({
@@ -248,7 +252,7 @@ describe('DanmakuDrawer & MyAccountView 弹幕服务 (v1.5.10)', () => {
 
     const expiredWrapper = mount(MyAccountView)
     await flushPromises()
-    expect(expiredWrapper.text()).not.toContain('弹幕服务')
+    expect(expiredWrapper.text()).not.toContain('专属弹幕')
     expiredWrapper.unmount()
   })
 })

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Activity, ArrowDownWideNarrow, ArrowUpToLine, Clock3, Database, Download, GripVertical, RefreshCw, ShieldAlert, ShieldBan, Trash2 } from '@lucide/vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import SpeedtestDrawer from '@/components/edge/SpeedtestDrawer.vue'
@@ -23,7 +23,13 @@ import { errorMessage, toast } from '@/stores/toast'
 import { formatBytes } from '@/utils/format'
 import { usePointerSort } from '@/composables/usePointerSort'
 
+const routeTab = ref<'matrix' | 'guard' | 'tools'>('matrix')
 const groups = ref<ISPRouteGroup[]>([])
+const guardSummaryText = computed(() => {
+  if (!blockNonMainland.value) return '当前允许海外 / 代理 IP 连接 Emby（未开启非大陆拦截）'
+  if (!edgeBindClientIP.value) return '已开启海外拦截 · 从机客户端 IP 校验已关闭'
+  return `已开启海外拦截 · 从机 IP 校验：${edgeClientIPCheckMode.value === 'compatible' ? '兼容模式' : '严格模式'}`
+})
 const blockNonMainland = ref(false)
 const edgeBindClientIP = ref(true)
 const edgeClientIPCheckMode = ref<EdgeClientIPCheckMode>('compatible')
@@ -469,72 +475,35 @@ async function deleteIPDB(version: 'v4' | 'v6') {
       <UiButton @click="load()">重试</UiButton>
     </div>
     <template v-else>
-      <section class="section">
-        <div class="section-head">
-          <h2>三网智能分流</h2>
-          <p class="faint">控制面（登录、浏览、海报）始终在主机完成；视频播放请求按客户端 IP 运营商自动 307 调度到首位可用节点。</p>
+      <div class="routes-shell">
+        <div class="ws-tabs no-scrollbar" role="tablist" aria-label="线路调度视图">
+          <button type="button" role="tab" :aria-selected="routeTab === 'matrix'" :class="{ on: routeTab === 'matrix' }" @click="routeTab = 'matrix'">
+            <span>三网分流</span>
+            <span class="tab-badge num">{{ groups.length }}</span>
+          </button>
+          <button type="button" role="tab" :aria-selected="routeTab === 'guard'" :class="{ on: routeTab === 'guard' }" @click="routeTab = 'guard'">
+            <span>防护与校验</span>
+            <span v-if="blockNonMainland" class="tab-badge good">已开</span>
+          </button>
+          <button type="button" role="tab" :aria-selected="routeTab === 'tools'" :class="{ on: routeTab === 'tools' }" @click="routeTab = 'tools'">
+            <span>IP 测试与地区库</span>
+          </button>
         </div>
 
-        <div class="guard-bar" :class="{ active: blockNonMainland }">
-          <div class="guard-main">
-            <div class="guard-meta">
-              <ShieldBan class="guard-icon" />
-              <div>
-                <div class="guard-title">
-                  <strong>禁止海外 / 非中国大陆 IP 连接 Emby</strong>
-                  <span v-if="blockNonMainland" class="blocked-chip">已开启 · 拦截非大陆</span>
-                </div>
-                <p class="faint guard-desc">
-                  拒绝来自海外及港澳台（常见代理/梯子节点）的 Emby 客户端连接（HTTP 403），防止忘关代理消耗双份流量；国内广电、教育网等小宽带仍正常走「其他」组。管理面板网页、朋友自助页、从机心跳及内网 IP 永远放行。
-                </p>
+        <div class="routes-body">
+          <!-- Tab 1: 3-ISP Routing Matrix -->
+          <section v-if="routeTab === 'matrix'" class="section">
+            <div class="guard-strip" :class="{ on: blockNonMainland }">
+              <div class="guard-strip-left">
+                <span class="strip-pill" :class="blockNonMainland ? 'good' : 'muted'">
+                  {{ blockNonMainland ? '海外拦截已开启' : '未开启海外拦截' }}
+                </span>
+                <span class="faint strip-text">{{ guardSummaryText }}</span>
               </div>
+              <button type="button" class="strip-link" @click="routeTab = 'guard'">调整防护策略 →</button>
             </div>
-            <UiSwitch
-              :model-value="blockNonMainland"
-              :disabled="savingNonMainland || savingEdgeBindIP"
-              @update:model-value="toggleBlockNonMainland"
-            />
-          </div>
 
-          <div v-if="blockNonMainland" class="guard-sub">
-            <div class="guard-sub-meta">
-              <div class="guard-title">
-                <strong>从机客户端 IP 校验</strong>
-              </div>
-              <p class="faint guard-desc">
-                {{ edgeClientIPCheckMode === 'compatible'
-                  ? 'IP 不同时，两端都识别为中国大陆且同属移动、电信或联通才允许播放。'
-                  : '主控与从机看到的客户端 IP 必须完全相同。' }}
-              </p>
-              <p v-if="edgeBindClientIP && edgeClientIPCheckMode === 'compatible' && legacyIPCheckNodes" class="guard-desc guard-notice">
-                {{ legacyIPCheckNodes }} 台在线从机尚不支持兼容模式，仍按严格模式校验。
-              </p>
-            </div>
-            <div class="guard-controls">
-              <div class="seg" role="group" aria-label="从机客户端 IP 校验模式">
-                <button
-                  v-for="mode in edgeClientIPModes"
-                  :key="mode.value"
-                  type="button"
-                  :class="{ on: edgeClientIPCheckMode === mode.value }"
-                  :aria-pressed="edgeClientIPCheckMode === mode.value"
-                  :disabled="!edgeBindClientIP || savingEdgeBindIP || savingNonMainland"
-                  @click="setEdgeClientIPCheckMode(mode.value)"
-                >
-                  {{ mode.label }}
-                </button>
-              </div>
-              <UiSwitch
-                aria-label="启用从机客户端 IP 校验"
-                :model-value="edgeBindClientIP"
-                :disabled="savingEdgeBindIP || savingNonMainland"
-                @update:model-value="toggleEdgeBindClientIP"
-              />
-            </div>
-          </div>
-        </div>
-
-        <div class="grid">
+            <div class="grid">
           <article v-for="group in groups" :key="group.group" class="group-card" :class="{ blocked: group.block_connect }">
             <header class="group-head">
               <div class="group-title">
@@ -611,7 +580,7 @@ async function deleteIPDB(version: 'v4' | 'v6') {
                 <span class="rank num">{{ idx + 1 }}</span>
 
                 <div class="node-info">
-                  <div class="node-name">
+                  <div class="node-name" :title="node.public_url || undefined">
                     <span>{{ node.name }}</span>
                     <span v-if="node.active" class="badge-active">当前生效</span>
                     <span class="status-dot" :class="nodeStatusClass(node)">{{ nodeStatusText(node) }}</span>
@@ -622,7 +591,6 @@ async function deleteIPDB(version: 'v4' | 'v6') {
                     <span v-if="node.speed_metric.avg_return_rtt_ms >= 0"> · {{ node.speed_metric.avg_return_rtt_ms }}ms</span>
                     <span v-if="node.speed_metric.total_retrans >= 0"> · 重传 {{ node.speed_metric.total_retrans }}</span>
                   </div>
-                  <div v-if="node.public_url" class="node-url mono">{{ node.public_url }}</div>
                 </div>
 
                 <div class="node-ctrl">
@@ -686,7 +654,76 @@ async function deleteIPDB(version: 'v4' | 'v6') {
         </div>
       </section>
 
-      <section class="section card-panel">
+      <!-- Tab 2: Access Guard & Client IP Check -->
+      <section v-else-if="routeTab === 'guard'" class="section guard-pane">
+        <div class="section-head">
+          <h2>访问防护与从机 IP 校验</h2>
+          <p class="faint">防止客户端开启全局代理导致双份流量或绕过三网调度；管理面板网页、/my 自助页、从机心跳及内网 IP 永远放行。</p>
+        </div>
+
+        <div class="guard-bar" :class="{ active: blockNonMainland }">
+          <div class="guard-main">
+            <div class="guard-meta">
+              <ShieldBan class="guard-icon" />
+              <div>
+                <div class="guard-title">
+                  <strong>禁止海外 / 非中国大陆 IP 连接 Emby</strong>
+                  <span v-if="blockNonMainland" class="blocked-chip">已开启 · 拦截非大陆</span>
+                </div>
+                <p class="faint guard-desc">
+                  拒绝来自海外及港澳台（常见代理/梯子节点）的 Emby 客户端连接（HTTP 403），防止忘关代理消耗双份流量；国内广电、教育网等小宽带仍正常走「其他」组。
+                </p>
+              </div>
+            </div>
+            <UiSwitch
+              :model-value="blockNonMainland"
+              :disabled="savingNonMainland || savingEdgeBindIP"
+              @update:model-value="toggleBlockNonMainland"
+            />
+          </div>
+
+          <div v-if="blockNonMainland" class="guard-sub">
+            <div class="guard-sub-meta">
+              <div class="guard-title">
+                <strong>从机客户端 IP 校验</strong>
+              </div>
+              <p class="faint guard-desc">
+                {{ edgeClientIPCheckMode === 'compatible'
+                  ? 'IP 不同时，两端都识别为中国大陆且同属移动、电信或联通才允许播放。'
+                  : '主控与从机看到的客户端 IP 必须完全相同。' }}
+              </p>
+              <p v-if="edgeBindClientIP && edgeClientIPCheckMode === 'compatible' && legacyIPCheckNodes" class="guard-desc guard-notice">
+                {{ legacyIPCheckNodes }} 台在线从机尚不支持兼容模式，仍按严格模式校验。
+              </p>
+            </div>
+            <div class="guard-controls">
+              <div class="seg" role="group" aria-label="从机客户端 IP 校验模式">
+                <button
+                  v-for="mode in edgeClientIPModes"
+                  :key="mode.value"
+                  type="button"
+                  :class="{ on: edgeClientIPCheckMode === mode.value }"
+                  :aria-pressed="edgeClientIPCheckMode === mode.value"
+                  :disabled="!edgeBindClientIP || savingEdgeBindIP || savingNonMainland"
+                  @click="setEdgeClientIPCheckMode(mode.value)"
+                >
+                  {{ mode.label }}
+                </button>
+              </div>
+              <UiSwitch
+                aria-label="启用从机客户端 IP 校验"
+                :model-value="edgeBindClientIP"
+                :disabled="savingEdgeBindIP || savingNonMainland"
+                @update:model-value="toggleEdgeBindClientIP"
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: IP Lookup & Geo DB -->
+      <div v-else class="tools-split">
+      <section class="section card-panel-soft">
         <div class="section-head">
           <h2>IP 路由测试</h2>
           <p class="faint">输入任意 IPv4 或 IPv6 地址，验证离线地区库识别结果及最终命中的播放节点。</p>
@@ -725,7 +762,7 @@ async function deleteIPDB(version: 'v4' | 'v6') {
         </div>
       </section>
 
-      <section class="section card-panel">
+      <section class="section card-panel-soft">
         <div class="db-head">
           <div class="db-title">
             <Database class="db-icon" />
@@ -827,6 +864,9 @@ async function deleteIPDB(version: 'v4' | 'v6') {
           </ol>
         </div>
       </section>
+      </div>
+        </div>
+      </div>
     </template>
 
     <SpeedtestDrawer :open="speedtestOpen" @close="speedtestOpen = false" @completed="load(true)" />
@@ -844,7 +884,77 @@ async function deleteIPDB(version: 'v4' | 'v6') {
 </template>
 
 <style scoped>
-.routes-page { display: flex; flex-direction: column; gap: 24px; }
+.routes-page { display: flex; flex-direction: column; gap: 18px; }
+.routes-shell {
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+.ws-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 20px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+.ws-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ws-tabs button:hover { color: var(--text); }
+.ws-tabs button.on { color: var(--accent); border-bottom-color: var(--accent); }
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+.tab-badge.good { background: var(--good-soft); color: var(--good); }
+.ws-tabs button.on .tab-badge { background: var(--accent-soft); color: var(--accent); }
+.routes-body { padding: 20px 22px; }
+
+.guard-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.guard-strip-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.strip-pill { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }
+.strip-pill.good { background: var(--good-soft); color: var(--good); }
+.strip-pill.muted { background: var(--surface); color: var(--text-2); border: 1px solid var(--border); }
+.strip-link { border: 0; background: transparent; color: var(--accent); font-size: 12.5px; font-weight: 700; cursor: pointer; flex: 0 0 auto; }
+.strip-link:hover { text-decoration: underline; }
+.guard-pane { max-width: 820px; }
+.tools-split { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 18px; align-items: start; }
+.card-panel-soft { padding: 18px 20px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
 .section { display: flex; flex-direction: column; gap: 14px; }
 .section-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .section-head p { margin: 4px 0 0; font-size: 13px; }
@@ -1000,6 +1110,11 @@ async function deleteIPDB(version: 'v4' | 'v6') {
 .list-move { transition: transform 180ms var(--ease); }
 
 @media (max-width: 960px) {
-  .grid { grid-template-columns: 1fr; }
+  .grid, .tools-split { grid-template-columns: 1fr; }
+}
+@media (max-width: 600px) {
+  .ws-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 4px 4px 0; gap: 0; }
+  .ws-tabs button { padding: 10px 4px; font-size: 12px; gap: 4px; }
+  .routes-body { padding: 14px; }
 }
 </style>

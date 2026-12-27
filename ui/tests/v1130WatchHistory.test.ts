@@ -77,6 +77,11 @@ describe('v1.13.0 MyAccountView watch history', () => {
     const wrapper = mount(MyAccountView)
     await flushPromises()
 
+    const historyTab = wrapper.findAll('[role="tab"]').find(b => b.text().includes('观影记录'))
+    expect(historyTab).toBeTruthy()
+    await historyTab!.trigger('click')
+    await flushPromises()
+
     expect(wrapper.text()).toContain('我的观影记录')
     expect(wrapper.text()).toContain('跨服统一 · 进度独立')
     expect(wrapper.text()).toContain('Severance S01E01 · Pilot')

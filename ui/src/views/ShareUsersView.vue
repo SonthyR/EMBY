@@ -243,18 +243,41 @@ const FILTERS: { key: 'all' | ShareStatus; label: string }[] = [
 
 <template>
   <div>
-    <PageHeader title="分享账号" description="给朋友发放登录账号，服务器会用你的源站账号代为登录。点击账号可拖拽调整首选 Emby 服。">
-      <div class="head-acts">
-        <UiButton :variant="viewMode === 'codes' ? 'primary' : 'secondary'" @click="viewMode = viewMode === 'codes' ? 'users' : 'codes'">
-          <Ticket />{{ viewMode === 'codes' ? '返回账号列表' : '兑换码' }}
-        </UiButton>
-        <UiButton v-if="viewMode === 'users'" variant="primary" @click="openCreate"><Plus />新建账号<kbd class="kbd-on-inverse">N</kbd></UiButton>
-      </div>
-    </PageHeader>
-
-    <RedeemCodesPanel v-if="viewMode === 'codes'" :sites="sites" />
+    <template v-if="viewMode === 'users' && selected">
+      <ShareUserDetail
+        :open="true"
+        :inline="true"
+        :user="selected"
+        :users="users"
+        :sites="sites"
+        :danmaku-sources="danmakuSources"
+        @close="selectedId = null"
+        @select-user="selectedId = $event"
+        @edit="openEdit(selected)"
+        @changed="load(true)"
+        @deleted="
+          () => {
+            selectedId = null
+            load(true)
+          }
+        "
+        @copy-share="copyShare(selected)"
+      />
+    </template>
 
     <template v-else>
+      <PageHeader title="分享账号" description="给朋友发放登录账号，服务器会用你的源站账号代为登录。点击账号进入双栏详情工作台。">
+        <div class="head-acts">
+          <UiButton :variant="viewMode === 'codes' ? 'primary' : 'secondary'" @click="viewMode = viewMode === 'codes' ? 'users' : 'codes'">
+            <Ticket />{{ viewMode === 'codes' ? '返回账号列表' : '兑换码' }}
+          </UiButton>
+          <UiButton v-if="viewMode === 'users'" variant="primary" @click="openCreate"><Plus />新建账号<kbd class="kbd-on-inverse">N</kbd></UiButton>
+        </div>
+      </PageHeader>
+
+      <RedeemCodesPanel v-if="viewMode === 'codes'" :sites="sites" />
+
+      <template v-else>
       <dl class="kpi-grid">
         <div class="kpi-card"><dt>分享账号</dt><dd class="num">{{ counts.all }}</dd></div>
         <div class="kpi-card"><dt><span class="dot good" />正常可用</dt><dd class="num">{{ counts.active }}</dd></div>
@@ -378,24 +401,9 @@ const FILTERS: { key: 'all' | ShareStatus; label: string }[] = [
           <p v-if="!visible.length" class="none">没有符合条件的账号</p>
         </div>
       </div>
+      </template>
     </template>
 
-    <ShareUserDetail
-      :open="!!selected && !formOpen"
-      :user="selected"
-      :sites="sites"
-      :danmaku-sources="danmakuSources"
-      @close="selectedId = null"
-      @edit="selected && openEdit(selected)"
-      @changed="load(true)"
-      @deleted="
-        () => {
-          selectedId = null
-          load(true)
-        }
-      "
-      @copy-share="selected && copyShare(selected)"
-    />
     <ShareUserForm :open="formOpen" :user="editing" :sites="sites" :danmaku-sources="danmakuSources" @close="formOpen = false" @saved="onSaved" />
     <ShareTextDialog :open="textOpen" :text="shareText" :created="justCreated" @close="textOpen = false" />
   </div>

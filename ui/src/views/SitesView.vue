@@ -76,6 +76,24 @@ watch(
   },
   { immediate: true },
 )
+watch(
+  () => route.query.site,
+  value => {
+    if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return
+    const id = Number(value)
+    if (!Number.isSafeInteger(id)) return
+    selectedId.value = id
+    const nextQuery = { ...route.query }
+    delete nextQuery.site
+    void router.replace({ query: nextQuery })
+  },
+  { immediate: true },
+)
+
+const brokenIcons = ref<Record<number, boolean>>({})
+function failoverCount(site: Site): number {
+  return Array.isArray(site.failover_lines) ? site.failover_lines.length : 0
+}
 
 const selected = computed(() => sites.value.find(s => s.id === selectedId.value) || null)
 const counts = computed(() => ({ all: sites.value.length, running: sites.value.filter(s => s.running).length, stopped: sites.value.filter(s => !s.running).length }))
@@ -129,7 +147,6 @@ const editorOpen = ref(false)
 const editingSite = ref<Site | null>(null)
 function edit(site?: Site) {
   editingSite.value = site || null
-  selectedId.value = null
   editorOpen.value = true
 }
 function onEditorSaved() {
@@ -219,7 +236,28 @@ const menuItems = [
 
 <template>
   <div>
-    <PageHeader title="站点" description="你反代的 Emby 源站。朋友通过这里的访问地址连接。">
+    <template v-if="selected">
+      <SiteDetail
+        :open="true"
+        :inline="true"
+        :site="selected"
+        :sites="sites"
+        :address="address(selected)"
+        :edge-nodes="edgeNodes"
+        :latency="latency[selected.id]"
+        @close="selectedId = null"
+        @select-site="selectedId = $event"
+        @edit="edit(selected)"
+        @toggle="toggle(selected)"
+        @remove="remove(selected)"
+        @test="test(selected)"
+        @copy="copyAddress(selected)"
+        @changed="load(true)"
+      />
+    </template>
+
+    <template v-else>
+    <PageHeader title="站点" description="你反代的 Emby 源站。点击站点进入双栏工作台，支持拖拽排序。">
       <UiMenu :items="menuItems" label="更多操作" @select="onMenu">
         <UiButton icon aria-label="更多操作"><MoreHorizontal /></UiButton>
       </UiMenu>
@@ -294,9 +332,21 @@ const menuItems = [
               >
                 <GripVertical />
               </button>
+              <div class="site-avatar">
+                <img v-if="!brokenIcons[site.id]" :src="sitesApi.iconUrl(site.id)" :alt="site.name" @error="brokenIcons[site.id] = true" />
+                <span v-else>{{ site.name.slice(0, 1).toUpperCase() }}</span>
+              </div>
               <div class="who">
                 <h3 class="name">{{ site.name }}</h3>
                 <span class="sub mono" :title="address(site)">{{ address(site) || INGRESS_LABEL[normalizedIngressMode(site)] }}</span>
+                <div class="cap-chips">
+                  <span v-if="site.main_video_stream_mode === 'direct'" class="cap-chip good">302 直连</span>
+                  <span v-else class="cap-chip">代理/分流</span>
+                  <span v-if="failoverCount(site)" class="cap-chip">备线 ×{{ failoverCount(site) }}</span>
+                  <span v-if="Number(site.home_metadata_cache_sec) > 0" class="cap-chip accent">首页缓存 {{ site.home_metadata_cache_sec }}s</span>
+                  <span v-if="Number(site.max_concurrent_streams) > 0" class="cap-chip">并发 ≤{{ site.max_concurrent_streams }}</span>
+                  <span v-if="site.block_download" class="cap-chip">禁下载</span>
+                </div>
               </div>
             </div>
             <span class="status-pill" :class="site.running ? 'good' : site.enabled ? 'bad' : 'off'">
@@ -336,22 +386,10 @@ const menuItems = [
       </TransitionGroup>
       <p v-else class="none">没有符合条件的站点</p>
     </template>
+    </template>
 
     <input ref="fileInput" type="file" hidden @change="onFile" />
 
-    <SiteDetail
-      :open="!!selected"
-      :site="selected"
-      :address="selected ? address(selected) : ''"
-      :edge-nodes="edgeNodes"
-      :latency="selected ? latency[selected.id] : undefined"
-      @close="selectedId = null"
-      @edit="selected && edit(selected)"
-      @toggle="selected && toggle(selected)"
-      @remove="selected && remove(selected)"
-      @test="selected && test(selected)"
-      @copy="selected && copyAddress(selected)"
-    />
     <SiteEditor :open="editorOpen" :site="editingSite" :capabilities="capabilities" :edge-nodes="edgeNodes" @close="editorOpen = false" @saved="onEditorSaved" />
     <SiteImportDialog :open="importOpen" :format="importFormat" :data="importData" @close="importOpen = false" @imported="load(true)" />
     <SiteExportDialog :open="exportOpen" @close="exportOpen = false" />
@@ -474,7 +512,36 @@ const menuItems = [
 .site-card.dragging { opacity: 0.24; border-style: dashed; border-color: var(--accent); background: var(--accent-soft); transform: none; box-shadow: none; }
 
 .card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.card-head-left { display: flex; align-items: flex-start; gap: 8px; min-width: 0; flex: 1; }
+.card-head-left { display: flex; align-items: flex-start; gap: 10px; min-width: 0; flex: 1; }
+.site-avatar {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--accent);
+  flex: 0 0 38px;
+}
+.site-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.cap-chips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 4px; }
+.cap-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+.cap-chip.good { background: var(--good-soft); color: var(--good); }
+.cap-chip.accent { background: var(--accent-soft); color: var(--accent); }
 .drag-handle {
   display: inline-grid;
   place-items: center;
