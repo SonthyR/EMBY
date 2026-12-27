@@ -83,10 +83,13 @@ const editing = computed(() => !!props.site)
 const caps = computed(() => props.capabilities as Record<string, any>)
 const routeDomain = computed(() => String(caps.value.route_domain || ''))
 const hostAvailable = computed(() => caps.value.host_only_available !== false && caps.value.domain_prefix_available === true)
+let editorReqGen = 0
+let nextTempAccountId = -1000
 
 watch(
   () => [props.open, props.site?.id ?? 0] as const,
   async ([open]) => {
+    const gen = ++editorReqGen
     pendingIconPreview.value = null
     if (!open) return
     const targetSiteID = props.site?.id ?? 0
@@ -144,33 +147,38 @@ watch(
     if (props.site && targetSiteID > 0) {
       try {
         const list = await sitesApi.accounts(targetSiteID)
-        if ((props.site?.id ?? 0) === targetSiteID) accounts.value = list
+        if (gen !== editorReqGen || !props.open || (props.site?.id ?? 0) !== targetSiteID) return
+        accounts.value = list
       } catch {
-        if ((props.site?.id ?? 0) === targetSiteID) accounts.value = []
+        if (gen !== editorReqGen || !props.open || (props.site?.id ?? 0) !== targetSiteID) return
+        accounts.value = []
       }
       try {
         const meta = await sitesApi.iconMeta(targetSiteID)
-        if ((props.site?.id ?? 0) === targetSiteID) {
-          iconSource.value = meta.source
-          iconHasImage.value = meta.hasIcon
-        }
+        if (gen !== editorReqGen || !props.open || (props.site?.id ?? 0) !== targetSiteID) return
+        iconSource.value = meta.source
+        iconHasImage.value = meta.hasIcon
       } catch {
-        if ((props.site?.id ?? 0) === targetSiteID) {
-          iconSource.value = 'default'
-          iconHasImage.value = false
-        }
+        if (gen !== editorReqGen || !props.open || (props.site?.id ?? 0) !== targetSiteID) return
+        iconSource.value = 'default'
+        iconHasImage.value = false
       }
     }
     try {
       const profiles = await sitesApi.dynamicProfiles()
+      if (gen !== editorReqGen || !props.open) return
       dynamicAvailable.value = profiles?.available === true
     } catch {
+      if (gen !== editorReqGen || !props.open) return
       dynamicAvailable.value = false
     }
     if (!props.edgeNodes || !props.edgeNodes.length) {
       try {
-        loadedEdgeNodes.value = await edgeApi.list()
+        const list = await edgeApi.list()
+        if (gen !== editorReqGen || !props.open) return
+        loadedEdgeNodes.value = list
       } catch {
+        if (gen !== editorReqGen || !props.open) return
         loadedEdgeNodes.value = []
       }
     }
@@ -368,7 +376,7 @@ async function applyPaste() {
     cfg.value.lines = (r.failover_targets || []).map((url: string, i: number) => ({ name: `线路${i + 2}`, url, enabled: true }))
     if (r.path_prefix && !cfg.value.pathPrefix) cfg.value.pathPrefix = r.path_prefix
     if (Array.isArray(r.accounts)) {
-      accounts.value = [...accounts.value, ...r.accounts.map((a: any, i: number) => ({ ...a, id: -1000 - i }))]
+      accounts.value = [...accounts.value, ...r.accounts.map((a: any) => ({ ...a, id: nextTempAccountId-- }))]
     }
     pasteOpen.value = false
     toast.success('已识别并填入')

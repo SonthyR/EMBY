@@ -51,7 +51,7 @@ const testResult = ref<IP2RegionLookupResult | null>(null)
 const testError = ref('')
 
 const pointerSort = usePointerSort()
-let guardSettingsRevision = 0
+let routesRevision = 0
 
 function formatTimestamp(raw?: string): string {
   if (!raw) return ''
@@ -63,12 +63,23 @@ function formatTimestamp(raw?: string): string {
 
 async function load(silent = false) {
   if (pointerSort.isDragging.value || savingGroup.value || savingNonMainland.value || savingEdgeBindIP.value) return
-  const guardRevision = guardSettingsRevision
+  const rev = routesRevision
   if (!silent) loading.value = true
   try {
-    const [routeRes, ipStatus] = await Promise.all([ispRoutesApi.get(), ip2regionApi.status()])
-    if (guardRevision === guardSettingsRevision) applyRouteSettings(routeRes)
-    dbStatus.value = ipStatus
+    const [routeRes, ipStatus] = await Promise.all([
+      ispRoutesApi.get(),
+      ip2regionApi.status().catch(() => null),
+    ])
+    if (
+      rev === routesRevision &&
+      !pointerSort.isDragging.value &&
+      !savingGroup.value &&
+      !savingNonMainland.value &&
+      !savingEdgeBindIP.value
+    ) {
+      applyRouteSettings(routeRes)
+    }
+    if (ipStatus) dbStatus.value = ipStatus
     loadError.value = ''
   } catch (error) {
     loadError.value = errorMessage(error, '加载线路配置失败')
@@ -95,6 +106,7 @@ function applyRouteSettings(response: ISPRoutesResponse) {
 async function persistGroup(groupKey: string) {
   const group = groups.value.find(g => g.group === groupKey)
   if (!group) return
+  routesRevision++
   savingGroup.value = groupKey
   try {
     const res = await ispRoutesApi.update(
@@ -119,6 +131,7 @@ function startRouteSort(event: PointerEvent, groupKey: string, node: ISPRouteNod
   const itemEl = (event.currentTarget as HTMLElement | null)?.closest<HTMLElement>('[data-route-node]')
   const containerEl = itemEl?.closest<HTMLElement>('.node-list')
   if (!itemEl || !containerEl) return
+  routesRevision++
 
   pointerSort.start<ISPRouteNode>({
     event,
@@ -160,7 +173,7 @@ async function toggleNodeEnabled(groupKey: string, node: ISPRouteNode, value: bo
 
 async function toggleBlockNonMainland(value: boolean) {
   if (savingNonMainland.value || savingEdgeBindIP.value) return
-  guardSettingsRevision++
+  routesRevision++
   if (value && !dbStatus.value.v4.downloaded) {
     const ok = await confirm({
       title: '尚未下载 IPv4 地区库',
@@ -184,7 +197,7 @@ async function toggleBlockNonMainland(value: boolean) {
 
 async function toggleEdgeBindClientIP(value: boolean) {
   if (savingEdgeBindIP.value || savingNonMainland.value) return
-  guardSettingsRevision++
+  routesRevision++
   savingEdgeBindIP.value = true
   try {
     const res = await ispRoutesApi.setEdgeBindClientIP(value)
@@ -200,7 +213,7 @@ async function toggleEdgeBindClientIP(value: boolean) {
 
 async function setEdgeClientIPCheckMode(mode: EdgeClientIPCheckMode) {
   if (mode === edgeClientIPCheckMode.value || savingEdgeBindIP.value || savingNonMainland.value) return
-  guardSettingsRevision++
+  routesRevision++
   savingEdgeBindIP.value = true
   try {
     const res = await ispRoutesApi.setEdgeClientIPCheckMode(mode)
@@ -222,6 +235,7 @@ async function toggleGroupBlock(group: ISPRouteGroup, value: boolean) {
     })
     if (!ok) return
   }
+  routesRevision++
   savingGroup.value = group.group
   try {
     const res = await ispRoutesApi.setGroupBlock(group.group, value)
@@ -315,6 +329,7 @@ function openScheduleModal(group: ISPRouteGroup, node: ISPRouteNode) {
 }
 
 function onScheduleSaved(res: ISPRoutesResponse) {
+  routesRevision++
   blockNonMainland.value = !!res.block_non_mainland
   groups.value = res.groups || []
 }
@@ -335,6 +350,7 @@ async function updateNodeBalanceCap(groupKey: string, node: ISPRouteNode, event:
   if (raw === (node.max_balance_streams || 2)) return
   const group = groups.value.find(g => g.group === groupKey)
   if (!group || savingGroup.value) return
+  routesRevision++
   savingGroup.value = groupKey
   try {
     const res = await ispRoutesApi.update(
@@ -362,6 +378,7 @@ function hasSpeedMetrics(group: ISPRouteGroup): boolean {
 
 async function setGroupStrategy(group: ISPRouteGroup, strategy: ISPRouteStrategy) {
   if (group.strategy === strategy || savingGroup.value) return
+  routesRevision++
   savingGroup.value = group.group
   try {
     const res = await ispRoutesApi.setStrategy(group.group, strategy)

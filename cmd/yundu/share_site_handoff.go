@@ -298,11 +298,20 @@ func rewritePersonalShareMetadataResponse(resp *http.Response, upstreamBasePath,
 		return nil
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, shareLoginResponseLimit))
-	_ = resp.Body.Close()
+	origBody := resp.Body
+	raw, err := io.ReadAll(io.LimitReader(origBody, shareLoginResponseLimit+1))
 	if err != nil {
+		_ = origBody.Close()
 		return err
 	}
+	if int64(len(raw)) > shareLoginResponseLimit {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{Reader: io.MultiReader(bytes.NewReader(raw), origBody), Closer: origBody}
+		return nil
+	}
+	_ = origBody.Close()
 	decoded := raw
 	wasGzip := strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip")
 	if wasGzip {
@@ -311,9 +320,9 @@ func rewritePersonalShareMetadataResponse(resp *http.Response, upstreamBasePath,
 			resp.Body = io.NopCloser(bytes.NewReader(raw))
 			return nil
 		}
-		unpacked, rerr := io.ReadAll(io.LimitReader(gr, shareLoginResponseLimit))
+		unpacked, rerr := io.ReadAll(io.LimitReader(gr, shareLoginResponseLimit+1))
 		_ = gr.Close()
-		if rerr != nil {
+		if rerr != nil || int64(len(unpacked)) > shareLoginResponseLimit {
 			resp.Body = io.NopCloser(bytes.NewReader(raw))
 			return nil
 		}
@@ -542,8 +551,14 @@ func (rt *shareUserRuntime) handoffPersonalRouteSite(
 		return status, message
 	}
 	committed = true
+	logoutCtx := withShareLogoutIdentity(ctx, entry.clientName, entry.deviceName, entry.deviceID)
+	rt.closeEdgeFullSockets(logoutCtx, tokenHash)
+	if entry.edgeOrderAttempt.NodeID != 0 && entry.edgeOrderAttempt.CleanupCipher != "" {
+		if cleanupTok, decErr := decryptSiteAccountSecret(entry.edgeOrderAttempt.CleanupCipher); decErr == nil && cleanupTok != "" {
+			rt.logoutUpstreamWithContext(logoutCtx, oldSiteID, cleanupTok, entry.edgeOrderAttempt.NodeID)
+		}
+	}
 	if entry.upstreamToken != "" {
-		logoutCtx := withShareLogoutIdentity(ctx, entry.clientName, entry.deviceName, entry.deviceID)
 		rt.logoutUpstreamWithContext(logoutCtx, oldSiteID, entry.upstreamToken, entry.egressNodeID)
 	}
 

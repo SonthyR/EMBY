@@ -42,7 +42,10 @@ CREATE INDEX IF NOT EXISTS idx_share_user_danmaku_source ON share_user_danmaku_s
 	danmakuMaxReqBodyBytes = 2 << 20
 )
 
-var danmakuMaxRespBodyBytes int64 = 32 << 20
+var (
+	danmakuMaxRespBodyBytes int64 = 16 << 20
+	danmakuProxySlots             = make(chan struct{}, 32)
+)
 
 type DanmakuSource struct {
 	ID                int64  `json:"id"`
@@ -701,27 +704,38 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 		restPath = "/" + tail
 	}
 
-	user, err := a.db.getShareUserWhere(`danmaku_token=?`, token)
-	if err != nil {
+	var userID int64
+	var enabledInt int
+	var expiresAt string
+	var trafficQuota, trafficUsed int64
+	if err := a.db.db.QueryRow(
+		`SELECT id, enabled, expires_at, traffic_quota, traffic_used FROM share_users WHERE danmaku_token=?`,
+		token,
+	).Scan(&userID, &enabledInt, &expiresAt, &trafficQuota, &trafficUsed); err != nil {
 		a.jsonErr(w, http.StatusForbidden, "弹幕凭证无效或已重置")
 		return
 	}
-	view := a.shareUserView(user, false, "")
-	switch view.Status {
-	case "active":
-		// Allowed
-	case "disabled":
+	if enabledInt == 0 {
 		a.jsonErr(w, http.StatusForbidden, "账号已停用，弹幕服务已暂停")
 		return
-	case "expired":
-		a.jsonErr(w, http.StatusForbidden, "账号已过期，弹幕服务已暂停")
-		return
-	case "quota":
-		a.jsonErr(w, http.StatusForbidden, "本期流量已用完，弹幕服务已暂停")
-		return
-	default:
-		a.jsonErr(w, http.StatusForbidden, "账号不可用，弹幕服务已暂停")
-		return
+	}
+	if strings.TrimSpace(expiresAt) != "" {
+		if exp := a.db.shareExpiryTime(expiresAt); !exp.IsZero() && !time.Now().Before(exp) {
+			a.jsonErr(w, http.StatusForbidden, "账号已过期，弹幕服务已暂停")
+			return
+		}
+	}
+	if trafficQuota > 0 {
+		used := trafficUsed
+		if a.pm != nil && a.pm.shares != nil {
+			if liveUsed, _ := a.pm.shares.usage(userID); liveUsed > used {
+				used = liveUsed
+			}
+		}
+		if used >= trafficQuota {
+			a.jsonErr(w, http.StatusForbidden, "本期流量已用完，弹幕服务已暂停")
+			return
+		}
 	}
 
 	src, err := a.db.GetDanmakuSource(sourceID)
@@ -729,9 +743,19 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusNotFound, "弹幕源不存在或已停用")
 		return
 	}
-	assigned, err := a.db.shareUserHasDanmakuSource(user.ID, sourceID)
+	assigned, err := a.db.shareUserHasDanmakuSource(userID, sourceID)
 	if err != nil || !assigned {
 		a.jsonErr(w, http.StatusForbidden, "该账号未分配此弹幕服务")
+		return
+	}
+
+	select {
+	case danmakuProxySlots <- struct{}{}:
+		defer func() { <-danmakuProxySlots }()
+	case <-r.Context().Done():
+		return
+	default:
+		a.jsonErr(w, http.StatusServiceUnavailable, "弹幕代理繁忙，请稍后重试")
 		return
 	}
 
@@ -782,7 +806,7 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 
 	maxBytes := danmakuMaxRespBodyBytes
 	if maxBytes <= 0 {
-		maxBytes = 32 << 20
+		maxBytes = 16 << 20
 	}
 	noBodyStatus := resp.StatusCode == http.StatusNotModified || resp.StatusCode == http.StatusNoContent || (resp.StatusCode >= 100 && resp.StatusCode < 200)
 	if resp.ContentLength > maxBytes {
@@ -797,8 +821,11 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Stream directly when the upstream declared a valid Content-Type and a
+	// bounded Content-Length (avoids buffering multi-megabyte bodies in RAM).
+	streamDirect := r.Method != http.MethodHead && !noBodyStatus && rawCT != "" && resp.ContentLength >= 0 && resp.ContentLength <= maxBytes
 	var bodyBytes []byte
-	if r.Method != http.MethodHead && !noBodyStatus {
+	if r.Method != http.MethodHead && !noBodyStatus && !streamDirect {
 		limited, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 		if readErr != nil {
 			a.jsonErr(w, http.StatusBadGateway, "读取弹幕上游响应失败")
@@ -839,7 +866,7 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if r.Method == http.MethodHead {
+	if r.Method == http.MethodHead || streamDirect {
 		if resp.ContentLength >= 0 {
 			dstHeaders.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
 		}
@@ -849,7 +876,11 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 	setDanmakuSecurityHeaders(w)
 	setDanmakuCORSHeaders(w)
 	w.WriteHeader(resp.StatusCode)
-	if r.Method != http.MethodHead && !noBodyStatus && len(bodyBytes) > 0 {
-		_, _ = w.Write(bodyBytes) // #nosec G705 -- validated non-active danmaku payload served with CSP sandbox and nosniff.
+	if r.Method != http.MethodHead && !noBodyStatus {
+		if streamDirect {
+			_, _ = io.Copy(w, io.LimitReader(resp.Body, resp.ContentLength))
+		} else if len(bodyBytes) > 0 {
+			_, _ = w.Write(bodyBytes) // #nosec G705 -- validated non-active danmaku payload served with CSP sandbox and nosniff.
+		}
 	}
 }

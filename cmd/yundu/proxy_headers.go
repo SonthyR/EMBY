@@ -140,6 +140,7 @@ func prepareUpstreamHeaders(header http.Header, inbound *http.Request, policy UA
 
 func prepareUpstreamHeadersWithClientIPMode(header http.Header, inbound *http.Request, policy UAHeaderPolicy, clientIPMode string, trustedProxies ...[]*net.IPNet) {
 	stripCookieByName(header, sessionCookieName)
+	stripCookieByName(header, shareSessionCookie)
 	setTrustedForwardingHeaders(header, inbound, trustedProxies...)
 	applyClientIPMode(header, clientIPMode)
 	applyUAHeaderPolicy(header, policy)
@@ -200,7 +201,7 @@ func stripPanelSessionSetCookies(header http.Header) {
 	header.Del("Set-Cookie")
 	for _, value := range values {
 		cookie, err := http.ParseSetCookie(value)
-		if err != nil || cookie.Name == sessionCookieName {
+		if err != nil || cookie.Name == sessionCookieName || cookie.Name == shareSessionCookie {
 			continue
 		}
 		header.Add("Set-Cookie", value)

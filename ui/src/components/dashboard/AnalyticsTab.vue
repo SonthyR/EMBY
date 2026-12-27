@@ -72,8 +72,8 @@ function userStatusLabel(status: string): string {
         <div>
           <dt>从机分担比例</dt>
           <dd class="num">
-            {{ data.summary.offload_percent.toFixed(1) }}%
-            <small>{{ formatBytes(data.summary.edge_traffic) }} · {{ data.summary.active_edge_nodes }}/{{ data.summary.total_edge_nodes }} 在线</small>
+            {{ Number(data.summary.offload_percent ?? 0).toFixed(1) }}%
+            <small>{{ formatBytes(data.summary.edge_traffic || 0) }} · {{ data.summary.active_edge_nodes ?? 0 }}/{{ data.summary.total_edge_nodes ?? 0 }} 在线</small>
           </dd>
         </div>
         <div>
@@ -102,7 +102,7 @@ function userStatusLabel(status: string): string {
                 </span>
                 <span class="num val">
                   {{ formatBytes(node.traffic_used) }}
-                  <small class="faint">({{ node.share_percent.toFixed(1) }}%)</small>
+                  <small class="faint">({{ Number(node.share_percent ?? 0).toFixed(1) }}%)</small>
                 </span>
               </div>
               <UiProgress :value="node.share_percent" :max="100" />
@@ -125,7 +125,7 @@ function userStatusLabel(status: string): string {
                 </span>
                 <span class="num val">
                   {{ formatBytes(site.traffic_used) }}
-                  <small class="faint">({{ site.share_percent.toFixed(1) }}%)</small>
+                  <small class="faint">({{ Number(site.share_percent ?? 0).toFixed(1) }}%)</small>
                 </span>
               </div>
               <UiProgress :value="site.share_percent" :max="100" />

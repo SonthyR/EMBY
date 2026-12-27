@@ -206,22 +206,26 @@ async function upgradeAllNodes() {
 
 const savingOrder = ref(false)
 const pointerSort = usePointerSort()
+let listLoadGen = 0
 
 async function load(silent = false) {
   if (silent && (pointerSort.isDragging.value || savingOrder.value)) return
+  const gen = ++listLoadGen
   if (!silent) loading.value = true
   try {
     const masterPromise = masterNodeApi?.get ? masterNodeApi.get().catch(() => null) : Promise.resolve(null)
     const autoHttpsPromise = edgeAutoHttpsApi?.get ? edgeAutoHttpsApi.get().catch(() => null) : Promise.resolve(null)
     const [edgeList, master, autoCfg] = await Promise.all([edgeApi.list(), masterPromise, autoHttpsPromise])
+    if (gen !== listLoadGen || (silent && (pointerSort.isDragging.value || savingOrder.value))) return
     nodes.value = edgeList
     masterNode.value = master
     edgeAutoHttps.value = autoCfg
     loadError.value = ''
   } catch (error) {
+    if (gen !== listLoadGen) return
     loadError.value = errorMessage(error, '读取节点列表失败')
   } finally {
-    loading.value = false
+    if (gen === listLoadGen) loading.value = false
   }
 }
 
@@ -265,6 +269,7 @@ function startEdgeSort(event: PointerEvent, node: EdgeNode) {
   const itemEl = (event.currentTarget as HTMLElement | null)?.closest<HTMLElement>('[data-edge-sort-id]')
   const containerEl = itemEl?.closest<HTMLElement>('.list')
   if (!itemEl || !containerEl) return
+  listLoadGen++
 
   pointerSort.start<EdgeNode>({
     event,

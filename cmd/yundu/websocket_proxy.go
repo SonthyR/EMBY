@@ -16,7 +16,16 @@ import (
 
 func writeWebSocketGatewayError(conn net.Conn) {
 	const body = `{"error":"upstream refused websocket upgrade"}`
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_, _ = fmt.Fprintf(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+	_ = conn.SetWriteDeadline(time.Time{})
+}
+
+func enableTCPKeepAlive(conn net.Conn) {
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetKeepAlive(true)
+		_ = tcp.SetKeepAlivePeriod(30 * time.Second)
+	}
 }
 
 func handleWebSocket(w http.ResponseWriter, r *http.Request, target, primaryTarget *url.URL, policy UAHeaderPolicy, inst *ProxyInstance, speedLimitBytes int64, meter *requestTrafficMeter, upstreamPolicies ...upstreamHeaderPolicy) {
@@ -42,6 +51,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, target, primaryTarg
 		return
 	}
 	defer clientConn.Close()
+	enableTCPKeepAlive(clientConn)
 	stopCloseClient := context.AfterFunc(r.Context(), func() { _ = clientConn.Close() })
 	defer stopCloseClient()
 	if !inst.trackHijackedConn(clientConn) {
@@ -50,7 +60,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, target, primaryTarg
 	defer inst.untrackHijackedConn(clientConn)
 
 	// Connect to upstream (or to the pinned edge node's controlled egress in edge_full mode)
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	var upstreamConn net.Conn
 	upstreamURL := *r.URL
 	applyUpstreamURL(&upstreamURL, target)
@@ -187,6 +197,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, target, primaryTarg
 	prefixPathIngressSetCookies(resp.Header, requestPathIngressPrefix(r.Context(), inst.Site.PathPrefix), target.Path)
 
 	// Relay the switch verbatim; the client needs Sec-WebSocket-Accept.
+	if err := clientConn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		log.Printf("[WS] set client handshake deadline: %v", err)
+		return
+	}
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 101 Switching Protocols\r\n"); err != nil {
 		log.Printf("[WS] write handshake response: %v", err)
 		return
@@ -197,6 +211,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, target, primaryTarg
 	}
 	if _, err := io.WriteString(clientConn, "\r\n"); err != nil {
 		log.Printf("[WS] finish handshake response: %v", err)
+		return
+	}
+	if err := clientConn.SetWriteDeadline(time.Time{}); err != nil {
+		log.Printf("[WS] clear client handshake deadline: %v", err)
 		return
 	}
 

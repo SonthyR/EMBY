@@ -50,6 +50,7 @@ const kaForm = reactive({
   custom_version: '',
 })
 let kaPollTimer: ReturnType<typeof setInterval> | undefined
+let kaReqGen = 0
 
 function stopKaPoll() {
   if (kaPollTimer) {
@@ -74,9 +75,10 @@ function syncKaForm(status: SiteKeepAliveStatus) {
 async function loadKeepAlive(syncForm = true) {
   const sid = props.site?.id
   if (!props.open || !sid) return
+  const gen = ++kaReqGen
   try {
     const data = await keepAliveApi.get(sid)
-    if (props.site?.id !== sid) return
+    if (!props.open || props.site?.id !== sid || gen !== kaReqGen) return
     ka.value = data
     if (syncForm) syncKaForm(data)
     if (data.running && !kaPollTimer) {
@@ -92,6 +94,7 @@ async function loadKeepAlive(syncForm = true) {
 watch(
   () => [props.open, props.site?.id] as const,
   ([open, sid]) => {
+    kaReqGen++
     stopKaPoll()
     if (open && sid) {
       loadKeepAlive(true)
@@ -101,17 +104,22 @@ watch(
   },
   { immediate: true },
 )
-onBeforeUnmount(stopKaPoll)
+onBeforeUnmount(() => {
+  kaReqGen++
+  stopKaPoll()
+})
 
 async function saveKeepAlive() {
-  if (!props.site) return
+  const sid = props.site?.id
+  if (!sid) return
   if (kaForm.client_profile === 'custom' && (!kaForm.custom_user_agent.trim() || !kaForm.custom_client.trim())) {
     toast.error('自定义保活客户端需要填写 User-Agent 和客户端名称')
     return
   }
+  const gen = ++kaReqGen
   kaBusy.value = 'save'
   try {
-    const data = await keepAliveApi.update(props.site.id, {
+    const data = await keepAliveApi.update(sid, {
       enabled: kaForm.enabled,
       mode: kaForm.mode,
       interval_days: Math.min(60, Math.max(1, Math.round(Number(kaForm.interval_days) || 7))),
@@ -123,45 +131,55 @@ async function saveKeepAlive() {
       custom_device: kaForm.client_profile === 'custom' ? kaForm.custom_device.trim() : '',
       custom_version: kaForm.client_profile === 'custom' ? kaForm.custom_version.trim() : '',
     })
-    ka.value = data
-    syncKaForm(data)
+    if (props.open && props.site?.id === sid && gen === kaReqGen) {
+      ka.value = data
+      syncKaForm(data)
+    }
     toast.success('保活配置已保存')
   } catch (error) {
     toast.error(errorMessage(error, '保存保活配置失败'))
   } finally {
-    kaBusy.value = ''
+    if (kaBusy.value === 'save') kaBusy.value = ''
   }
 }
 
 async function runKeepAliveNow() {
-  if (!props.site) return
+  const sid = props.site?.id
+  if (!sid) return
+  const gen = ++kaReqGen
   kaBusy.value = 'run'
   try {
-    const data = await keepAliveApi.run(props.site.id)
-    ka.value = data
+    const data = await keepAliveApi.run(sid)
     toast.success('已启动站点保活任务')
-    if (!kaPollTimer) {
-      kaPollTimer = setInterval(() => loadKeepAlive(false), 5000)
+    if (props.open && props.site?.id === sid && gen === kaReqGen) {
+      ka.value = data
+      if (!kaPollTimer) {
+        kaPollTimer = setInterval(() => loadKeepAlive(false), 5000)
+      }
     }
   } catch (error) {
     toast.error(errorMessage(error, '启动保活失败'))
   } finally {
-    kaBusy.value = ''
+    if (kaBusy.value === 'run') kaBusy.value = ''
   }
 }
 
 async function stopKeepAliveNow() {
-  if (!props.site) return
+  const sid = props.site?.id
+  if (!sid) return
+  const gen = ++kaReqGen
   kaBusy.value = 'stop'
   try {
-    const res = await keepAliveApi.stop(props.site.id)
-    if (res.status) ka.value = res.status
+    const res = await keepAliveApi.stop(sid)
+    if (props.open && props.site?.id === sid && gen === kaReqGen) {
+      if (res.status) ka.value = res.status
+      stopKaPoll()
+    }
     toast.success(res.stopped ? '已停止保活任务' : '当前无运行中的保活任务')
-    stopKaPoll()
   } catch (error) {
     toast.error(errorMessage(error, '停止保活失败'))
   } finally {
-    kaBusy.value = ''
+    if (kaBusy.value === 'stop') kaBusy.value = ''
   }
 }
 

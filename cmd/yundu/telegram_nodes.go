@@ -20,13 +20,17 @@ func (b *telegramBot) listAllEdgeNodeViews() (EdgeNode, []EdgeNode) {
 	if err != nil {
 		return master, edges
 	}
-	defer rows.Close()
+	var ids []int64
 	for rows.Next() {
 		var id int64
 		if rows.Scan(&id) == nil {
-			if view, ok := b.app.buildEdgeNodeView(id, origin, false); ok {
-				edges = append(edges, view)
-			}
+			ids = append(ids, id)
+		}
+	}
+	_ = rows.Close()
+	for _, id := range ids {
+		if view, ok := b.app.buildEdgeNodeView(id, origin, false); ok {
+			edges = append(edges, view)
 		}
 	}
 	return master, edges

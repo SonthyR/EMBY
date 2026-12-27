@@ -167,12 +167,13 @@ func (pm *ProxyManager) StartSite(site Site) error {
 	egressTransport := http.RoundTripper(&edgeEgressTransport{base: proxyTransport})
 	inst.egressTransport = egressTransport
 	inst.upstreamTarget = target
+	inst.failoverTargets = append([]*url.URL(nil), failoverTargets...)
 	inst.uaPolicy = policy
 	inst.configuredHeaders = configuredHeaders
 	inst.shareLogout = newShareLogoutFunc(egressTransport, target, policy, configuredHeaders)
 	inst.shareLogin = newShareLoginFunc(egressTransport, target, policy, configuredHeaders)
 	inst.fetchSiteIcon = newSiteIconFetchFunc(egressTransport, target, policy, configuredHeaders)
-	inst.fetchPlaybackTitle = newPlaybackTitleFetchFunc(egressTransport, target, policy, configuredHeaders)
+	inst.fetchPlaybackTitle = newDynamicPlaybackTitleFetchFunc(egressTransport, inst.activeUpstreamTarget, policy, configuredHeaders)
 	baseTransport := egressTransport
 	if pingCacheState != nil {
 		baseTransport = &pingCacheTransport{base: baseTransport, cache: pingCacheState}
@@ -201,11 +202,13 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			} else {
 				upstream = upstreamTargetForRequest(proxyReq.In, target, playbackTarget)
 			}
+			isFailoverLine := false
 			if site.MainVideoStreamMode == mainVideoStreamModeDirect && isMainVideoStreamRequest(proxyReq.In) &&
 				inst.failoverState != nil && len(failoverTargets) > 1 && !isRedirectMode &&
 				upstreamTargetKey(upstream) == upstreamTargetKey(target) && len(configuredHeaders.values) == 0 {
 				if preferred := inst.failoverState.preferredTarget(failoverTargets, time.Now()); preferred != nil {
 					upstream = preferred
+					isFailoverLine = true
 				}
 			}
 			if tracker := backendAddressTrackerFromContext(proxyReq.Out.Context()); tracker != nil {
@@ -215,7 +218,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			applyUpstreamURL(proxyReq.Out.URL, upstream)
 			proxyReq.Out.Host = upstream.Host
 			prepareUpstreamHeadersWithClientIPMode(proxyReq.Out.Header, proxyReq.In, policy, site.ClientIPMode, inst.trustedProxies)
-			if !sameRedirectAuthority(target, upstream) {
+			if !isFailoverLine && !sameRedirectAuthority(target, upstream) {
 				// Direct playback can target a separate CDN. Treat that authority like
 				// a cross-origin redirect and rebuild from a narrow allowlist so client
 				// cookies, bearer tokens, and arbitrary secret headers cannot follow it.
@@ -678,6 +681,8 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				if statusCode, location, hit := inst.directRedirectCache.get(cacheKey, time.Now()); hit {
 					w.Header().Set("Location", location)
 					w.Header().Set("Cache-Control", "private, no-store")
+					w.Header().Set("Referrer-Policy", "no-referrer")
+					w.Header().Set("Content-Length", "0")
 					w.Header().Set("X-Yundu-Direct-Cache", "HIT")
 					w.WriteHeader(statusCode)
 					return

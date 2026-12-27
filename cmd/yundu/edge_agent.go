@@ -163,6 +163,7 @@ func runEdgeAgentCommand(args []string) error {
 	agent := newEdgeAgent(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	agent.setLifecycleContext(ctx)
 
 	// Perform initial heartbeat (best-effort) so TLS cert is loaded right away if available.
 	_ = agent.sendHeartbeat(ctx)
@@ -222,6 +223,7 @@ func runEdgeAgentCommand(args []string) error {
 	}
 
 	cancel()
+	agent.stopAllLocalKeepAlives(5 * time.Second)
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	_ = srv.Shutdown(shutdownCtx)
 	shutdownCancel()
@@ -248,29 +250,110 @@ func (c *peekedConn) Read(p []byte) (int, error) {
 type autoTLSListener struct {
 	net.Listener
 	getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+
+	mu       sync.Mutex
+	started  bool
+	closed   bool
+	acceptCh chan net.Conn
+	errCh    chan error
+	closedCh chan struct{}
 }
 
-func (l *autoTLSListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
+const autoTLSMaxConcurrentPeeks = 256
+
+func (l *autoTLSListener) classifyConn(conn net.Conn) (net.Conn, bool) {
 	br := bufio.NewReaderSize(conn, 64)
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	first, err := br.Peek(1)
 	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		// Drop silent/EOF connections immediately instead of letting idle scanners tie up HTTP workers.
+		_ = conn.Close()
+		return nil, false
+	}
 	wrapped := &peekedConn{Conn: conn, reader: br}
-	if err == nil && len(first) == 1 && first[0] == 0x16 {
-		if cert, certErr := l.getCert(nil); certErr == nil && cert != nil {
-			tlsCfg := &tls.Config{
-				MinVersion:     tls.VersionTLS12,
-				GetCertificate: l.getCert,
-				NextProtos:     []string{"http/1.1"},
+	if len(first) == 1 && first[0] == 0x16 {
+		if l.getCert != nil {
+			if cert, certErr := l.getCert(nil); certErr == nil && cert != nil {
+				tlsCfg := &tls.Config{
+					MinVersion:     tls.VersionTLS12,
+					GetCertificate: l.getCert,
+					NextProtos:     []string{"http/1.1"},
+				}
+				return tls.Server(wrapped, tlsCfg), true
 			}
-			return tls.Server(wrapped, tlsCfg), nil
 		}
 	}
-	return wrapped, nil
+	return wrapped, true
+}
+
+func (l *autoTLSListener) acceptLoop(acceptCh chan net.Conn, errCh chan error, closedCh chan struct{}) {
+	sem := make(chan struct{}, autoTLSMaxConcurrentPeeks)
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			select {
+			case errCh <- err:
+			default:
+			}
+			return
+		}
+		select {
+		case sem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-sem }()
+				wrapped, ok := l.classifyConn(c)
+				if !ok {
+					return
+				}
+				select {
+				case acceptCh <- wrapped:
+				case <-closedCh:
+					_ = wrapped.Close()
+				}
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+func (l *autoTLSListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if !l.started {
+		l.started = true
+		l.acceptCh = make(chan net.Conn, autoTLSMaxConcurrentPeeks)
+		l.errCh = make(chan error, 1)
+		l.closedCh = make(chan struct{})
+		go l.acceptLoop(l.acceptCh, l.errCh, l.closedCh)
+	}
+	acceptCh, errCh, closedCh := l.acceptCh, l.errCh, l.closedCh
+	l.mu.Unlock()
+
+	select {
+	case conn := <-acceptCh:
+		return conn, nil
+	case err := <-errCh:
+		return nil, err
+	case <-closedCh:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *autoTLSListener) Close() error {
+	l.mu.Lock()
+	if !l.closed {
+		l.closed = true
+		if l.closedCh != nil {
+			close(l.closedCh)
+		}
+	}
+	l.mu.Unlock()
+	return l.Listener.Close()
 }
 
 // ---------------------------------------------------------------------------
@@ -306,11 +389,14 @@ type edgeAgent struct {
 	cert            *tls.Certificate
 	certFingerprint string
 
-	policyMu     sync.RWMutex
-	blockedUsers map[int64]bool
-	revoked      map[string]bool
-	limiters     map[int64]*shareRateLimiter
-	speedLimits  map[int64]int
+	policyMu        sync.RWMutex
+	blockedUsers    map[int64]bool
+	revoked         map[string]bool
+	pushedRevoked   map[string]time.Time
+	pushedEnabledAt time.Time
+	limiters        map[int64]*shareRateLimiter
+	ticketLimiters  map[string]*shareRateLimiter
+	speedLimits     map[int64]int
 
 	trafficMu                   sync.Mutex
 	traffic                     map[agentTrafficKey]*agentTrafficAccum
@@ -371,9 +457,16 @@ type edgeAgent struct {
 	heartbeatActive time.Duration
 
 	localKAMu      sync.Mutex
+	lifecycleCtx   context.Context
 	localKARuns    map[int64]*edgeLocalKeepAliveRun
 	localKAPlayDur time.Duration
 	localKAProgInt time.Duration
+}
+
+func (a *edgeAgent) setLifecycleContext(ctx context.Context) {
+	a.localKAMu.Lock()
+	a.lifecycleCtx = ctx
+	a.localKAMu.Unlock()
 }
 
 var errEdgeDynamicTargetDenied = errors.New("dynamic target denied by edge policy")
@@ -438,7 +531,9 @@ func newEdgeAgent(cfg edgeAgentConfig) *edgeAgent {
 		},
 		blockedUsers:      make(map[int64]bool),
 		revoked:           make(map[string]bool),
+		pushedRevoked:     make(map[string]time.Time),
 		limiters:          make(map[int64]*shareRateLimiter),
+		ticketLimiters:    make(map[string]*shareRateLimiter),
 		speedLimits:       make(map[int64]int),
 		traffic:           make(map[agentTrafficKey]*agentTrafficAccum),
 		flushCh:           make(chan struct{}, 1),
@@ -979,17 +1074,28 @@ func (a *edgeAgent) sendHeartbeat(ctx context.Context) error {
 			a.ackTrafficBatch(batchID)
 		}
 	}
-	a.nodeEnabled.Store(reply.NodeEnabled)
-
 	a.policyMu.Lock()
+	// Avoid letting a stale in-flight heartbeat immediately undo a pushed
+	// /_yundu/ctrl set_enabled or revoke_session directive.
+	now := time.Now()
+	if a.pushedEnabledAt.IsZero() || now.Sub(a.pushedEnabledAt) >= 15*time.Second {
+		a.nodeEnabled.Store(reply.NodeEnabled)
+	}
 	blocked := make(map[int64]bool, len(reply.BlockedUsers))
 	for _, id := range reply.BlockedUsers {
 		blocked[id] = true
 	}
 	a.blockedUsers = blocked
-	revoked := make(map[string]bool, len(reply.RevokedHashes))
+	revoked := make(map[string]bool, len(reply.RevokedHashes)+len(a.pushedRevoked))
 	for _, hash := range reply.RevokedHashes {
 		revoked[hash] = true
+	}
+	for hash, exp := range a.pushedRevoked {
+		if now.Before(exp) {
+			revoked[hash] = true
+		} else {
+			delete(a.pushedRevoked, hash)
+		}
 	}
 	a.revoked = revoked
 	a.speedLimits = reply.UserSpeedLimits
@@ -1364,23 +1470,43 @@ func (a *edgeAgent) isRequestBlocked(ticket edgePlaybackTicket) (bool, string) {
 func (a *edgeAgent) limiterForTicket(ticket edgePlaybackTicket) *shareRateLimiter {
 	a.policyMu.Lock()
 	defer a.policyMu.Unlock()
+	userMbps := 0
 	if ticket.ShareUserID > 0 {
-		if lim := a.limiters[ticket.ShareUserID]; lim != nil {
-			return lim
-		}
-		if mbps := a.speedLimits[ticket.ShareUserID]; mbps > 0 {
-			lim := &shareRateLimiter{}
-			lim.setRate(mbps)
-			a.limiters[ticket.ShareUserID] = lim
-			return lim
-		}
+		userMbps = a.speedLimits[ticket.ShareUserID]
 	}
-	if ticket.SpeedMbps > 0 {
-		lim := &shareRateLimiter{}
-		lim.setRate(ticket.SpeedMbps)
+	effectiveMbps := userMbps
+	if ticket.SpeedMbps > 0 && (effectiveMbps <= 0 || ticket.SpeedMbps < effectiveMbps) {
+		effectiveMbps = ticket.SpeedMbps
+	}
+	if effectiveMbps <= 0 {
+		return nil
+	}
+	// If the user's global limit is the binding cap, reuse their shared user limiter.
+	if ticket.ShareUserID > 0 && userMbps > 0 && effectiveMbps == userMbps {
+		lim := a.limiters[ticket.ShareUserID]
+		if lim == nil {
+			lim = &shareRateLimiter{}
+			lim.setRate(userMbps)
+			a.limiters[ticket.ShareUserID] = lim
+		}
 		return lim
 	}
-	return nil
+	// Otherwise share a bounded site/user-scoped limiter so multi-range players
+	// cannot multiply site speed caps by opening parallel connections.
+	if a.ticketLimiters == nil {
+		a.ticketLimiters = make(map[string]*shareRateLimiter)
+	}
+	if len(a.ticketLimiters) > 1024 {
+		a.ticketLimiters = make(map[string]*shareRateLimiter)
+	}
+	key := fmt.Sprintf("u:%d:s:%d", ticket.ShareUserID, ticket.SiteID)
+	lim := a.ticketLimiters[key]
+	if lim == nil {
+		lim = &shareRateLimiter{}
+		a.ticketLimiters[key] = lim
+	}
+	lim.setRate(effectiveMbps)
+	return lim
 }
 
 func (a *edgeAgent) handler() http.Handler {
@@ -1567,15 +1693,56 @@ func resolveAgentTicketURL(rawBase, subPath, clientQuery string) (*url.URL, erro
 	}
 	subPath = strings.TrimSpace(subPath)
 	baseName := path.Base(base.Path)
-	// If the client requested a relative HLS/DASH segment or sibling manifest,
-	// resolve it relative to the ticket's base URL directory.
-	if subPath != "" && subPath != baseName {
-		rel, err := url.Parse(subPath)
-		if err == nil && !rel.IsAbs() && rel.Host == "" {
-			base = base.ResolveReference(rel)
+	lowerBase := strings.ToLower(baseName)
+	isManifest := strings.HasSuffix(lowerBase, ".m3u8") || strings.HasSuffix(lowerBase, ".mpd")
+
+	if subPath != "" {
+		decoded, decErr := url.PathUnescape(subPath)
+		if decErr != nil {
+			return nil, errors.New("invalid media subpath encoding")
+		}
+		// Reject absolute paths, backslashes, query/fragment injection, or dot-dot traversal.
+		if strings.HasPrefix(subPath, "/") || strings.HasPrefix(decoded, "/") ||
+			strings.ContainsAny(subPath, "\\?#") || strings.ContainsAny(decoded, "\\?#") {
+			return nil, errors.New("disallowed media subpath")
+		}
+		for _, seg := range strings.Split(decoded, "/") {
+			if seg == ".." || seg == "." {
+				return nil, errors.New("path traversal not allowed in media subpath")
+			}
+		}
+		if !isManifest {
+			// Single-file tickets only accept a flat cosmetic filename suffix (no nested dirs);
+			// always fetch the exact signed target sealed by Master.
+			if strings.Contains(subPath, "/") || strings.Contains(decoded, "/") {
+				return nil, errors.New("nested subpath not allowed for direct media ticket")
+			}
+			return base, nil
+		}
+		if subPath != baseName {
+			rel, relErr := url.Parse(subPath)
+			if relErr != nil || rel.IsAbs() || rel.Host != "" || rel.Scheme != "" {
+				return nil, errors.New("invalid manifest relative subpath")
+			}
+			baseDir := path.Dir(path.Clean("/" + base.Path))
+			resolved := base.ResolveReference(rel)
+			if resolved.Scheme != base.Scheme || resolved.Host != base.Host {
+				return nil, errors.New("manifest subpath escaped origin authority")
+			}
+			cleanResolved := path.Clean("/" + resolved.Path)
+			dirPrefix := baseDir
+			if !strings.HasSuffix(dirPrefix, "/") {
+				dirPrefix += "/"
+			}
+			if !strings.HasPrefix(cleanResolved, dirPrefix) {
+				return nil, errors.New("manifest subpath escaped base directory")
+			}
+			base = resolved
 		}
 	}
-	if clientQuery != "" {
+	// Only merge extra client query parameters for adaptive manifests (e.g., segment queries);
+	// single-file tickets keep Master's exact signed query intact.
+	if isManifest && clientQuery != "" {
 		if base.RawQuery == "" {
 			base.RawQuery = clientQuery
 		} else if base.RawQuery != clientQuery {

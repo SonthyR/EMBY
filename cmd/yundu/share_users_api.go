@@ -295,6 +295,35 @@ func (a *App) normalizeShareUserInput(input ShareUserInput, excludeID int64, cre
 }
 
 func (a *App) saveShareUser(id int64, input ShareUserInput) (int64, error) {
+	// Pre-compute random tokens, bcrypt hash and secret ciphertext before
+	// opening the SQLite write transaction so MaxOpenConns(1) is never held
+	// across CPU-bound bcrypt work.
+	var portalToken, danmakuToken, pwHash, pwCipher string
+	if id == 0 {
+		var err error
+		portalToken, err = newSharePortalToken()
+		if err != nil {
+			return 0, err
+		}
+		danmakuToken, err = newShareDanmakuToken()
+		if err != nil {
+			return 0, err
+		}
+	}
+	if id == 0 || input.Password != "" {
+		hashBytes, err := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
+		if err != nil {
+			return 0, err
+		}
+		cipher, err := encryptSiteAccountSecret(input.Password)
+		if err != nil {
+			return 0, err
+		}
+		pwHash = string(hashBytes)
+		pwCipher = cipher
+	}
+	resetPeriod, _ := shareResetPeriod(time.Now().In(a.db.shareLocation()), input.ResetDay)
+
 	tx, err := a.db.db.Begin()
 	if err != nil {
 		return 0, err
@@ -312,30 +341,11 @@ func (a *App) saveShareUser(id int64, input ShareUserInput) (int64, error) {
 	if input.IsolateWatchHistory != nil {
 		isolateWatch = *input.IsolateWatchHistory
 	}
-	// A new or changed reset day starts counting from the current cycle, so
-	// saving the form never wipes usage on the spot.
-	resetPeriod, _ := shareResetPeriod(time.Now().In(a.db.shareLocation()), input.ResetDay)
 	if id == 0 {
-		portalToken, err := newSharePortalToken()
-		if err != nil {
-			return 0, err
-		}
-		danmakuToken, err := newShareDanmakuToken()
-		if err != nil {
-			return 0, err
-		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
-		if err != nil {
-			return 0, err
-		}
-		cipher, err := encryptSiteAccountSecret(input.Password)
-		if err != nil {
-			return 0, err
-		}
 		var maxOrder int
 		_ = tx.QueryRow(`SELECT COALESCE(MAX(sort_order), 0) FROM share_users`).Scan(&maxOrder)
 		result, err := tx.Exec(`INSERT INTO share_users(username, password_hash, password_ciphertext, route_prefix, note, enabled, all_sites, isolate_watch_history, expires_at, traffic_quota, max_devices, max_concurrent_streams, speed_limit, traffic_reset_day, traffic_reset_period, portal_token, danmaku_token, sort_order) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			input.Username, string(hash), cipher, input.RoutePrefix, input.Note, sqliteBool(enabled), sqliteBool(allSites), sqliteBool(isolateWatch), input.ExpiresAt, input.TrafficQuota, input.MaxDevices, input.MaxConcurrentStreams, input.SpeedLimit, input.ResetDay, resetPeriod, portalToken, danmakuToken, maxOrder+1)
+			input.Username, pwHash, pwCipher, input.RoutePrefix, input.Note, sqliteBool(enabled), sqliteBool(allSites), sqliteBool(isolateWatch), input.ExpiresAt, input.TrafficQuota, input.MaxDevices, input.MaxConcurrentStreams, input.SpeedLimit, input.ResetDay, resetPeriod, portalToken, danmakuToken, maxOrder+1)
 		if err != nil {
 			if isSQLiteUniqueConstraintError(err) {
 				if strings.Contains(err.Error(), "route_prefix") {
@@ -378,15 +388,7 @@ func (a *App) saveShareUser(id int64, input ShareUserInput) (int64, error) {
 			return 0, sql.ErrNoRows
 		}
 		if input.Password != "" {
-			hash, err := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
-			if err != nil {
-				return 0, err
-			}
-			cipher, err := encryptSiteAccountSecret(input.Password)
-			if err != nil {
-				return 0, err
-			}
-			if _, err := tx.Exec(`UPDATE share_users SET password_hash=?, password_ciphertext=? WHERE id=?`, string(hash), cipher, id); err != nil {
+			if _, err := tx.Exec(`UPDATE share_users SET password_hash=?, password_ciphertext=? WHERE id=?`, pwHash, pwCipher, id); err != nil {
 				return 0, err
 			}
 		}

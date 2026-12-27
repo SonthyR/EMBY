@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -75,7 +77,56 @@ type cachedSeriesProvider struct {
 	expiresAt time.Time
 }
 
-var seriesProviderCache sync.Map
+const seriesProviderCacheMaxEntries = 1024
+
+var (
+	seriesProviderCacheMu sync.Mutex
+	seriesProviderCache   = make(map[string]cachedSeriesProvider)
+)
+
+func getCachedSeriesProvider(key string, now time.Time) (cachedSeriesProvider, bool) {
+	seriesProviderCacheMu.Lock()
+	defer seriesProviderCacheMu.Unlock()
+	entry, ok := seriesProviderCache[key]
+	if !ok {
+		return cachedSeriesProvider{}, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(seriesProviderCache, key)
+		return cachedSeriesProvider{}, false
+	}
+	return entry, true
+}
+
+func setCachedSeriesProvider(key string, entry cachedSeriesProvider, now time.Time) {
+	if entry.tmdbID == "" && entry.imdbID == "" {
+		return
+	}
+	seriesProviderCacheMu.Lock()
+	defer seriesProviderCacheMu.Unlock()
+	if len(seriesProviderCache) >= seriesProviderCacheMaxEntries {
+		for k, v := range seriesProviderCache {
+			if !now.Before(v.expiresAt) {
+				delete(seriesProviderCache, k)
+			}
+		}
+		if len(seriesProviderCache) >= seriesProviderCacheMaxEntries {
+			// Evict oldest expiring entry to keep hard memory bound.
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range seriesProviderCache {
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(seriesProviderCache, oldestKey)
+			}
+		}
+	}
+	seriesProviderCache[key] = entry
+}
 
 // Guarded by shareUserRuntime.mu. The previous identity only suppresses late reports.
 type sharePlaybackTitleState struct {
@@ -155,17 +206,47 @@ func readPlaybackTitleReport(r *http.Request) (playbackTitleReport, bool) {
 
 	payload, complete := readProgressRequestBody(r)
 	var body struct {
-		ItemID        string `json:"ItemId"`
+		ItemID        any    `json:"ItemId"`
 		PlaySessionID string `json:"PlaySessionId"`
 		PositionTicks *int64 `json:"PositionTicks"`
 		IsPaused      *bool  `json:"IsPaused"`
 		EventName     string `json:"EventName"`
 	}
-	if !complete || json.Unmarshal(payload, &body) != nil {
+	var itemIDStr string
+	if complete && len(bytes.TrimSpace(payload)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(payload))
+		dec.UseNumber()
+		if err := dec.Decode(&body); err != nil {
+			return report, report.stop
+		}
+		switch v := body.ItemID.(type) {
+		case string:
+			itemIDStr = strings.TrimSpace(v)
+		case json.Number:
+			itemIDStr = strings.TrimSpace(v.String())
+		}
+	} else if complete && r.URL != nil && r.URL.RawQuery != "" {
+		// Fallback for Emby clients sending playback reports via query parameters.
+		itemIDStr = strings.TrimSpace(queryParamCaseInsensitive(r, "ItemId"))
+		body.PlaySessionID = strings.TrimSpace(queryParamCaseInsensitive(r, "PlaySessionId"))
+		body.EventName = strings.TrimSpace(queryParamCaseInsensitive(r, "EventName"))
+		if rawTicks := strings.TrimSpace(queryParamCaseInsensitive(r, "PositionTicks")); rawTicks != "" {
+			if parsed, err := strconv.ParseInt(rawTicks, 10, 64); err == nil {
+				body.PositionTicks = &parsed
+			}
+		}
+		if rawPaused := strings.TrimSpace(queryParamCaseInsensitive(r, "IsPaused")); rawPaused != "" {
+			p := strings.EqualFold(rawPaused, "true")
+			body.IsPaused = &p
+		}
+		if itemIDStr == "" && body.PositionTicks == nil && !report.stop {
+			return report, false
+		}
+	} else {
 		return report, report.stop
 	}
-	if validPlaybackTitlePathID(body.ItemID) {
-		report.identity.itemID = body.ItemID
+	if validPlaybackTitlePathID(itemIDStr) {
+		report.identity.itemID = itemIDStr
 	}
 	if len(body.PlaySessionID) <= progressMaxKeyComponentBytes {
 		report.identity.playID = body.PlaySessionID
@@ -297,6 +378,10 @@ func (rt *shareUserRuntime) trackPlaybackTitle(ctx context.Context, inst *ProxyI
 }
 
 func newPlaybackTitleFetchFunc(transport http.RoundTripper, target *url.URL, policy UAHeaderPolicy, headers upstreamHeaderPolicy) func(context.Context, string, string, string, string) playbackItemMetadata {
+	return newDynamicPlaybackTitleFetchFunc(transport, func() *url.URL { return target }, policy, headers)
+}
+
+func newDynamicPlaybackTitleFetchFunc(transport http.RoundTripper, targetFn func() *url.URL, policy UAHeaderPolicy, headers upstreamHeaderPolicy) func(context.Context, string, string, string, string) playbackItemMetadata {
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -304,7 +389,8 @@ func newPlaybackTitleFetchFunc(transport http.RoundTripper, target *url.URL, pol
 		},
 	}
 	return func(ctx context.Context, upstreamUID, token, itemID, userAgent string) playbackItemMetadata {
-		if token == "" || !validPlaybackTitlePathID(upstreamUID) || !validPlaybackTitlePathID(itemID) {
+		target := targetFn()
+		if target == nil || token == "" || !validPlaybackTitlePathID(upstreamUID) || !validPlaybackTitlePathID(itemID) {
 			return playbackItemMetadata{}
 		}
 		endpoint := *target
@@ -380,12 +466,11 @@ func newPlaybackTitleFetchFunc(transport http.RoundTripper, target *url.URL, pol
 		}
 		var seriesTmdbID, seriesImdbID string
 		if strings.EqualFold(item.Type, "Episode") && seriesID != "" {
+			now := time.Now()
 			cacheKey := target.String() + "|" + seriesID
-			if cached, ok := seriesProviderCache.Load(cacheKey); ok {
-				if entry, ok2 := cached.(cachedSeriesProvider); ok2 && time.Now().Before(entry.expiresAt) {
-					seriesTmdbID = entry.tmdbID
-					seriesImdbID = entry.imdbID
-				}
+			if entry, ok := getCachedSeriesProvider(cacheKey, now); ok {
+				seriesTmdbID = entry.tmdbID
+				seriesImdbID = entry.imdbID
 			}
 			if seriesTmdbID == "" && seriesImdbID == "" {
 				sEnd := *target
@@ -409,11 +494,11 @@ func newPlaybackTitleFetchFunc(transport http.RoundTripper, target *url.URL, pol
 						_ = sResp.Body.Close()
 					}
 				}
-				seriesProviderCache.Store(cacheKey, cachedSeriesProvider{
+				setCachedSeriesProvider(cacheKey, cachedSeriesProvider{
 					tmdbID:    seriesTmdbID,
 					imdbID:    seriesImdbID,
-					expiresAt: time.Now().Add(24 * time.Hour),
-				})
+					expiresAt: now.Add(24 * time.Hour),
+				}, now)
 			}
 		}
 		seasonNum := 0

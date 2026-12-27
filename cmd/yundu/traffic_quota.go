@@ -69,7 +69,7 @@ func (q *trafficQuotaState) reserve(outbound bool, requested int64, now time.Tim
 		return requested, trafficQuotaReservation{}, nil
 	}
 	settings := q.pm.database.currentSystemSettings()
-	cycleStart := trafficCycleStart(now, settings.TrafficResetDay)
+	cycleStart := trafficCycleStartIn(now, settings.TrafficResetDay, q.pm.database.shareLocation())
 	cycleMode := trafficBillingModeLabel(settings.TrafficBillingMode)
 	q.mu.Lock()
 	defer q.mu.Unlock()

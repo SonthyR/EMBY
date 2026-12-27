@@ -95,6 +95,10 @@ func (s *upstreamFailoverState) markFailure(target *url.URL, now time.Time) {
 }
 
 func (s *upstreamFailoverState) markSuccess(target *url.URL, now time.Time) {
+	s.markSuccessForPrimary(target, "", now)
+}
+
+func (s *upstreamFailoverState) markSuccessForPrimary(target *url.URL, primaryKey string, now time.Time) {
 	if s == nil || target == nil {
 		return
 	}
@@ -106,7 +110,12 @@ func (s *upstreamFailoverState) markSuccess(target *url.URL, now time.Time) {
 	delete(s.failedUntil, key)
 	s.preferred = key
 	s.preferredUntil = now.Add(failoverPreferredLifetime)
-	s.primaryProbeAt = time.Time{}
+	// Only clear the primary recovery probe cooldown when the primary itself
+	// succeeds (or when no primary key is known); otherwise concurrent traffic
+	// succeeding on a backup would wipe primaryProbeAt and stampede a dead primary.
+	if primaryKey == "" || key == primaryKey {
+		s.primaryProbeAt = time.Time{}
+	}
 	s.mu.Unlock()
 }
 
@@ -215,7 +224,7 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		if isRetryableUpstreamStatus(resp.StatusCode) {
 			t.state.markFailure(preferred, time.Now())
 		} else if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusBadRequest {
-			t.state.markSuccess(preferred, time.Now())
+			t.state.markSuccessForPrimary(preferred, upstreamTargetKey(plan.targets[0]), time.Now())
 		}
 		return resp, nil
 	}
@@ -250,7 +259,7 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			}
 		}
 		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusBadRequest {
-			t.state.markSuccess(target, time.Now())
+			t.state.markSuccessForPrimary(target, upstreamTargetKey(plan.targets[0]), time.Now())
 		}
 		return resp, nil
 	}

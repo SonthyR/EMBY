@@ -1,7 +1,7 @@
 import { loadClientBranding, rewriteBrandingJsonText, shouldRewriteBrandingMetadata, tryServeBrandingIcon } from './branding.ts'
-import { decryptSecret, encryptSecret, sealEdgeEgressTicket, sealEdgePlaybackTicket, sha256Hex } from './crypto.ts'
+import { decryptSecret, encryptSecret, randomHex, sealEdgeEgressTicket, sealEdgePlaybackTicket, sha256Hex } from './crypto.ts'
 import { getEdgeNodeWithToken, resolveForcedEdgeNode } from './edges.ts'
-import { clientIPFromRequest, clientRegionFromRequest, jsonErr } from './http.ts'
+import { clientIPFromRequest, clientRegionFromRequest, joinOriginPath, jsonErr } from './http.ts'
 import { shareUserStatus } from './shares.ts'
 import type { Env, ExecutionContextLike, ShareUserRow, SiteRow, WorkerRequest } from './types.ts'
 import { EDGE_EGRESS_MARKER_HEADER, EDGE_EGRESS_PATH, EDGE_EGRESS_TICKET_HEADER, EDGE_TICKET_PATH_PREFIX } from './types.ts'
@@ -33,6 +33,20 @@ function isVideoPlaybackPath(path: string): boolean {
     p.includes('/original') ||
     p.includes('/download')
   )
+}
+
+function buildImageCacheKey(siteId: number, strippedPath: string, url: URL): Request {
+  const keys = ['tag', 'maxwidth', 'maxheight', 'width', 'height', 'quality', 'fillwidth', 'fillheight', 'format', 'blur', 'percentplayed', 'unplayedcount']
+  const out = new URLSearchParams()
+  for (const key of keys) {
+    for (const [k, v] of url.searchParams.entries()) {
+      if (k.toLowerCase() === key && v !== '') {
+        out.set(key, v)
+        break
+      }
+    }
+  }
+  return new Request(`https://yundu-cache.internal/site-${siteId}${strippedPath}?${out.toString()}`)
 }
 
 function isTaggedImagePath(url: URL): boolean {
@@ -80,6 +94,7 @@ export async function tryHandleEmbyProxy(
 
   let site: SiteRow | null = null
   let shareUser: ShareUserRow | null = null
+  let sharePreferredAccountId = 0
   let strippedPath = pathname
 
   const matchedShare = await env.DB.prepare('SELECT * FROM share_users WHERE route_prefix=?').bind(seg).first<ShareUserRow>()
@@ -91,13 +106,23 @@ export async function tryHandleEmbyProxy(
     strippedPath = pathname.slice(seg.length) || '/'
     if (shareUser.all_sites === 1) {
       site = await env.DB.prepare('SELECT * FROM sites WHERE enabled=1 ORDER BY sort_order ASC, id ASC LIMIT 1').first<SiteRow>()
+      if (site) {
+        const pref = await env.DB.prepare('SELECT site_account_id FROM share_user_sites WHERE share_user_id=? AND site_id=?')
+          .bind(shareUser.id, site.id)
+          .first<{ site_account_id: number }>()
+        sharePreferredAccountId = Number(pref?.site_account_id || 0)
+      }
     } else {
-      site = await env.DB.prepare(
-        `SELECT s.* FROM share_user_sites sus JOIN sites s ON s.id=sus.site_id
+      const assigned = await env.DB.prepare(
+        `SELECT s.*, sus.site_account_id AS preferred_account_id FROM share_user_sites sus JOIN sites s ON s.id=sus.site_id
          WHERE sus.share_user_id=? AND s.enabled=1 ORDER BY sus.sort_order ASC, s.sort_order ASC LIMIT 1`,
       )
         .bind(shareUser.id)
-        .first<SiteRow>()
+        .first<SiteRow & { preferred_account_id?: number }>()
+      if (assigned) {
+        site = assigned
+        sharePreferredAccountId = Number(assigned.preferred_account_id || 0)
+      }
     }
     if (!site) return jsonErr(503, '暂无可用源站服务器')
   } else {
@@ -131,27 +156,32 @@ export async function tryHandleEmbyProxy(
   const clientTokenHash = clientToken ? await sha256Hex(clientToken) : ''
   let lockedNodeId = site.edge_pinned_node_id
   let upstreamToken = clientToken
+  const isLoginRequest = req.method === 'POST' && strippedPath.toLowerCase().endsWith('/users/authenticatebyname')
 
-  if (shareUser && clientTokenHash) {
+  if (shareUser && clientTokenHash && !isLoginRequest) {
     const sess = await env.DB.prepare(
       'SELECT upstream_token_ciphertext, egress_node_id, last_seen_at FROM share_user_sessions WHERE token_hash=? AND share_user_id=?',
     )
       .bind(clientTokenHash, shareUser.id)
       .first<{ upstream_token_ciphertext: string; egress_node_id: number; last_seen_at: string }>()
-    if (sess) {
-      if (sess.egress_node_id > 0 && lockedNodeId <= 0) lockedNodeId = sess.egress_node_id
-      if (sess.upstream_token_ciphertext) {
-        upstreamToken = await decryptSecret(sess.upstream_token_ciphertext, env.JWT_SECRET).catch(() => clientToken)
-      }
-      // Throttle last_seen_at D1 write to >= 5 min to preserve D1 free-tier quota!
-      const lastTs = Date.parse(sess.last_seen_at || '')
-      if (Number.isNaN(lastTs) || Date.now() - lastTs >= 5 * 60 * 1000) {
-        const updatePromise = env.DB.prepare('UPDATE share_user_sessions SET last_seen_at=? WHERE token_hash=?')
-          .bind(new Date().toISOString(), clientTokenHash)
-          .run()
-        if (ctx) ctx.waitUntil(updatePromise)
-        else await updatePromise
-      }
+    if (!sess) {
+      // Fail closed: revoked/kicked or unknown tokens must never reach the origin.
+      return jsonErr(401, '会话已失效或已被下线，请重新登录')
+    }
+    if (sess.egress_node_id > 0 && lockedNodeId <= 0) lockedNodeId = sess.egress_node_id
+    if (sess.upstream_token_ciphertext) {
+      const dec = await decryptSecret(sess.upstream_token_ciphertext, env.JWT_SECRET).catch(() => '')
+      if (!dec) return jsonErr(401, '会话凭据已失效，请重新登录')
+      upstreamToken = dec
+    }
+    // Throttle last_seen_at D1 write to >= 5 min to preserve D1 free-tier quota!
+    const lastTs = Date.parse(sess.last_seen_at || '')
+    if (Number.isNaN(lastTs) || Date.now() - lastTs >= 5 * 60 * 1000) {
+      const updatePromise = env.DB.prepare('UPDATE share_user_sessions SET last_seen_at=? WHERE token_hash=?')
+        .bind(new Date().toISOString(), clientTokenHash)
+        .run()
+      if (ctx) ctx.waitUntil(updatePromise)
+      else await updatePromise
     }
   }
 
@@ -164,9 +194,14 @@ export async function tryHandleEmbyProxy(
     return jsonErr(503, '当前绑定的从机离线或不可用，CF 主控已拦截请求（绝不回落 CF IP 直连源站）')
   }
 
-  // Build upstream target URL
+  // Build upstream target URL (strict origin confinement + base path preservation)
   const originBase = new URL(site.target_url)
-  const targetUrl = new URL(strippedPath + url.search, originBase)
+  let targetUrl: URL
+  try {
+    targetUrl = joinOriginPath(site.target_url, strippedPath, url.search)
+  } catch (err) {
+    return jsonErr(400, err instanceof Error ? err.message : '请求路径不合法')
+  }
 
   // 3. VIDEO PLAYBACK OFFLOAD: 307 Redirect with signed Go-compatible ticket directly to Edge VPS!
   // Zero video bytes ever pass through Cloudflare Workers!
@@ -213,7 +248,7 @@ export async function tryHandleEmbyProxy(
   const cacheStorage = (globalThis as unknown as { caches?: { default?: Cache } }).caches?.default
   const cacheableImage = req.method === 'GET' && isTaggedImagePath(url) && Boolean(cacheStorage)
   if (cacheableImage && cacheStorage) {
-    const cacheKey = new Request(`https://yundu-cache.internal/site-${site.id}${strippedPath}?tag=${encodeURIComponent(url.searchParams.get('tag') || '')}`)
+    const cacheKey = buildImageCacheKey(site.id, strippedPath, url)
     const cached = await cacheStorage.match(cacheKey)
     if (cached) return cached
   }
@@ -221,18 +256,39 @@ export async function tryHandleEmbyProxy(
   // 5. Share user login interception (/Users/AuthenticateByName) — swap to source account credentials!
   let overrideBody: string | undefined
   let isShareLogin = false
-  if (shareUser && req.method === 'POST' && strippedPath.toLowerCase().endsWith('/users/authenticatebyname')) {
+  if (shareUser && isLoginRequest) {
     const loginPayload = (await req.clone().json().catch(() => ({}))) as { Username?: string; Pw?: string }
     const reqUser = String(loginPayload.Username || '').trim()
     const reqPass = String(loginPayload.Pw || '')
     if (reqUser.toLowerCase() !== shareUser.username.toLowerCase() || !(await verifySharePassword(reqPass, shareUser.password_hash))) {
       return jsonErr(401, '分享账号用户名或密码错误')
     }
-    const sourceAcc = await env.DB.prepare(
-      `SELECT username, password_ciphertext FROM site_accounts WHERE site_id=? AND password_ciphertext<>'' ORDER BY id ASC LIMIT 1`,
-    )
-      .bind(site.id)
-      .first<{ username: string; password_ciphertext: string }>()
+    if (shareUser.max_devices > 0) {
+      const authHdr = req.headers.get('X-Emby-Authorization') || ''
+      const reqDeviceId = authHdr.match(/DeviceId="?([^",]+)"?/i)?.[1] || ''
+      const existingSess = await env.DB.prepare('SELECT device_id FROM share_user_sessions WHERE share_user_id=?')
+        .bind(shareUser.id)
+        .all<{ device_id: string }>()
+      const distinctDevices = new Set(existingSess.results.map(r => r.device_id || Math.random().toString()))
+      if ((!reqDeviceId || !distinctDevices.has(reqDeviceId)) && existingSess.results.length >= shareUser.max_devices) {
+        return jsonErr(403, `已达到最大在线设备数上限（${shareUser.max_devices} 台），请先下线旧设备`)
+      }
+    }
+    let sourceAcc: { username: string; password_ciphertext: string } | null = null
+    if (sharePreferredAccountId > 0) {
+      sourceAcc = await env.DB.prepare(
+        `SELECT username, password_ciphertext FROM site_accounts WHERE id=? AND site_id=? AND password_ciphertext<>'' LIMIT 1`,
+      )
+        .bind(sharePreferredAccountId, site.id)
+        .first<{ username: string; password_ciphertext: string }>()
+    }
+    if (!sourceAcc) {
+      sourceAcc = await env.DB.prepare(
+        `SELECT username, password_ciphertext FROM site_accounts WHERE site_id=? AND password_ciphertext<>'' ORDER BY id ASC LIMIT 1`,
+      )
+        .bind(site.id)
+        .first<{ username: string; password_ciphertext: string }>()
+    }
     if (!sourceAcc) {
       return jsonErr(503, '该站点未配置可用的源站账号')
     }
@@ -276,14 +332,17 @@ export async function tryHandleEmbyProxy(
     return jsonErr(502, '从机版本过旧不支持全链路出口，请升级从机 Agent')
   }
 
-  // Persist share session on successful login
+  // Persist share session on successful login using an opaque proxy-only client token
+  // so raw upstream Emby AccessTokens are never exposed to share users.
   if (isShareLogin && shareUser && egressResp.status === 200) {
-    const rawText = await egressResp.text()
+    let rawText = await egressResp.text()
     try {
       const parsed = JSON.parse(rawText) as { AccessToken?: string; User?: { Id?: string } }
       if (parsed.AccessToken) {
-        const hash = await sha256Hex(parsed.AccessToken)
-        const cipher = await encryptSecret(parsed.AccessToken, env.JWT_SECRET)
+        const proxyClientToken = randomHex(24)
+        const hash = await sha256Hex(proxyClientToken)
+        const clientCipher = await encryptSecret(proxyClientToken, env.JWT_SECRET)
+        const upstreamCipher = await encryptSecret(parsed.AccessToken, env.JWT_SECRET)
         const authHdr = req.headers.get('X-Emby-Authorization') || ''
         const clientName = authHdr.match(/Client="?([^",]+)"?/i)?.[1] || 'Emby'
         const deviceName = authHdr.match(/Device="?([^",]+)"?/i)?.[1] || 'Player'
@@ -297,8 +356,8 @@ export async function tryHandleEmbyProxy(
             hash,
             shareUser.id,
             site.id,
-            cipher,
-            cipher,
+            clientCipher,
+            upstreamCipher,
             parsed.User?.Id || '',
             edge.node.id,
             deviceId,
@@ -309,17 +368,17 @@ export async function tryHandleEmbyProxy(
             new Date().toISOString(),
           )
           .run()
+        parsed.AccessToken = proxyClientToken
+        rawText = JSON.stringify(parsed)
       }
     } catch {
       /* pass through upstream body */
     }
     const respHeaders = new Headers(egressResp.headers)
     respHeaders.delete(EDGE_EGRESS_MARKER_HEADER)
+    respHeaders.delete('Content-Encoding')
+    respHeaders.delete('Content-Length')
     const loginRewritten = rewriteBrandingJsonText(rawText, strippedPath, branding, true)
-    if (loginRewritten.changed) {
-      respHeaders.delete('Content-Encoding')
-      respHeaders.delete('Content-Length')
-    }
     return new Response(loginRewritten.text, { status: egressResp.status, headers: respHeaders })
   }
 
@@ -340,7 +399,7 @@ export async function tryHandleEmbyProxy(
     const cc = (finalResp.headers.get('Cache-Control') || '').toLowerCase()
     if (cc.includes('public') || cc.includes('s-maxage') || cc.includes('max-age')) {
       const toCache = finalResp.clone()
-      const cacheKey = new Request(`https://yundu-cache.internal/site-${site.id}${strippedPath}?tag=${encodeURIComponent(url.searchParams.get('tag') || '')}`)
+      const cacheKey = buildImageCacheKey(site.id, strippedPath, url)
       const putPromise = cacheStorage.put(cacheKey, toCache)
       if (ctx) ctx.waitUntil(putPromise)
       else await putPromise

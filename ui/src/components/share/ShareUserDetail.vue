@@ -166,7 +166,12 @@ watch(
       reveal.value = false
       watchHistory.value = null
     }
-    detail.value = { ...user, sessions: detail.value?.id === user.id ? detail.value.sessions : undefined }
+    const prevDetail = detail.value?.id === user.id ? detail.value : null
+    detail.value = {
+      ...user,
+      password: user.password ?? prevDetail?.password,
+      sessions: prevDetail?.sessions,
+    }
     if (userChanged || !sitesDirty.value) syncDraftSites(detail.value)
     loadWatchHistory(user.id, gen)
     try {
@@ -375,6 +380,7 @@ function onTouchStart(index: number) {
 
 function onTouchMove(event: TouchEvent) {
   if (draggingIdx.value === null || !dragListEl.value) return
+  if (event.cancelable) event.preventDefault()
   const touch = event.touches[0]
   if (!touch) return
   const rows = Array.from(dragListEl.value.querySelectorAll<HTMLElement>('[data-drag-row]'))
@@ -487,7 +493,7 @@ async function saveSites() {
           v-if="assignedSites.length"
           ref="dragListEl"
           class="drag-list"
-          @touchmove.prevent="onTouchMove"
+          @touchmove="onTouchMove"
           @touchend="onTouchEnd"
           @touchcancel="onTouchEnd"
         >

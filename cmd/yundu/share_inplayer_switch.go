@@ -28,7 +28,28 @@ const (
 	shareSwitchSiteIDPrefix = "79756e647573"                     // "yundus" (12 hex) + 8-hex epoch + 12-hex siteID = 32 hex
 )
 
-var inPlayerSwitchPNGCache sync.Map
+const inPlayerSwitchPNGCacheMax = 64
+
+var (
+	inPlayerSwitchPNGCacheMu sync.RWMutex
+	inPlayerSwitchPNGCache   = make(map[string][]byte)
+)
+
+func loadInPlayerSwitchPNG(key string) ([]byte, bool) {
+	inPlayerSwitchPNGCacheMu.RLock()
+	data := inPlayerSwitchPNGCache[key]
+	inPlayerSwitchPNGCacheMu.RUnlock()
+	return data, len(data) > 0
+}
+
+func storeInPlayerSwitchPNG(key string, data []byte) {
+	inPlayerSwitchPNGCacheMu.Lock()
+	if len(inPlayerSwitchPNGCache) >= inPlayerSwitchPNGCacheMax {
+		inPlayerSwitchPNGCache = make(map[string][]byte)
+	}
+	inPlayerSwitchPNGCache[key] = data
+	inPlayerSwitchPNGCacheMu.Unlock()
+}
 
 type inPlayerSwitchSite struct {
 	ID               int64
@@ -817,10 +838,11 @@ func renderInPlayerSwitchPNG(kind string, active bool, siteID int64, landscape b
 		paletteIdx = -paletteIdx
 	}
 	cacheKey := fmt.Sprintf("%s:%t:%d:%t", kind, active, paletteIdx, landscape)
-	if cached, ok := inPlayerSwitchPNGCache.Load(cacheKey); ok {
-		if data, ok := cached.([]byte); ok {
-			return data
-		}
+	inPlayerSwitchPNGCacheMu.RLock()
+	cached := inPlayerSwitchPNGCache[cacheKey]
+	inPlayerSwitchPNGCacheMu.RUnlock()
+	if len(cached) > 0 {
+		return cached
 	}
 
 	w, h := 400, 600
@@ -935,7 +957,12 @@ func renderInPlayerSwitchPNG(kind string, active bool, siteID int64, landscape b
 		return nil
 	}
 	data := buf.Bytes()
-	inPlayerSwitchPNGCache.Store(cacheKey, data)
+	inPlayerSwitchPNGCacheMu.Lock()
+	if len(inPlayerSwitchPNGCache) >= inPlayerSwitchPNGCacheMax {
+		inPlayerSwitchPNGCache = make(map[string][]byte)
+	}
+	inPlayerSwitchPNGCache[cacheKey] = data
+	inPlayerSwitchPNGCacheMu.Unlock()
 	return data
 }
 

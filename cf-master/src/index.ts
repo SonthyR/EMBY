@@ -19,9 +19,11 @@ import {
   handleRedeemCodeByID,
   handleRedeemCodes,
   handleRedeemRegister,
+  handleShareAdminOwner,
   handleShareSelf,
   handleShareUserByID,
   handleShareUsers,
+  handleShareUsersReorder,
 } from './shares.ts'
 import { handleSiteByID, handleSites } from './sites.ts'
 import { handleTelegramSettings, handleTelegramWebhook } from './telegram.ts'
@@ -68,6 +70,14 @@ export async function handleRequest(req: WorkerRequest, env: Env, ctx?: Executio
     if (pathname === '/api/ingress-capabilities') return handleIngressCapabilities(env)
     if (pathname === '/api/master-node') return handleMasterNodeStub(env)
     if (pathname === '/api/isp-routes') return handleISPRoutes(req, env)
+    if (pathname === '/api/ip2region') {
+      return jsonOK({
+        v4: { version: 'v4', downloaded: true, size_bytes: 0 },
+        v6: { version: 'v6', downloaded: true, size_bytes: 0 },
+        mirrors: [],
+        cf_native: true,
+      })
+    }
     if (pathname === '/api/live-sessions') return handleLiveSessions(req, env)
     if (pathname === '/api/keepalive') return handleKeepAliveList(req, env)
     if (pathname === '/api/keepalive/run-all') return handleKeepAliveRunAll(req, env)
@@ -135,6 +145,8 @@ export async function handleRequest(req: WorkerRequest, env: Env, ctx?: Executio
     }
 
     if (pathname === '/api/share-users') return handleShareUsers(req, env)
+    if (pathname === '/api/share-users/reorder') return handleShareUsersReorder(req, env)
+    if (pathname === '/api/share-users/admin-owner') return handleShareAdminOwner(req, env)
     if (pathname.startsWith('/api/share-users/')) {
       const rest = pathname.slice('/api/share-users/'.length)
       const slash = rest.indexOf('/')

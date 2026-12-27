@@ -71,8 +71,21 @@ func homeMetadataAcceptsGzip(r *http.Request) bool {
 		return false
 	}
 	for _, token := range strings.Split(strings.ToLower(r.Header.Get("Accept-Encoding")), ",") {
-		name := strings.TrimSpace(strings.Split(token, ";")[0])
-		if name == "gzip" {
+		parts := strings.Split(token, ";")
+		name := strings.TrimSpace(parts[0])
+		if name != "gzip" {
+			continue
+		}
+		qAllowed := true
+		for _, param := range parts[1:] {
+			k, v, ok := strings.Cut(param, "=")
+			if ok && strings.TrimSpace(k) == "q" {
+				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
+					qAllowed = false
+				}
+			}
+		}
+		if qAllowed {
 			return true
 		}
 	}
@@ -189,6 +202,7 @@ func buildHomeMetadataCacheKey(
 	if homeMetadataAcceptsGzip(r) {
 		gzipFlag = "1"
 	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	sum := sha256.Sum256([]byte(
 		strconv.FormatInt(siteID, 10) + "\x00" +
 			ingressPrefix + "\x00" +
@@ -196,18 +210,23 @@ func buildHomeMetadataCacheKey(
 			viewFlags + "\x00" +
 			normPath + "\x00" +
 			canonQuery + "\x00" +
-			gzipFlag,
+			gzipFlag + "\x00" +
+			origin,
 	))
 	return hex.EncodeToString(sum[:])
 }
 
 type homeMetadataCacheEntry struct {
-	key             string
-	siteID          int64
-	contentType     string
-	contentEncoding string
-	body            []byte
-	expiresAt       time.Time
+	key                      string
+	siteID                   int64
+	contentType              string
+	contentEncoding          string
+	accessControlAllowOrigin string
+	accessControlAllowCreds  string
+	accessControlExposeHdrs  string
+	vary                     string
+	body                     []byte
+	expiresAt                time.Time
 }
 
 // homeMetadataCache is a bounded in-memory LRU cache shared across sites.
@@ -340,6 +359,18 @@ func serveHomeMetadataCacheHit(w http.ResponseWriter, entry homeMetadataCacheEnt
 	if entry.contentEncoding != "" {
 		h.Set("Content-Encoding", entry.contentEncoding)
 	}
+	if entry.accessControlAllowOrigin != "" {
+		h.Set("Access-Control-Allow-Origin", entry.accessControlAllowOrigin)
+	}
+	if entry.accessControlAllowCreds != "" {
+		h.Set("Access-Control-Allow-Credentials", entry.accessControlAllowCreds)
+	}
+	if entry.accessControlExposeHdrs != "" {
+		h.Set("Access-Control-Expose-Headers", entry.accessControlExposeHdrs)
+	}
+	if entry.vary != "" {
+		h.Set("Vary", entry.vary)
+	}
 	h.Set("Content-Length", strconv.Itoa(len(entry.body)))
 	h.Set("Cache-Control", "private, no-store")
 	h.Set("X-Yundu-Meta-Cache", "HIT")
@@ -411,11 +442,15 @@ func (w *homeMetadataCaptureWriter) commit(cache *homeMetadataCache, siteID int6
 	}
 	h := w.Header()
 	cache.put(homeMetadataCacheEntry{
-		key:             key,
-		siteID:          siteID,
-		contentType:     strings.TrimSpace(h.Get("Content-Type")),
-		contentEncoding: strings.TrimSpace(h.Get("Content-Encoding")),
-		body:            w.buf.Bytes(),
-		expiresAt:       now.Add(ttl),
+		key:                      key,
+		siteID:                   siteID,
+		contentType:              strings.TrimSpace(h.Get("Content-Type")),
+		contentEncoding:          strings.TrimSpace(h.Get("Content-Encoding")),
+		accessControlAllowOrigin: strings.TrimSpace(h.Get("Access-Control-Allow-Origin")),
+		accessControlAllowCreds:  strings.TrimSpace(h.Get("Access-Control-Allow-Credentials")),
+		accessControlExposeHdrs:  strings.TrimSpace(h.Get("Access-Control-Expose-Headers")),
+		vary:                     strings.TrimSpace(h.Get("Vary")),
+		body:                     w.buf.Bytes(),
+		expiresAt:                now.Add(ttl),
 	})
 }

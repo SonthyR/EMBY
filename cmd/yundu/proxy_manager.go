@@ -71,8 +71,21 @@ type ProxyInstance struct {
 	fetchPlaybackTitle   func(context.Context, string, string, string, string) playbackItemMetadata
 	egressTransport      http.RoundTripper
 	upstreamTarget       *url.URL
+	failoverTargets      []*url.URL
 	uaPolicy             UAHeaderPolicy
 	configuredHeaders    upstreamHeaderPolicy
+}
+
+func (inst *ProxyInstance) activeUpstreamTarget() *url.URL {
+	if inst == nil {
+		return nil
+	}
+	if inst.failoverState != nil && len(inst.failoverTargets) > 1 {
+		if preferred := inst.failoverState.preferredTarget(inst.failoverTargets, time.Now()); preferred != nil {
+			return preferred
+		}
+	}
+	return inst.upstreamTarget
 }
 
 type ProxyManager struct {

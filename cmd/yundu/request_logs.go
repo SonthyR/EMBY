@@ -360,11 +360,28 @@ func (d *DB) writeRequestLogBatch(batch []queuedRequestLog) (int, error) {
 			skipped++
 		}
 	}
-	if err := pruneRequestLogsTx(tx, time.Now(), time.Duration(d.currentSystemSettings().LogRetentionDays)*24*time.Hour); err != nil {
-		return 0, err
+	inserted := len(batch) - skipped
+	now := time.Now()
+	shouldPrune := false
+	d.requestLogPruneMu.Lock()
+	d.requestLogRowsSincePrune += inserted
+	if d.requestLogLastPruneAt.IsZero() || d.requestLogRowsSincePrune >= 500 || now.Sub(d.requestLogLastPruneAt) >= 5*time.Minute {
+		shouldPrune = true
+	}
+	d.requestLogPruneMu.Unlock()
+	if shouldPrune {
+		if err := pruneRequestLogsTx(tx, now, time.Duration(d.currentSystemSettings().LogRetentionDays)*24*time.Hour); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
+	}
+	if shouldPrune {
+		d.requestLogPruneMu.Lock()
+		d.requestLogRowsSincePrune = 0
+		d.requestLogLastPruneAt = now
+		d.requestLogPruneMu.Unlock()
 	}
 	return skipped, nil
 }

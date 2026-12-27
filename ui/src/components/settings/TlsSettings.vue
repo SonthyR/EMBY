@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import UiButton from '@/components/ui/UiButton.vue'
 import UiField from '@/components/ui/UiField.vue'
 import UiSwitch from '@/components/ui/UiSwitch.vue'
@@ -22,6 +22,10 @@ const paths = reactive({ cert: '', key: '' })
 const files = reactive({ cert: null as File | null, key: null as File | null })
 const certResult = ref('')
 let checkSeq = 0
+let alive = true
+onBeforeUnmount(() => {
+  alive = false
+})
 const currentOrigin = () => window.location.origin
 
 async function load() {
@@ -131,9 +135,10 @@ async function restart() {
     const target = new URL(result.redirect_url || '/', location.href)
     toast.info('服务正在重启，等待新地址就绪…')
     const deadline = Date.now() + 90000
-    while (Date.now() < deadline) {
+    while (alive && Date.now() < deadline) {
       try {
         const r = await fetch(new URL('/api/panel-ready', target).href, { mode: 'cors', credentials: 'omit', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000) })
+        if (!alive) return
         if (r.ok && (await r.json()).ready === true) {
           location.replace(new URL('/', target).href)
           return
@@ -141,8 +146,10 @@ async function restart() {
       } catch {
         /* keep waiting */
       }
+      if (!alive) return
       await new Promise(resolve => setTimeout(resolve, 1500))
     }
+    if (!alive) return
     toast.error(`重启超时，请检查域名解析和端口后打开 ${target.origin}`)
   } catch (error) {
     toast.error(errorMessage(error))

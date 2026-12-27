@@ -254,6 +254,30 @@ func (a *edgeAgent) runningLocalKeepAliveSiteIDs() []int64 {
 	return out
 }
 
+func (a *edgeAgent) stopAllLocalKeepAlives(waitTimeout time.Duration) {
+	a.localKAMu.Lock()
+	runs := make([]*edgeLocalKeepAliveRun, 0, len(a.localKARuns))
+	for _, r := range a.localKARuns {
+		runs = append(runs, r)
+	}
+	a.localKAMu.Unlock()
+	for _, r := range runs {
+		r.cancel()
+	}
+	if len(runs) == 0 || waitTimeout <= 0 {
+		return
+	}
+	deadline := time.NewTimer(waitTimeout)
+	defer deadline.Stop()
+	for _, r := range runs {
+		select {
+		case <-r.done:
+		case <-deadline.C:
+			return
+		}
+	}
+}
+
 func (a *edgeAgent) startLocalKeepAlive(task edgeCtrlKeepAlive) error {
 	if task.SiteID <= 0 || strings.TrimSpace(task.TargetURL) == "" {
 		return errors.New("invalid keep-alive task")
@@ -273,7 +297,11 @@ func (a *edgeAgent) startLocalKeepAlive(task edgeCtrlKeepAlive) error {
 		a.localKAMu.Unlock()
 		return errors.New("keep-alive already running for site")
 	}
-	runCtx, cancel := context.WithCancel(context.Background())
+	parentCtx := a.lifecycleCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(parentCtx)
 	run := &edgeLocalKeepAliveRun{
 		siteID:     task.SiteID,
 		targetHost: strings.ToLower(target.Host),
@@ -787,13 +815,20 @@ func (a *edgeAgent) handleCtrlRequest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(http.StatusOK, map[string]any{"ok": true, "version": env.Upgrade.Version})
 	case "set_enabled":
 		if env.Enabled != nil {
+			a.policyMu.Lock()
 			a.nodeEnabled.Store(*env.Enabled)
+			a.pushedEnabledAt = time.Now()
+			a.policyMu.Unlock()
 		}
 		writeJSON(http.StatusOK, map[string]any{"ok": true, "enabled": a.nodeEnabled.Load()})
 	case "revoke_session":
 		if hash := strings.TrimSpace(env.Revoke); hash != "" {
 			a.policyMu.Lock()
 			a.revoked[hash] = true
+			if a.pushedRevoked == nil {
+				a.pushedRevoked = make(map[string]time.Time)
+			}
+			a.pushedRevoked[hash] = time.Now().Add(10 * time.Minute)
 			a.policyMu.Unlock()
 		}
 		writeJSON(http.StatusOK, map[string]any{"ok": true})

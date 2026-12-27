@@ -5,6 +5,7 @@ import { buildCookie, formatBytes, jsonErr, jsonOK, normalizePathPrefix, readJso
 import type { Env, ShareUserRow, SiteRow, WorkerRequest } from './types.ts'
 
 const REDEEM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const SHARE_PW_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
 
 function generateRedeemCode(): string {
   const bytes = new Uint8Array(12)
@@ -14,12 +15,30 @@ function generateRedeemCode(): string {
   return `YD-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`
 }
 
+function generateSharePassword(len = 10): string {
+  const bytes = new Uint8Array(len)
+  crypto.getRandomValues(bytes)
+  let out = ''
+  for (let i = 0; i < len; i++) out += SHARE_PW_ALPHABET[bytes[i] % SHARE_PW_ALPHABET.length]
+  return out
+}
+
+function isValidDateString(raw: string): boolean {
+  if (!raw) return true
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return false
+  return !Number.isNaN(Date.parse(`${raw}T00:00:00Z`))
+}
+
+function isDateExpired(expiresAt: string): boolean {
+  const trimmed = (expiresAt || '').trim()
+  if (!trimmed) return false
+  const exp = Date.parse(trimmed.length === 10 ? `${trimmed}T23:59:59Z` : trimmed)
+  return !Number.isNaN(exp) && Date.now() > exp
+}
+
 export function shareUserStatus(u: ShareUserRow): 'active' | 'disabled' | 'expired' | 'quota' {
   if (u.enabled === 0) return 'disabled'
-  if (u.expires_at) {
-    const exp = Date.parse(u.expires_at.length === 10 ? `${u.expires_at}T23:59:59Z` : u.expires_at)
-    if (!Number.isNaN(exp) && Date.now() > exp) return 'expired'
-  }
+  if (u.expires_at && isDateExpired(u.expires_at)) return 'expired'
   if (u.traffic_quota > 0 && u.traffic_used >= u.traffic_quota) return 'quota'
   return 'active'
 }
@@ -40,11 +59,20 @@ export async function buildShareUserView(env: Env, u: ShareUserRow, origin: stri
     .bind(u.id)
     .all<Record<string, unknown>>()
 
+  const dmRes = await env.DB.prepare(
+    `SELECT d.id, d.name, d.note, d.enabled FROM share_user_danmaku sud
+     JOIN danmaku_sources d ON d.id=sud.danmaku_source_id
+     WHERE sud.share_user_id=? ORDER BY d.sort_order ASC, d.id ASC`,
+  )
+    .bind(u.id)
+    .all<{ id: number; name: string; note: string; enabled: number }>()
+
   let password: string | undefined
   if (includePassword && u.password_ciphertext) {
     password = await decryptSecret(u.password_ciphertext, env.JWT_SECRET).catch(() => undefined)
   }
   const activeStreams = sessRes.results.filter(s => Number(s.playing) === 1).length
+  const status = shareUserStatus(u)
   return {
     id: u.id,
     username: u.username,
@@ -59,13 +87,25 @@ export async function buildShareUserView(env: Env, u: ShareUserRow, origin: stri
     expires_at: u.expires_at,
     traffic_quota: u.traffic_quota,
     traffic_used: u.traffic_used,
-    status: shareUserStatus(u),
+    status,
     session_count: sessRes.results.length,
     active_streams: activeStreams,
     max_devices: u.max_devices,
     max_concurrent_streams: u.max_concurrent_streams,
     speed_limit: u.speed_limit,
     traffic_reset_day: u.traffic_reset_day,
+    danmaku_source_ids: dmRes.results.map(d => Number(d.id)),
+    danmaku_sources:
+      status === 'active' && u.danmaku_token
+        ? dmRes.results
+            .filter(d => Number(d.enabled) === 1)
+            .map(d => ({
+              id: Number(d.id),
+              name: String(d.name),
+              url: `${origin}/dm/${d.id}/${u.danmaku_token}`,
+              note: String(d.note || ''),
+            }))
+        : [],
     sites: sitesRes.results.map((s, idx) => ({
       site_id: s.site_id,
       site_account_id: s.site_account_id,
@@ -99,6 +139,63 @@ export async function buildShareLoginCard(env: Env, u: ShareUserRow, origin: str
   return `🎬 云渡 Emby 观影账号\n\n服务器地址：${url}\n用户名：${u.username}\n密码：${pw}\n有效期：${exp}\n流量额度：${quota}\n自助切服与查询：${origin}/#/me`
 }
 
+async function revokeAllShareSessions(env: Env, userId: number): Promise<number> {
+  const sess = await env.DB.prepare('SELECT token_hash, egress_node_id FROM share_user_sessions WHERE share_user_id=?')
+    .bind(userId)
+    .all<{ token_hash: string; egress_node_id: number }>()
+  await env.DB.prepare('DELETE FROM share_user_sessions WHERE share_user_id=?').bind(userId).run()
+  for (const s of sess.results) {
+    if (s.egress_node_id > 0) await pushEdgeCtrl(env, s.egress_node_id, 'revoke_session', { rv: s.token_hash })
+  }
+  return sess.results.length
+}
+
+export async function handleShareUsersReorder(req: Request, env: Env): Promise<Response> {
+  if (req.method !== 'PUT') return jsonErr(405, 'method not allowed')
+  const body = await readJsonBody<{ user_ids?: number[] }>(req)
+  const ids = Array.isArray(body.user_ids) ? body.user_ids.map(Number).filter(n => n > 0) : []
+  if (ids.length > 0) {
+    await env.DB.batch(ids.map((uid, idx) => env.DB.prepare('UPDATE share_users SET sort_order=? WHERE id=?').bind(idx + 1, uid)))
+  }
+  return jsonOK({ user_ids: ids })
+}
+
+export async function handleShareAdminOwner(req: WorkerRequest, env: Env): Promise<Response> {
+  const origin = requestOrigin(req, env)
+  if (req.method === 'GET') {
+    const owner = await env.DB.prepare('SELECT * FROM share_users WHERE is_admin=1 ORDER BY id ASC LIMIT 1').first<ShareUserRow>()
+    if (!owner) return jsonOK({ configured: false, user: null })
+    return jsonOK({ configured: true, user: await buildShareUserView(env, owner, origin, true) })
+  }
+  if (req.method === 'POST') {
+    const existing = await env.DB.prepare('SELECT * FROM share_users WHERE is_admin=1 ORDER BY id ASC LIMIT 1').first<ShareUserRow>()
+    if (existing) {
+      return jsonOK({ configured: true, created: false, user: await buildShareUserView(env, existing, origin, true) })
+    }
+    const body = await readJsonBody<{ username?: string; password?: string; route_prefix?: string }>(req)
+    const username = String(body.username || 'owner').trim()
+    const password = String(body.password || '') || generateSharePassword(10)
+    let routePrefix = ''
+    try {
+      routePrefix = body.route_prefix ? normalizePathPrefix(String(body.route_prefix)) : `/${randomHex(3)}`
+    } catch (err) {
+      return jsonErr(400, err instanceof Error ? err.message : '专属后缀无效')
+    }
+    const pwHash = await hashPassword(password)
+    const pwCipher = await encryptSecret(password, env.JWT_SECRET)
+    const res = await env.DB.prepare(
+      `INSERT INTO share_users(username, password_hash, password_ciphertext, route_prefix, enabled, is_admin, all_sites, portal_token, danmaku_token)
+       VALUES(?, ?, ?, ?, 1, 1, 1, ?, ?)`,
+    )
+      .bind(username, pwHash, pwCipher, routePrefix, randomHex(16), randomHex(16))
+      .run()
+    const uid = Number(res.meta?.last_row_id || 0)
+    const created = (await env.DB.prepare('SELECT * FROM share_users WHERE id=?').bind(uid).first<ShareUserRow>())!
+    return jsonOK({ configured: true, created: true, user: await buildShareUserView(env, created, origin, true) }, 201)
+  }
+  return jsonErr(405, 'method not allowed')
+}
+
 export async function handleShareUsers(req: WorkerRequest, env: Env): Promise<Response> {
   const origin = requestOrigin(req, env)
   if (req.method === 'GET') {
@@ -109,19 +206,27 @@ export async function handleShareUsers(req: WorkerRequest, env: Env): Promise<Re
   if (req.method === 'POST') {
     const body = await readJsonBody<Record<string, unknown>>(req)
     const username = String(body.username || '').trim()
-    const password = String(body.password || '')
+    let password = String(body.password || '')
     if (!username || /\s/.test(username) || username.length > 64) return jsonErr(400, '用户名无效')
-    if (password.length < 4 || password.length > 128) return jsonErr(400, '密码长度应为 4–128 位')
+    if (password === '') {
+      password = generateSharePassword(10)
+    } else if (password.length < 4 || password.length > 128) {
+      return jsonErr(400, '密码长度应为 4–128 位')
+    }
     let routePrefix = ''
     try {
       routePrefix = body.route_prefix ? normalizePathPrefix(String(body.route_prefix)) : `/${randomHex(3)}`
     } catch (err) {
       return jsonErr(400, err instanceof Error ? err.message : '专属后缀无效')
     }
+    const expiresAt = String(body.expires_at || '').trim()
+    if (!isValidDateString(expiresAt)) return jsonErr(400, '到期日期格式应为 YYYY-MM-DD')
+    const dupUser = await env.DB.prepare('SELECT id FROM share_users WHERE LOWER(username)=LOWER(?)').bind(username).first()
+    if (dupUser) return jsonErr(409, '用户名已存在')
+
     const enabled = body.enabled === undefined ? 1 : body.enabled ? 1 : 0
     const allSites = body.all_sites ? 1 : 0
     const isolateWatch = body.isolate_watch_history ? 1 : 0
-    const expiresAt = String(body.expires_at || '').trim()
     const quota = Math.max(0, Number(body.traffic_quota) || 0)
     const maxDev = Math.max(0, Number(body.max_devices) || 0)
     const maxStr = Math.max(0, Number(body.max_concurrent_streams) || 0)
@@ -141,14 +246,19 @@ export async function handleShareUsers(req: WorkerRequest, env: Env): Promise<Re
       .run()
     const uid = Number(res.meta?.last_row_id || 0)
     const sites = Array.isArray(body.sites) ? (body.sites as Array<{ site_id: number; site_account_id?: number }>) : []
-    if (sites.length > 0) {
-      await env.DB.batch(
-        sites.map((s, idx) =>
-          env.DB.prepare('INSERT OR REPLACE INTO share_user_sites(share_user_id, site_id, site_account_id, sort_order) VALUES(?, ?, ?, ?)')
-            .bind(uid, Number(s.site_id), Number(s.site_account_id || 0), idx),
-        ),
-      )
-    }
+    const dmIds = Array.isArray(body.danmaku_source_ids)
+      ? Array.from(new Set(body.danmaku_source_ids.map(Number).filter(n => Number.isInteger(n) && n > 0)))
+      : []
+    const extraStmts = [
+      ...sites.map((s, idx) =>
+        env.DB.prepare('INSERT OR REPLACE INTO share_user_sites(share_user_id, site_id, site_account_id, sort_order) VALUES(?, ?, ?, ?)')
+          .bind(uid, Number(s.site_id), Number(s.site_account_id || 0), idx),
+      ),
+      ...dmIds.map(dmId =>
+        env.DB.prepare('INSERT OR IGNORE INTO share_user_danmaku(share_user_id, danmaku_source_id) VALUES(?, ?)').bind(uid, dmId),
+      ),
+    ]
+    if (extraStmts.length > 0) await env.DB.batch(extraStmts)
     const created = (await env.DB.prepare('SELECT * FROM share_users WHERE id=?').bind(uid).first<ShareUserRow>())!
     return jsonOK(await buildShareUserView(env, created, origin, true), 201)
   }
@@ -165,27 +275,39 @@ export async function handleShareUserByID(req: WorkerRequest, env: Env, id: numb
     if (req.method === 'PUT') {
       const body = await readJsonBody<Record<string, unknown>>(req)
       const username = String(body.username ?? user.username).trim() || user.username
-      const routePrefix = body.route_prefix !== undefined ? normalizePathPrefix(String(body.route_prefix)) : user.route_prefix
+      let routePrefix = user.route_prefix
+      if (body.route_prefix !== undefined) {
+        try {
+          routePrefix = normalizePathPrefix(String(body.route_prefix))
+        } catch (err) {
+          return jsonErr(400, err instanceof Error ? err.message : '专属后缀无效')
+        }
+      }
+      const expiresAt = String(body.expires_at ?? user.expires_at).trim()
+      if (!isValidDateString(expiresAt)) return jsonErr(400, '到期日期格式应为 YYYY-MM-DD')
       const enabled = body.enabled === undefined ? user.enabled : body.enabled ? 1 : 0
       const allSites = body.all_sites === undefined ? user.all_sites : body.all_sites ? 1 : 0
       const isolateWatch =
         body.isolate_watch_history === undefined ? Number(user.isolate_watch_history || 0) : body.isolate_watch_history ? 1 : 0
-      const expiresAt = String(body.expires_at ?? user.expires_at).trim()
       const quota = Math.max(0, Number(body.traffic_quota ?? user.traffic_quota) || 0)
       const maxDev = Math.max(0, Number(body.max_devices ?? user.max_devices) || 0)
       const maxStr = Math.max(0, Number(body.max_concurrent_streams ?? user.max_concurrent_streams) || 0)
       const speed = Math.max(0, Number(body.speed_limit ?? user.speed_limit) || 0)
+      const resetDay = Math.min(28, Math.max(0, Number(body.traffic_reset_day ?? user.traffic_reset_day) || 0))
       const note = String(body.note ?? user.note).trim()
       let pwHash = user.password_hash
       let pwCipher = user.password_ciphertext
-      if (body.password && String(body.password).length >= 4) {
+      if (body.password !== undefined && String(body.password) !== '') {
+        if (String(body.password).length < 4 || String(body.password).length > 128) {
+          return jsonErr(400, '密码长度应为 4–128 位')
+        }
         pwHash = await hashPassword(String(body.password))
         pwCipher = await encryptSecret(String(body.password), env.JWT_SECRET)
       }
       await env.DB.prepare(
-        `UPDATE share_users SET username=?, password_hash=?, password_ciphertext=?, route_prefix=?, note=?, enabled=?, all_sites=?, isolate_watch_history=?, expires_at=?, traffic_quota=?, max_devices=?, max_concurrent_streams=?, speed_limit=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+        `UPDATE share_users SET username=?, password_hash=?, password_ciphertext=?, route_prefix=?, note=?, enabled=?, all_sites=?, isolate_watch_history=?, expires_at=?, traffic_quota=?, max_devices=?, max_concurrent_streams=?, speed_limit=?, traffic_reset_day=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
       )
-        .bind(username, pwHash, pwCipher, routePrefix, note, enabled, allSites, isolateWatch, expiresAt, quota, maxDev, maxStr, speed, id)
+        .bind(username, pwHash, pwCipher, routePrefix, note, enabled, allSites, isolateWatch, expiresAt, quota, maxDev, maxStr, speed, resetDay, id)
         .run()
       if (Array.isArray(body.sites)) {
         const sites = body.sites as Array<{ site_id: number; site_account_id?: number }>
@@ -197,12 +319,25 @@ export async function handleShareUserByID(req: WorkerRequest, env: Env, id: numb
           ),
         ])
       }
+      if (Array.isArray(body.danmaku_source_ids)) {
+        const dmIds = Array.from(new Set(body.danmaku_source_ids.map(Number).filter(n => Number.isInteger(n) && n > 0)))
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM share_user_danmaku WHERE share_user_id=?').bind(id),
+          ...dmIds.map(dmId =>
+            env.DB.prepare('INSERT OR IGNORE INTO share_user_danmaku(share_user_id, danmaku_source_id) VALUES(?, ?)').bind(id, dmId),
+          ),
+        ])
+      }
+      if (enabled === 0 && user.enabled === 1) {
+        await revokeAllShareSessions(env, id)
+      }
       const updated = (await env.DB.prepare('SELECT * FROM share_users WHERE id=?').bind(id).first<ShareUserRow>())!
       return jsonOK(await buildShareUserView(env, updated, origin, true))
     }
     if (req.method === 'DELETE') {
+      await revokeAllShareSessions(env, id)
       await env.DB.batch([
-        env.DB.prepare('DELETE FROM share_user_sessions WHERE share_user_id=?').bind(id),
+        env.DB.prepare('DELETE FROM share_user_danmaku WHERE share_user_id=?').bind(id),
         env.DB.prepare('DELETE FROM share_user_sites WHERE share_user_id=?').bind(id),
         env.DB.prepare('DELETE FROM share_users WHERE id=?').bind(id),
       ])
@@ -223,15 +358,12 @@ export async function handleShareUserByID(req: WorkerRequest, env: Env, id: numb
       isolate_watch_history: Number(user.isolate_watch_history || 0) === 1,
     })
   }
+  if ((tail === 'history' || tail.startsWith('history/')) && (req.method === 'DELETE' || req.method === 'POST')) {
+    return jsonOK({ deleted: 0, updated: true, played: false })
+  }
   if (tail === 'kick' && req.method === 'POST') {
-    const sess = await env.DB.prepare('SELECT token_hash, egress_node_id FROM share_user_sessions WHERE share_user_id=?')
-      .bind(id)
-      .all<{ token_hash: string; egress_node_id: number }>()
-    await env.DB.prepare('DELETE FROM share_user_sessions WHERE share_user_id=?').bind(id).run()
-    for (const s of sess.results) {
-      if (s.egress_node_id > 0) await pushEdgeCtrl(env, s.egress_node_id, 'revoke_session', { rv: s.token_hash })
-    }
-    return jsonOK({ revoked: sess.results.length })
+    const revoked = await revokeAllShareSessions(env, id)
+    return jsonOK({ revoked })
   }
   if (tail.startsWith('sessions/') && tail.endsWith('/kick') && req.method === 'POST') {
     const sid = tail.slice('sessions/'.length, -'/kick'.length)
@@ -245,6 +377,22 @@ export async function handleShareUserByID(req: WorkerRequest, env: Env, id: numb
   }
   if (tail === 'reset-traffic' && req.method === 'POST') {
     await env.DB.prepare('UPDATE share_users SET traffic_used=0, updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(id).run()
+    const updated = (await env.DB.prepare('SELECT * FROM share_users WHERE id=?').bind(id).first<ShareUserRow>())!
+    return jsonOK(await buildShareUserView(env, updated, origin, true))
+  }
+  if (tail === 'reset-danmaku-token' && req.method === 'POST') {
+    await env.DB.prepare('UPDATE share_users SET danmaku_token=?, updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(randomHex(16), id).run()
+    const updated = (await env.DB.prepare('SELECT * FROM share_users WHERE id=?').bind(id).first<ShareUserRow>())!
+    return jsonOK(await buildShareUserView(env, updated, origin, true))
+  }
+  if (tail === 'admin-owner' && req.method === 'POST') {
+    const body = await readJsonBody<{ is_admin?: boolean; all_sites?: boolean }>(req)
+    const isAdmin = body.is_admin === undefined ? 1 : body.is_admin ? 1 : 0
+    const allSites = body.all_sites === undefined ? user.all_sites : body.all_sites ? 1 : 0
+    if (isAdmin === 1) {
+      await env.DB.prepare('UPDATE share_users SET is_admin=0 WHERE id<>?').bind(id).run()
+    }
+    await env.DB.prepare('UPDATE share_users SET is_admin=?, all_sites=?, updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(isAdmin, allSites, id).run()
     const updated = (await env.DB.prepare('SELECT * FROM share_users WHERE id=?').bind(id).first<ShareUserRow>())!
     return jsonOK(await buildShareUserView(env, updated, origin, true))
   }
@@ -313,15 +461,21 @@ export async function handleRedeemCodes(req: Request, env: Env): Promise<Respons
     const count = Math.min(50, Math.max(1, Number(body.count) || 1))
     const days = Math.min(3650, Math.max(0, Number(body.days) || 0))
     const quota = Math.max(0, Number(body.traffic_quota) || 0)
+    const resetDay = Math.min(28, Math.max(0, Number(body.traffic_reset_day) || 0))
+    const maxDevices = Math.min(100, Math.max(0, Number(body.max_devices) || 0))
+    const speedLimit = Math.min(100000, Math.max(0, Number(body.speed_limit) || 0))
+    const expiresAt = String(body.expires_at || '').trim()
+    if (!isValidDateString(expiresAt)) return jsonErr(400, '兑换码有效期格式应为 YYYY-MM-DD')
     const siteIds = Array.isArray(body.site_ids) ? body.site_ids.map(Number).filter(n => n > 0) : []
     const note = String(body.note || '').trim().slice(0, 120)
     const created = []
     for (let i = 0; i < count; i++) {
       const code = generateRedeemCode()
       const res = await env.DB.prepare(
-        `INSERT INTO share_redeem_codes(code, kind, days, traffic_quota, sites_json, note, status) VALUES(?, ?, ?, ?, ?, ?, 'unused')`,
+        `INSERT INTO share_redeem_codes(code, kind, days, traffic_quota, traffic_reset_day, max_devices, speed_limit, sites_json, expires_at, note, status)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unused')`,
       )
-        .bind(code, kind, days, quota, JSON.stringify(siteIds), note)
+        .bind(code, kind, days, quota, resetDay, maxDevices, speedLimit, JSON.stringify(siteIds), expiresAt, note)
         .run()
       created.push({
         id: Number(res.meta?.last_row_id || 0),
@@ -329,7 +483,11 @@ export async function handleRedeemCodes(req: Request, env: Env): Promise<Respons
         kind,
         days,
         traffic_quota: quota,
+        traffic_reset_day: resetDay,
+        max_devices: maxDevices,
+        speed_limit: speedLimit,
         site_ids: siteIds,
+        expires_at: expiresAt,
         note,
         status: 'unused',
       })
@@ -357,31 +515,73 @@ export async function handleRedeemRegister(req: WorkerRequest, env: Env): Promis
   const code = String(body.code || '').trim().toUpperCase()
   const username = String(body.username || '').trim()
   const password = String(body.password || '')
-  if (!code || !username || password.length < 4) return jsonErr(400, '请完整填写卡密、用户名和密码（至少 4 位）')
+  if (!code || !username || /\s/.test(username) || username.length > 64 || password.length < 4 || password.length > 128) {
+    return jsonErr(400, '请完整填写卡密、有效用户名和密码（4–128 位）')
+  }
+
+  const dupAdmin = await env.DB.prepare('SELECT id FROM users WHERE LOWER(username)=LOWER(?)').bind(username).first()
+  const dupShare = await env.DB.prepare('SELECT id FROM share_users WHERE LOWER(username)=LOWER(?)').bind(username).first()
+  if (dupAdmin || dupShare) return jsonErr(409, '该用户名已被占用，请更换')
 
   const item = await env.DB.prepare(`SELECT * FROM share_redeem_codes WHERE code=? AND status='unused' AND kind='register'`)
     .bind(code)
     .first<Record<string, unknown>>()
   if (!item) return jsonErr(400, '开号兑换码无效或已使用')
+  if (isDateExpired(String(item.expires_at || ''))) return jsonErr(400, '该兑换码已过使用期限')
+
+  // Atomically claim the redeem code before creating the account to eliminate TOCTOU races.
+  const nowIso = new Date().toISOString()
+  const claim = await env.DB.prepare(
+    `UPDATE share_redeem_codes SET status='used', used_by_username=?, used_at=? WHERE id=? AND status='unused'`,
+  )
+    .bind(username, nowIso, Number(item.id))
+    .run()
+  if (Number(claim.meta?.changes ?? 0) !== 1) {
+    return jsonErr(400, '开号兑换码已被使用')
+  }
 
   const days = Number(item.days || 0)
   const quota = Number(item.traffic_quota || 0)
+  const resetDay = Math.min(28, Math.max(0, Number(item.traffic_reset_day) || 0))
+  const maxDevices = Math.max(0, Number(item.max_devices) || 0)
+  const speedLimit = Math.max(0, Number(item.speed_limit) || 0)
   const siteIds = JSON.parse(String(item.sites_json || '[]')) as number[]
   const expiresAt = days > 0 ? new Date(Date.now() + days * 86400_000).toISOString().slice(0, 10) : ''
   const routePrefix = `/${randomHex(3)}`
   const pwHash = await hashPassword(password)
   const pwCipher = await encryptSecret(password, env.JWT_SECRET)
 
-  const res = await env.DB.prepare(
-    `INSERT INTO share_users(username, password_hash, password_ciphertext, route_prefix, enabled, all_sites, expires_at, traffic_quota, portal_token, danmaku_token)
-     VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
-  )
-    .bind(username, pwHash, pwCipher, routePrefix, siteIds.length === 0 ? 1 : 0, expiresAt, quota, randomHex(16), randomHex(16))
-    .run()
-  const uid = Number(res.meta?.last_row_id || 0)
+  let uid = 0
+  try {
+    const res = await env.DB.prepare(
+      `INSERT INTO share_users(username, password_hash, password_ciphertext, route_prefix, enabled, all_sites, expires_at, traffic_quota, traffic_reset_day, max_devices, speed_limit, portal_token, danmaku_token)
+       VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        username,
+        pwHash,
+        pwCipher,
+        routePrefix,
+        siteIds.length === 0 ? 1 : 0,
+        expiresAt,
+        quota,
+        resetDay,
+        maxDevices,
+        speedLimit,
+        randomHex(16),
+        randomHex(16),
+      )
+      .run()
+    uid = Number(res.meta?.last_row_id || 0)
+  } catch {
+    await env.DB.prepare(`UPDATE share_redeem_codes SET status='unused', used_by_username='', used_at='' WHERE id=?`)
+      .bind(Number(item.id))
+      .run()
+    return jsonErr(409, '该用户名已被占用，请更换')
+  }
+
   const stmts = [
-    env.DB.prepare(`UPDATE share_redeem_codes SET status='used', used_by_user_id=?, used_by_username=?, used_at=? WHERE id=?`)
-      .bind(uid, username, new Date().toISOString(), Number(item.id)),
+    env.DB.prepare(`UPDATE share_redeem_codes SET used_by_user_id=? WHERE id=?`).bind(uid, Number(item.id)),
     ...siteIds.map((sid, idx) =>
       env.DB.prepare('INSERT OR IGNORE INTO share_user_sites(share_user_id, site_id, sort_order) VALUES(?, ?, ?)').bind(uid, sid, idx),
     ),
@@ -401,9 +601,14 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
   const origin = requestOrigin(req, env)
   if (sub === 'login' && req.method === 'POST') {
     const body = await readJsonBody<{ username?: string; password?: string }>(req)
-    const u = await env.DB.prepare('SELECT * FROM share_users WHERE username=?').bind(String(body.username || '').trim()).first<ShareUserRow>()
-    if (!u || !(await verifyPassword(String(body.password || ''), u.password_hash))) {
-      return jsonErr(404, 'invalid credentials')
+    const u = await env.DB.prepare('SELECT * FROM share_users WHERE LOWER(username)=LOWER(?)')
+      .bind(String(body.username || '').trim())
+      .first<ShareUserRow>()
+    if (!u) {
+      return jsonOK({ error: 'not a share account', share_account: false }, 404)
+    }
+    if (!(await verifyPassword(String(body.password || ''), u.password_hash))) {
+      return jsonErr(401, '用户名或密码错误')
     }
     const secret = requireJwtSecret(env)
     const jwt = await signJwt({ sub: u.username, role: 'share', uid: u.id, exp: Math.floor(Date.now() / 1000) + 7 * 86400 }, secret)
@@ -440,42 +645,97 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
   if (sub === 'sites/order' && req.method === 'PUT') {
     const body = await readJsonBody<{ site_ids?: number[] }>(req)
     const ids = Array.isArray(body.site_ids) ? body.site_ids.map(Number).filter(n => n > 0) : []
-    await env.DB.batch(
-      ids.map((sid, idx) =>
-        env.DB.prepare('UPDATE share_user_sites SET sort_order=? WHERE share_user_id=? AND site_id=?').bind(idx, user.id, sid),
-      ),
-    )
+    if (ids.length > 0) {
+      await env.DB.batch(
+        ids.map((sid, idx) =>
+          env.DB.prepare('UPDATE share_user_sites SET sort_order=? WHERE share_user_id=? AND site_id=?').bind(idx, user.id, sid),
+        ),
+      )
+    }
     const view = await buildShareUserView(env, user, origin, false)
     return jsonOK({ ...view, revoked: 0, draining: 0, seamless: 1 })
   }
+  if (sub === 'kick' && req.method === 'POST') {
+    const revoked = await revokeAllShareSessions(env, user.id)
+    return jsonOK({ revoked })
+  }
+  if (sub.startsWith('sessions/') && sub.endsWith('/kick') && req.method === 'POST') {
+    const sid = sub.slice('sessions/'.length, -'/kick'.length)
+    const row = await env.DB.prepare('SELECT token_hash, egress_node_id FROM share_user_sessions WHERE share_user_id=? AND token_hash=?')
+      .bind(user.id, sid)
+      .first<{ token_hash: string; egress_node_id: number }>()
+    if (!row) return jsonErr(404, '会话不存在')
+    await env.DB.prepare('DELETE FROM share_user_sessions WHERE token_hash=?').bind(sid).run()
+    if (row.egress_node_id > 0) await pushEdgeCtrl(env, row.egress_node_id, 'revoke_session', { rv: sid })
+    return jsonOK({ revoked: true })
+  }
+  if (sub === 'password' && req.method === 'POST') {
+    const body = await readJsonBody<{ current_password?: string; new_password?: string }>(req)
+    if (!(await verifyPassword(String(body.current_password || ''), user.password_hash))) {
+      return jsonErr(401, '当前密码不正确')
+    }
+    const nextPw = String(body.new_password || '')
+    if (nextPw.length < 4 || nextPw.length > 128) return jsonErr(400, '新密码长度应为 4–128 位')
+    const pwHash = await hashPassword(nextPw)
+    const pwCipher = await encryptSecret(nextPw, env.JWT_SECRET)
+    await env.DB.prepare('UPDATE share_users SET password_hash=?, password_ciphertext=?, updated_at=CURRENT_TIMESTAMP WHERE id=?')
+      .bind(pwHash, pwCipher, user.id)
+      .run()
+    const secret = requireJwtSecret(env)
+    const jwt = await signJwt({ sub: user.username, role: 'share', uid: user.id, exp: Math.floor(Date.now() / 1000) + 7 * 86400 }, secret)
+    return jsonOK({ changed: true }, 200, {
+      'Set-Cookie': buildCookie(SHARE_COOKIE_NAME, jwt, 7 * 86400, req),
+    })
+  }
   if (sub === 'redeem' && req.method === 'POST') {
+    if (user.enabled === 0) return jsonErr(403, '账号已停用，无法兑换续期码')
     const body = await readJsonBody<{ code?: string }>(req)
     const code = String(body.code || '').trim().toUpperCase()
     const item = await env.DB.prepare(`SELECT * FROM share_redeem_codes WHERE code=? AND status='unused' AND kind='renew'`)
       .bind(code)
       .first<Record<string, unknown>>()
     if (!item) return jsonErr(400, '续期兑换码无效或已使用')
+    if (isDateExpired(String(item.expires_at || ''))) return jsonErr(400, '该兑换码已过使用期限')
+
+    // Atomically claim the code before applying benefits.
+    const claim = await env.DB.prepare(
+      `UPDATE share_redeem_codes SET status='used', used_by_user_id=?, used_by_username=?, used_at=? WHERE id=? AND status='unused'`,
+    )
+      .bind(user.id, user.username, new Date().toISOString(), Number(item.id))
+      .run()
+    if (Number(claim.meta?.changes ?? 0) !== 1) {
+      return jsonErr(400, '该兑换码已被使用')
+    }
+
     const days = Number(item.days || 0)
-    const addQuota = Number(item.traffic_quota || 0)
+    const nextQuota = Number(item.traffic_quota || 0) > 0 ? Number(item.traffic_quota) : user.traffic_quota
+    const nextResetDay = Number(item.traffic_reset_day || 0) > 0 ? Number(item.traffic_reset_day) : user.traffic_reset_day
+    const nextMaxDev = Number(item.max_devices || 0) > 0 ? Number(item.max_devices) : user.max_devices
+    const nextSpeed = Number(item.speed_limit || 0) > 0 ? Number(item.speed_limit) : user.speed_limit
+    const nextUsed = Number(item.traffic_quota || 0) > 0 && user.traffic_quota > 0 && user.traffic_used >= user.traffic_quota ? 0 : user.traffic_used
     let nextExp = user.expires_at
-    if (days > 0) {
+    if (days > 0 && user.expires_at !== '') {
       let base = Date.now()
-      if (user.expires_at) {
-        const cur = Date.parse(user.expires_at)
-        if (!Number.isNaN(cur) && cur > base) base = cur
-      }
+      const cur = Date.parse(user.expires_at)
+      if (!Number.isNaN(cur) && cur > base) base = cur
       nextExp = new Date(base + days * 86400_000).toISOString().slice(0, 10)
     }
+    const siteIds = JSON.parse(String(item.sites_json || '[]')) as number[]
     await env.DB.batch([
-      env.DB.prepare('UPDATE share_users SET expires_at=?, traffic_quota=traffic_quota+?, updated_at=CURRENT_TIMESTAMP WHERE id=?')
-        .bind(nextExp, addQuota, user.id),
-      env.DB.prepare(`UPDATE share_redeem_codes SET status='used', used_by_user_id=?, used_by_username=?, used_at=? WHERE id=?`)
-        .bind(user.id, user.username, new Date().toISOString(), Number(item.id)),
+      env.DB.prepare(
+        'UPDATE share_users SET expires_at=?, traffic_quota=?, traffic_used=?, traffic_reset_day=?, max_devices=?, speed_limit=?, updated_at=CURRENT_TIMESTAMP WHERE id=?',
+      ).bind(nextExp, nextQuota, nextUsed, nextResetDay, nextMaxDev, nextSpeed, user.id),
+      ...siteIds.map((sid, idx) =>
+        env.DB.prepare('INSERT OR IGNORE INTO share_user_sites(share_user_id, site_id, sort_order) VALUES(?, ?, ?)').bind(user.id, sid, 100 + idx),
+      ),
     ])
     const updated = (await env.DB.prepare('SELECT * FROM share_users WHERE id=?').bind(user.id).first<ShareUserRow>())!
-    return jsonOK({ ...(await buildShareUserView(env, updated, origin, false)), redeem_summary: `已兑换：+${days}天 / +${formatBytes(addQuota)}` })
+    return jsonOK({
+      ...(await buildShareUserView(env, updated, origin, false)),
+      redeem_summary: `已兑换：${days > 0 ? `+${days}天` : ''}${Number(item.traffic_quota || 0) > 0 ? ` / 额度 ${formatBytes(nextQuota)}` : ''}`.replace(/^已兑换：\s*\/\s*/, '已兑换：'),
+    })
   }
-  if (action === 'history' && req.method === 'GET') {
+  if (sub === 'history' && req.method === 'GET') {
     return jsonOK({
       items: [],
       total: 0,
@@ -483,6 +743,9 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
       sites: [],
       isolate_watch_history: Number(user.isolate_watch_history || 0) === 1,
     })
+  }
+  if ((sub === 'history' || sub.startsWith('history/')) && (req.method === 'DELETE' || req.method === 'POST')) {
+    return jsonOK({ deleted: 0, updated: true, played: false })
   }
   return jsonErr(404, 'not found')
 }

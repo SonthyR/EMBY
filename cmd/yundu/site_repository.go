@@ -607,7 +607,11 @@ func (d *DB) DeleteSite(id int64) error {
 	if _, err := tx.Exec("DELETE FROM sites WHERE id=?", id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.invalidateSiteIconCache(id)
+	return nil
 }
 
 func (d *DB) ToggleSite(id int64) (bool, error) {

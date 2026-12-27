@@ -488,11 +488,20 @@ func (rt *clientBrandingRuntime) rewriteResponse(resp *http.Response, upstreamBa
 		return nil
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, clientBrandingResponseLimit))
-	_ = resp.Body.Close()
+	origBody := resp.Body
+	raw, err := io.ReadAll(io.LimitReader(origBody, clientBrandingResponseLimit+1))
 	if err != nil {
+		_ = origBody.Close()
 		return err
 	}
+	if int64(len(raw)) > clientBrandingResponseLimit {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{Reader: io.MultiReader(bytes.NewReader(raw), origBody), Closer: origBody}
+		return nil
+	}
+	_ = origBody.Close()
 	decoded := raw
 	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
 		gr, gerr := gzip.NewReader(bytes.NewReader(raw))
@@ -500,9 +509,9 @@ func (rt *clientBrandingRuntime) rewriteResponse(resp *http.Response, upstreamBa
 			resp.Body = io.NopCloser(bytes.NewReader(raw))
 			return nil
 		}
-		unpacked, rerr := io.ReadAll(io.LimitReader(gr, clientBrandingResponseLimit))
+		unpacked, rerr := io.ReadAll(io.LimitReader(gr, clientBrandingResponseLimit+1))
 		_ = gr.Close()
-		if rerr != nil {
+		if rerr != nil || int64(len(unpacked)) > clientBrandingResponseLimit {
 			resp.Body = io.NopCloser(bytes.NewReader(raw))
 			return nil
 		}

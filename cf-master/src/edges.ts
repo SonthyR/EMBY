@@ -1,4 +1,4 @@
-import { decryptSecret, encryptSecret, randomHex, sealEdgeCtrlEnvelope, sha256Hex, type EdgeCtrlEnvelope } from './crypto.ts'
+import { decryptSecret, encryptSecret, randomHex, sealEdgeCtrlEnvelope, sha256Hex, timingSafeEqualString, type EdgeCtrlEnvelope } from './crypto.ts'
 import { appVersion, clientIPFromRequest, heartbeatIntervals, isIsoOnline, jsonErr, jsonOK, readJsonBody, requestOrigin } from './http.ts'
 import type { EdgeNodeRow, Env, WorkerRequest } from './types.ts'
 import { EDGE_CTRL_PATH, EDGE_CTRL_TICKET_HEADER } from './types.ts'
@@ -8,20 +8,36 @@ const TELECOM_ASNS = new Set([4134, 4809, 4811, 4812, 4813, 4816, 4847, 17638, 2
 const UNICOM_ASNS = new Set([4837, 9929, 4808, 17621, 17622, 17623, 17816, 134542, 134543])
 const MOBILE_ASNS = new Set([9808, 56040, 56041, 56042, 56044, 56046, 56047, 56048, 24400, 24444, 24445, 24547, 58453])
 
-export type IspGroup = 'telecom' | 'unicom' | 'mobile' | 'other'
+export type IspGroup = 'ct' | 'cu' | 'cm' | 'other'
+
+export function normalizeIspGroup(raw: string): IspGroup {
+  switch ((raw || '').trim().toLowerCase()) {
+    case 'ct':
+    case 'telecom':
+      return 'ct'
+    case 'cu':
+    case 'unicom':
+      return 'cu'
+    case 'cm':
+    case 'mobile':
+      return 'cm'
+    default:
+      return 'other'
+  }
+}
 
 export function classifyRequestISP(req: WorkerRequest): { group: IspGroup; label: string; nonMainland: boolean } {
   const cf = req.cf
   const country = (cf?.country || '').toUpperCase()
   const nonMainland = country !== '' && country !== 'CN'
   const asn = Number(cf?.asn || 0)
-  if (TELECOM_ASNS.has(asn)) return { group: 'telecom', label: '中国电信', nonMainland }
-  if (UNICOM_ASNS.has(asn)) return { group: 'unicom', label: '中国联通', nonMainland }
-  if (MOBILE_ASNS.has(asn)) return { group: 'mobile', label: '中国移动', nonMainland }
+  if (TELECOM_ASNS.has(asn)) return { group: 'ct', label: '中国电信', nonMainland }
+  if (UNICOM_ASNS.has(asn)) return { group: 'cu', label: '中国联通', nonMainland }
+  if (MOBILE_ASNS.has(asn)) return { group: 'cm', label: '中国移动', nonMainland }
   const org = (cf?.asOrganization || '').toLowerCase()
-  if (org.includes('chinanet') || org.includes('telecom')) return { group: 'telecom', label: '中国电信', nonMainland }
-  if (org.includes('unicom') || org.includes('cncgroup')) return { group: 'unicom', label: '中国联通', nonMainland }
-  if (org.includes('mobile') || org.includes('cmnet')) return { group: 'mobile', label: '中国移动', nonMainland }
+  if (org.includes('chinanet') || org.includes('telecom')) return { group: 'ct', label: '中国电信', nonMainland }
+  if (org.includes('unicom') || org.includes('cncgroup')) return { group: 'cu', label: '中国联通', nonMainland }
+  if (org.includes('mobile') || org.includes('cmnet')) return { group: 'cm', label: '中国移动', nonMainland }
   return { group: 'other', label: nonMainland ? country || '海外' : '其他线路', nonMainland }
 }
 
@@ -298,7 +314,7 @@ export async function handleAgentHeartbeat(req: WorkerRequest, env: Env): Promis
   if (nodeId <= 0 || !bearer) return jsonErr(401, 'unauthorized')
 
   const node = await env.DB.prepare('SELECT * FROM edge_nodes WHERE id=?').bind(nodeId).first<EdgeNodeRow>()
-  if (!node || (await sha256Hex(bearer)) !== node.token_hash) {
+  if (!node || !timingSafeEqualString(await sha256Hex(bearer), node.token_hash)) {
     return jsonErr(401, 'invalid node credentials')
   }
 
@@ -398,9 +414,15 @@ export async function handleAgentHeartbeat(req: WorkerRequest, env: Env): Promis
 
   await env.DB.batch(statements)
 
+  const today = nowIso.slice(0, 10)
   const blocked = await env.DB.prepare(
-    'SELECT id FROM share_users WHERE enabled=0 OR (traffic_quota>0 AND traffic_used>=traffic_quota)',
-  ).all<{ id: number }>()
+    `SELECT id FROM share_users
+     WHERE enabled=0
+        OR (traffic_quota>0 AND traffic_used>=traffic_quota)
+        OR (expires_at<>'' AND substr(expires_at, 1, 10) < ?)`,
+  )
+    .bind(today)
+    .all<{ id: number }>()
   const limits = await env.DB.prepare('SELECT id, speed_limit FROM share_users WHERE speed_limit>0').all<{
     id: number
     speed_limit: number

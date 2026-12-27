@@ -32,8 +32,11 @@ const (
 	shareProfileCardNoticeID  = "79756e64757063617264303030303035" // "yundupcard000005"
 )
 
+const inPlayerProfilePNGCacheMax = 64
+
 var (
-	inPlayerProfilePNGCache      sync.Map
+	inPlayerProfilePNGCacheMu    sync.RWMutex
+	inPlayerProfilePNGCache      = make(map[string][]byte)
 	inPlayerProfileSiteServerIDs sync.Map
 )
 
@@ -1028,10 +1031,11 @@ func (rt *shareUserRuntime) handleInPlayerProfileCardRequest(
 
 func renderInPlayerProfilePNG(kind, tone string, bucket int, hasBar, landscape bool) []byte {
 	cacheKey := fmt.Sprintf("%s:%s:%d:%t:%t", kind, tone, bucket, hasBar, landscape)
-	if cached, ok := inPlayerProfilePNGCache.Load(cacheKey); ok {
-		if data, ok := cached.([]byte); ok {
-			return data
-		}
+	inPlayerProfilePNGCacheMu.RLock()
+	cached := inPlayerProfilePNGCache[cacheKey]
+	inPlayerProfilePNGCacheMu.RUnlock()
+	if len(cached) > 0 {
+		return cached
 	}
 
 	w, h := 400, 600
@@ -1190,7 +1194,12 @@ func renderInPlayerProfilePNG(kind, tone string, bucket int, hasBar, landscape b
 		return nil
 	}
 	data := buf.Bytes()
-	inPlayerProfilePNGCache.Store(cacheKey, data)
+	inPlayerProfilePNGCacheMu.Lock()
+	if len(inPlayerProfilePNGCache) >= inPlayerProfilePNGCacheMax {
+		inPlayerProfilePNGCache = make(map[string][]byte)
+	}
+	inPlayerProfilePNGCache[cacheKey] = data
+	inPlayerProfilePNGCacheMu.Unlock()
 	return data
 }
 

@@ -13,7 +13,9 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -1602,6 +1604,8 @@ func (m *siteKeepAliveManager) runAccountKeepAlive(
 	}()
 
 	// 6. Stream real video bytes continuously with rate cap and periodic Progress reports
+	streamCtx, streamCancel := context.WithTimeout(ctx, targetDur+2*time.Minute)
+	defer streamCancel()
 	streamClient := &http.Client{
 		Transport: bundle.transport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -1609,7 +1613,7 @@ func (m *siteKeepAliveManager) runAccountKeepAlive(
 		},
 	}
 
-	resp, streamErr := m.openKeepAliveStream(ctx, streamClient, bundle, streamURL, token, authHeader, identity, 0)
+	resp, streamErr := m.openKeepAliveStream(streamCtx, streamClient, bundle, streamURL, token, authHeader, identity, 0)
 	if streamErr != nil {
 		if state.preempted.Load() {
 			return keepAliveAccountResult{status: "preempted", message: "被真人播放抢占", itemName: item.Name}
@@ -1683,7 +1687,15 @@ func (m *siteKeepAliveManager) runAccountKeepAlive(
 		}
 
 		if !streamEOF {
+			idleTimeout := keepAliveStreamReadIdleTimeout
+			if idleTimeout <= 0 {
+				idleTimeout = 45 * time.Second
+			}
+			idleTimer := time.AfterFunc(idleTimeout, func() {
+				_ = resp.Body.Close()
+			})
 			n, rerr := resp.Body.Read(buf)
+			idleTimer.Stop()
 			if n > 0 {
 				totalBytes += int64(n)
 			}
@@ -1956,7 +1968,7 @@ func (m *siteKeepAliveManager) fetchKeepAlivePlaybackInfo(
 		parsed, perr := url.Parse(directRel)
 		if perr == nil {
 			resolved := target.ResolveReference(parsed)
-			if resolved.Scheme == "http" || resolved.Scheme == "https" {
+			if keepAliveURLAllowed(ctx, target, resolved) == nil {
 				return playSessionID, mediaSourceID, resolved, nil
 			}
 		}
@@ -1978,6 +1990,51 @@ func (m *siteKeepAliveManager) fetchKeepAlivePlaybackInfo(
 	return playSessionID, mediaSourceID, &u, nil
 }
 
+var keepAliveStreamReadIdleTimeout = 45 * time.Second
+
+func keepAliveHostIsPrivate(ctx context.Context, host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return !dynamicIPIsPublic(addr.Unmap())
+	}
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return true
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
+	if err != nil || len(addrs) == 0 {
+		return false
+	}
+	for _, addr := range addrs {
+		if !dynamicIPIsPublic(addr.Unmap()) {
+			return true
+		}
+	}
+	return false
+}
+
+func keepAliveURLAllowed(ctx context.Context, origin, candidate *url.URL) error {
+	if candidate == nil || (candidate.Scheme != "http" && candidate.Scheme != "https") || candidate.Host == "" {
+		return errors.New("无效的视频流地址")
+	}
+	if origin == nil || sameRedirectAuthority(origin, candidate) {
+		return nil
+	}
+	if origin.Scheme == "https" && candidate.Scheme != "https" {
+		return errors.New("拒绝跨站 HTTPS 降级为 HTTP")
+	}
+	// If the configured Emby origin itself is public, block cross-host pivots
+	// into loopback, RFC1918, or link-local/cloud metadata addresses.
+	if !keepAliveHostIsPrivate(ctx, origin.Hostname()) && keepAliveHostIsPrivate(ctx, candidate.Hostname()) {
+		return errors.New("拒绝跳转到内网或本地地址")
+	}
+	return nil
+}
+
 func (m *siteKeepAliveManager) openKeepAliveStream(
 	ctx context.Context,
 	client *http.Client,
@@ -1993,10 +2050,10 @@ func (m *siteKeepAliveManager) openKeepAliveStream(
 	}
 	cur := initialURL
 	for hop := 0; hop <= keepAliveMaxRedirects; hop++ {
-		if cur == nil || (cur.Scheme != "http" && cur.Scheme != "https") || cur.Host == "" {
-			return nil, errors.New("无效的视频流地址")
+		if err := keepAliveURLAllowed(ctx, bundle.target, cur); err != nil {
+			return nil, err
 		}
-		// #nosec G704 -- stream URL originates from the configured Emby site and redirect hops strip Emby auth headers on cross-host hops.
+		// #nosec G704 -- stream URL originates from the configured Emby site and redirect hops validate cross-host targets and strip Emby auth headers.
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur.String(), nil)
 		if err != nil {
 			return nil, err
@@ -2020,7 +2077,7 @@ func (m *siteKeepAliveManager) openKeepAliveStream(
 			bundle.headers.apply(req.Header, cur)
 		}
 
-		// #nosec G704 -- initialURL is from the configured site upstream and redirect hops strip Emby auth headers on cross-host hops.
+		// #nosec G704 -- initialURL is from the configured site upstream and redirect hops validate cross-host targets and strip Emby auth headers.
 		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err
@@ -2036,7 +2093,11 @@ func (m *siteKeepAliveManager) openKeepAliveStream(
 			if perr != nil {
 				return nil, fmt.Errorf("视频流重定向地址无效: %w", perr)
 			}
-			cur = cur.ResolveReference(parsedLoc)
+			next := cur.ResolveReference(parsedLoc)
+			if cur.Scheme == "https" && next.Scheme != "https" && !sameRedirectAuthority(bundle.target, next) {
+				return nil, errors.New("拒绝视频流重定向 HTTPS 降级为 HTTP")
+			}
+			cur = next
 			continue
 		}
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {

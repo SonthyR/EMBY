@@ -1,4 +1,5 @@
-import { decryptSecret, encryptSecret, randomHex } from './crypto.ts'
+import { requireJwtSecret } from './auth.ts'
+import { decryptSecret, encryptSecret, randomHex, sha256Hex, timingSafeEqualString } from './crypto.ts'
 import { edgeNodeOnlineWindowSec, pushEdgeCtrl } from './edges.ts'
 import { appVersion, formatBytes, formatRate, isIsoOnline, jsonErr, jsonOK, readJsonBody, requestOrigin } from './http.ts'
 import { buildSiteKeepAliveStatus, dispatchKeepAliveToEdge } from './keepalive.ts'
@@ -36,6 +37,13 @@ const TG_COMMANDS = [
   { command: 'help', description: '命令帮助' },
   { command: 'id', description: '查看我的 Telegram ID' },
 ]
+
+export async function effectiveTelegramWebhookSecret(env: Env): Promise<string> {
+  const explicit = (env.TG_WEBHOOK_SECRET || '').trim()
+  if (explicit) return explicit
+  const derived = await sha256Hex(`yundu-tg-webhook:${requireJwtSecret(env)}`)
+  return derived.slice(0, 48)
+}
 
 async function tgApi(token: string, method: string, payload: Record<string, unknown>): Promise<boolean> {
   if (!token) return false
@@ -190,11 +198,12 @@ export async function handleTelegramSettings(req: WorkerRequest, env: Env): Prom
 
   // Auto-sync Webhook & command menu when bot is enabled!
   if (botEnabled === 1 && token && publicUrl) {
+    const webhookSecret = await effectiveTelegramWebhookSecret(env)
     const webhookPayload: Record<string, unknown> = {
       url: `${publicUrl}/api/telegram/webhook`,
       allowed_updates: ['message', 'callback_query'],
+      secret_token: webhookSecret,
     }
-    if (env.TG_WEBHOOK_SECRET) webhookPayload.secret_token = env.TG_WEBHOOK_SECRET
     await tgApi(token, 'setWebhook', webhookPayload).catch(() => {})
     await tgApi(token, 'setMyCommands', { commands: TG_COMMANDS }).catch(() => {})
   }
@@ -229,9 +238,10 @@ async function buildDailyReportText(env: Env): Promise<string> {
 // POST /api/telegram/webhook — Zero-polling interactive bot control center!
 export async function handleTelegramWebhook(req: WorkerRequest, env: Env): Promise<Response> {
   if (req.method !== 'POST') return jsonErr(405, 'method not allowed')
-  if (env.TG_WEBHOOK_SECRET) {
-    const provided = req.headers.get('X-Telegram-Bot-Api-Secret-Token') || ''
-    if (provided !== env.TG_WEBHOOK_SECRET) return jsonErr(403, 'invalid webhook secret')
+  const expectedSecret = await effectiveTelegramWebhookSecret(env)
+  const provided = (req.headers.get('X-Telegram-Bot-Api-Secret-Token') || '').trim()
+  if (!provided || !timingSafeEqualString(provided, expectedSecret)) {
+    return jsonErr(403, 'invalid webhook secret')
   }
 
   const cfg = await loadTgSettings(env)

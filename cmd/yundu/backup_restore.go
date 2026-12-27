@@ -647,7 +647,7 @@ func backupHasTelegramToken(database []byte) (bool, error) {
 		return false, err
 	}
 	defer db.Close()
-	var telegramCiphertext, acmeCiphertext string
+	var telegramCiphertext, acmeCiphertext, edgeCFCiphertext string
 	if exists, err := backupSQLiteColumnExists(db, "telegram_report_settings", "bot_token_ciphertext"); err != nil {
 		return false, err
 	} else if exists {
@@ -662,7 +662,14 @@ func backupHasTelegramToken(database []byte) (bool, error) {
 			return false, err
 		}
 	}
-	return telegramCiphertext != "" || acmeCiphertext != "", nil
+	if exists, err := backupSQLiteColumnExists(db, "edge_tls_settings", "cf_token_ciphertext"); err != nil {
+		return false, err
+	} else if exists {
+		if err := db.QueryRow("SELECT cf_token_ciphertext FROM edge_tls_settings WHERE id=1").Scan(&edgeCFCiphertext); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+	return telegramCiphertext != "" || acmeCiphertext != "" || edgeCFCiphertext != "", nil
 }
 
 func validateEphemeralRestoreCredentials(hasStoredCredentials bool, preservedPanelSettings *backupPanelSettings) error {

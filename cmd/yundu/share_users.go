@@ -327,14 +327,14 @@ type shareUserRuntime struct {
 	playbackTitleSlots chan struct{}
 	watchTracker       *watchHistoryTracker
 	drainTimer    *time.Timer
+	failuresMu          sync.Mutex
 	failures            map[string]*shareLoginFailure
 	revoking            map[int64]bool
 	inflightLoginTokens map[string]int
 	flushMu             sync.Mutex
 
-	handoffMu       sync.Mutex
-	handoffLocks    map[string]*sync.Mutex
-	loginTokenLocks map[string]*sync.Mutex
+	handoffLocks    [256]sync.Mutex
+	loginTokenLocks [256]sync.Mutex
 
 	capMu        sync.Mutex
 	capabilities map[string]shareCapabilityOwner
@@ -359,8 +359,6 @@ func newShareUserRuntime(db *DB, pm *ProxyManager) *shareUserRuntime {
 		failures:            make(map[string]*shareLoginFailure),
 		revoking:            make(map[int64]bool),
 		inflightLoginTokens: make(map[string]int),
-		handoffLocks:        make(map[string]*sync.Mutex),
-		loginTokenLocks:     make(map[string]*sync.Mutex),
 	}
 	if db != nil {
 		_ = db.syncAllSitesShareUsers()
@@ -1632,9 +1630,20 @@ func (rt *shareUserRuntime) intercept(w http.ResponseWriter, r *http.Request, si
 	return r, nil, nil, "", noop, false
 }
 
+const shareLoginFailuresHardCap = 10000
+
+func shareLockStripe(key string) int {
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return int((h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24)) & 0xff)
+}
+
 func (rt *shareUserRuntime) loginBlocked(key string, now time.Time) bool {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	rt.failuresMu.Lock()
+	defer rt.failuresMu.Unlock()
 	failure := rt.failures[key]
 	if failure == nil {
 		return false
@@ -1647,12 +1656,28 @@ func (rt *shareUserRuntime) loginBlocked(key string, now time.Time) bool {
 }
 
 func (rt *shareUserRuntime) recordLoginFailure(key string, now time.Time) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if len(rt.failures) > 10000 {
+	rt.failuresMu.Lock()
+	defer rt.failuresMu.Unlock()
+	if rt.failures == nil {
+		rt.failures = make(map[string]*shareLoginFailure)
+	}
+	if len(rt.failures) >= shareLoginFailuresHardCap {
 		for k, v := range rt.failures {
 			if now.Sub(v.first) > shareLoginFailureWindow {
 				delete(rt.failures, k)
+			}
+		}
+		if _, exists := rt.failures[key]; !exists && len(rt.failures) >= shareLoginFailuresHardCap {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range rt.failures {
+				if oldestKey == "" || v.first.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.first
+				}
+			}
+			if oldestKey != "" {
+				delete(rt.failures, oldestKey)
 			}
 		}
 	}
@@ -1665,9 +1690,9 @@ func (rt *shareUserRuntime) recordLoginFailure(key string, now time.Time) {
 }
 
 func (rt *shareUserRuntime) clearLoginFailures(key string) {
-	rt.mu.Lock()
+	rt.failuresMu.Lock()
 	delete(rt.failures, key)
-	rt.mu.Unlock()
+	rt.failuresMu.Unlock()
 }
 
 func (rt *shareUserRuntime) interceptLogin(w http.ResponseWriter, r *http.Request, site Site, clientIP string) (*http.Request, *shareLoginPending, *shareUserState, bool) {
@@ -2030,20 +2055,7 @@ func (c *shareLoginCapture) Write(b []byte) (int, error) {
 func (c *shareLoginCapture) Flush() {}
 
 func (rt *shareUserRuntime) loginTokenLock(hash string) *sync.Mutex {
-	rt.handoffMu.Lock()
-	defer rt.handoffMu.Unlock()
-	if rt.loginTokenLocks == nil {
-		rt.loginTokenLocks = make(map[string]*sync.Mutex)
-	}
-	if mu, ok := rt.loginTokenLocks[hash]; ok {
-		return mu
-	}
-	if len(rt.loginTokenLocks) > 4096 {
-		rt.loginTokenLocks = make(map[string]*sync.Mutex)
-	}
-	mu := &sync.Mutex{}
-	rt.loginTokenLocks[hash] = mu
-	return mu
+	return &rt.loginTokenLocks[shareLockStripe(hash)]
 }
 
 func (rt *shareUserRuntime) beginInflightLoginToken(token string) func() {
@@ -2775,9 +2787,6 @@ func (rt *shareUserRuntime) revokeSessionLocked(tokenHash string) (shareStoredSe
 		rt.revoked[tokenHash] = session.SiteID
 	}
 	rt.mu.Unlock()
-	rt.handoffMu.Lock()
-	delete(rt.handoffLocks, tokenHash)
-	rt.handoffMu.Unlock()
 	return session, nil
 }
 

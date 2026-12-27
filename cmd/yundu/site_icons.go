@@ -26,6 +26,8 @@ import (
 
 const (
 	siteIconMaxBytes          = 512 << 10 // 512 KiB
+	siteIconMaxDimension      = 2048
+	siteIconMaxPixels         = 4_194_304
 	siteIconFetchTimeout      = 12 * time.Second
 	siteIconAutoSourcePublic  = "public_brand"
 	siteIconAutoSourceConfirm = "admin_confirmed"
@@ -52,6 +54,12 @@ func detectSiteIconContentType(data []byte) (string, bool) {
 	ct := http.DetectContentType(data)
 	switch ct {
 	case "image/png", "image/jpeg", "image/gif":
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+			cfg.Width > siteIconMaxDimension || cfg.Height > siteIconMaxDimension ||
+			int64(cfg.Width)*int64(cfg.Height) > siteIconMaxPixels {
+			return "", false
+		}
 		return ct, true
 	default:
 		return "", false
@@ -801,10 +809,8 @@ func compositeInPlayerSwitchCardWithIcon(
 		return renderInPlayerSwitchPNG(kind, active, siteID, landscape), "image/png"
 	}
 	cacheKey := fmt.Sprintf("icon:%s:%t:%d:%t:%s", kind, active, siteID%6, landscape, icon.Hash)
-	if cached, ok := inPlayerSwitchPNGCache.Load(cacheKey); ok {
-		if data, ok := cached.([]byte); ok {
-			return data, "image/png"
-		}
+	if data, ok := loadInPlayerSwitchPNG(cacheKey); ok {
+		return data, "image/png"
 	}
 
 	srcImg, _, err := image.Decode(bytes.NewReader(icon.Data))
@@ -984,7 +990,7 @@ func compositeInPlayerSwitchCardWithIcon(
 		return icon.Data, icon.ContentType
 	}
 	out := buf.Bytes()
-	inPlayerSwitchPNGCache.Store(cacheKey, out)
+	storeInPlayerSwitchPNG(cacheKey, out)
 	return out, "image/png"
 }
 

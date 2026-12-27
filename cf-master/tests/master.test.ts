@@ -37,9 +37,9 @@ async function reqJson(
 
 test('Cloudflare native ASN ISP classification', () => {
   const mk = (asn: number, country = 'CN') => Object.assign(new Request('https://master.example.com'), { cf: { asn, country } }) as WorkerRequest
-  assert.equal(classifyRequestISP(mk(4134)).group, 'telecom')
-  assert.equal(classifyRequestISP(mk(4837)).group, 'unicom')
-  assert.equal(classifyRequestISP(mk(9808)).group, 'mobile')
+  assert.equal(classifyRequestISP(mk(4134)).group, 'ct')
+  assert.equal(classifyRequestISP(mk(4837)).group, 'cu')
+  assert.equal(classifyRequestISP(mk(9808)).group, 'cm')
   assert.equal(classifyRequestISP(mk(13335, 'US')).nonMainland, true)
 })
 
@@ -212,7 +212,7 @@ test('End-to-end CF Master: auto-init D1, forced edge_full, 307 offload, low-fre
     )
     assert.equal(repRes.status, 200)
 
-    // Configure Telegram Webhook & test /start command
+    // Configure Telegram Webhook & test /start command (auto-derived secret enforced!)
     const tgCfg = await reqJson(
       env,
       'POST',
@@ -221,11 +221,23 @@ test('End-to-end CF Master: auto-init D1, forced edge_full, 307 offload, low-fre
       authHdr,
     )
     assert.equal(tgCfg.status, 200)
-    assert.ok(calls.some(c => c.url.includes('/setWebhook')))
+    const setWebhookCall = calls.find(c => c.url.includes('/setWebhook'))
+    assert.ok(setWebhookCall, 'expected setWebhook call')
+    const webhookSecret = String((JSON.parse(setWebhookCall!.body) as { secret_token?: string }).secret_token || '')
+    assert.ok(webhookSecret.length >= 32, 'expected derived webhook secret_token in setWebhook')
 
-    const hook = await reqJson(env, 'POST', '/api/telegram/webhook', {
+    const hookUnauthorized = await reqJson(env, 'POST', '/api/telegram/webhook', {
       message: { message_id: 1, from: { id: 101 }, chat: { id: 101, type: 'private' }, text: '/start' },
     })
+    assert.equal(hookUnauthorized.status, 403)
+
+    const hook = await reqJson(
+      env,
+      'POST',
+      '/api/telegram/webhook',
+      { message: { message_id: 1, from: { id: 101 }, chat: { id: 101, type: 'private' }, text: '/start' } },
+      { 'X-Telegram-Bot-Api-Secret-Token': webhookSecret },
+    )
     assert.equal(hook.status, 200)
     const sentMsg = calls.find(c => c.url.includes('/sendMessage') && c.body.includes('云渡 CF 主控面板'))
     assert.ok(sentMsg, 'expected Telegram /start dashboard response')
@@ -372,6 +384,184 @@ test('CF Master client branding: API, share vs all scope, icon intercept & 115 d
     const playResp = await handleRequest(new Request('https://master.example.com/alice/emby/Videos/99/stream.mkv') as WorkerRequest, env)
     assert.equal(playResp.status, 307)
     assert.ok(playResp.headers.get('Location')?.startsWith('https://jp.edge.example:18443/_yundu/p/'))
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('v1.13.2 CF Master audit hardening: migration, SSRF, opaque share token, kicked 401, danmaku IDOR, ISP routes & analytics', async () => {
+  const db = createMockD1()
+  // Simulate a pre-v1.13 D1 database missing share_users.isolate_watch_history.
+  await db.exec(`CREATE TABLE share_users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    password_ciphertext TEXT NOT NULL DEFAULT '',
+    route_prefix TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    all_sites INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL DEFAULT '',
+    traffic_quota INTEGER NOT NULL DEFAULT 0,
+    traffic_used INTEGER NOT NULL DEFAULT 0,
+    max_devices INTEGER NOT NULL DEFAULT 0,
+    max_concurrent_streams INTEGER NOT NULL DEFAULT 0,
+    speed_limit INTEGER NOT NULL DEFAULT 0,
+    traffic_reset_day INTEGER NOT NULL DEFAULT 0,
+    portal_token TEXT NOT NULL DEFAULT '',
+    danmaku_token TEXT NOT NULL DEFAULT '',
+    last_watched_at_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  )`)
+  const env: Env = {
+    DB: db,
+    JWT_SECRET: 'test-cf-master-jwt-secret-123456',
+    PUBLIC_URL: 'https://master.example.com',
+  }
+
+  // Malformed cookie must not crash parseCookies / auth check.
+  const badCookieRes = await reqJson(env, 'GET', '/api/auth/check', undefined, { Cookie: 'broken=%E0%A4%A; meridian_token=bad' })
+  assert.equal(badCookieRes.status, 200)
+
+  const setup = await reqJson(env, 'POST', '/api/auth/setup', { username: 'admin', password: 'password123' })
+  const adminCookie = (setup.resp.headers.get('Set-Cookie') || '').split(';')[0]
+  const authHdr = { Cookie: adminCookie }
+
+  const edgeRes = await reqJson(env, 'POST', '/api/edge-nodes', { name: 'Edge-A', public_host: 'edge-a.example', public_port: 19090, tls_mode: 'http' }, authHdr)
+  const edgeId = Number(edgeRes.data.id)
+  const edgeToken = String(edgeRes.data.install_command || '').match(/--token\s+([a-f0-9]+)/)?.[1] || ''
+  await reqJson(
+    env,
+    'POST',
+    '/api/agent/heartbeat',
+    { version: 'v1.13.2', active_streams: 0 },
+    { Authorization: `Bearer ${edgeToken}`, 'X-Yundu-Node-ID': String(edgeId) },
+  )
+
+  const siteRes = await reqJson(
+    env,
+    'POST',
+    '/api/sites',
+    {
+      name: 'SubPathEmby',
+      target_url: 'https://origin.example.com/emby',
+      path_prefix: '/sub',
+      edge_pinned_node_id: edgeId,
+      accounts: [{ account_name: 'Primary', username: 'orig', password: 'pw' }],
+    },
+    authHdr,
+  )
+  assert.equal(siteRes.status, 201)
+  assert.equal(siteRes.data.account_count, 1)
+  const siteId = Number(siteRes.data.id)
+
+  // Dashboard analytics includes full UI summary fields (no undefined offload_percent!)
+  const analytics = await reqJson(env, 'GET', '/api/dashboard-analytics', undefined, authHdr)
+  assert.equal(analytics.status, 200)
+  const summary = analytics.data.summary as Record<string, unknown>
+  assert.equal(typeof summary.offload_percent, 'number')
+  assert.equal(typeof summary.master_traffic, 'number')
+  assert.equal(typeof summary.edge_traffic, 'number')
+  assert.equal(typeof summary.active_edge_nodes, 'number')
+
+  // ISP routes & ip2region compatibility
+  const ip2 = await reqJson(env, 'GET', '/api/ip2region', undefined, authHdr)
+  assert.equal(ip2.status, 200)
+  const ispGet = await reqJson(env, 'GET', '/api/isp-routes', undefined, authHdr)
+  assert.equal(ispGet.status, 200)
+  assert.ok(Array.isArray(ispGet.data.groups))
+  const ispPut = await reqJson(env, 'PUT', '/api/isp-routes', { group: 'ct', strategy: 'balance' }, authHdr)
+  assert.equal(ispPut.status, 200)
+  assert.equal((ispPut.data.groups as Array<{ group: string; strategy: string }>).find(g => g.group === 'ct')?.strategy, 'balance')
+
+  // Create danmaku source and share user (auto-generated password + isolate_watch_history works after migration!)
+  const dmRes = await reqJson(env, 'POST', '/api/danmaku-sources', { name: 'DM1', upstream_url: 'https://dm.example.com/api', egress_node_id: edgeId }, authHdr)
+  assert.equal(dmRes.status, 201)
+  const dmId = Number(dmRes.data.id)
+
+  const userRes = await reqJson(
+    env,
+    'POST',
+    '/api/share-users',
+    { username: 'bob', password: '', route_prefix: '/bob', isolate_watch_history: true, sites: [{ site_id: siteId, site_account_id: 0 }] },
+    authHdr,
+  )
+  assert.equal(userRes.status, 201)
+  const bobId = Number(userRes.data.id)
+  const bobPass = String(userRes.data.password || '')
+  assert.ok(bobPass.length >= 8)
+
+  // /api/me/login + /api/me/history works (no ReferenceError: action is not defined)
+  const meLogin = await reqJson(env, 'POST', '/api/me/login', { username: 'bob', password: bobPass })
+  assert.equal(meLogin.status, 200)
+  const bobCookie = (meLogin.resp.headers.get('Set-Cookie') || '').split(';')[0]
+  const meHist = await reqJson(env, 'GET', '/api/me/history', undefined, { Cookie: bobCookie })
+  assert.equal(meHist.status, 200)
+  assert.equal(meHist.data.isolate_watch_history, true)
+
+  // Danmaku IDOR block: bob is NOT assigned dmId -> 403!
+  const bobRow = await env.DB.prepare('SELECT danmaku_token FROM share_users WHERE id=?').bind(bobId).first<{ danmaku_token: string }>()
+  const dmBlocked = await handleRequest(new Request(`https://master.example.com/dm/${dmId}/${bobRow!.danmaku_token}/v1`) as WorkerRequest, env)
+  assert.equal(dmBlocked.status, 403)
+
+  // Protocol-relative //evil.com SSRF must be rejected with 400!
+  const ssrfResp = await handleRequest(new Request('https://master.example.com/sub//evil.com/leak') as WorkerRequest, env)
+  assert.equal(ssrfResp.status, 400)
+
+  // Share login mints opaque proxy token; kicked session fails closed with 401!
+  const origFetch = globalThis.fetch
+  let lastEgressTicketTarget = ''
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (u.includes('/_yundu/egress')) {
+      const h = new Headers(init?.headers || {})
+      const sealed = h.get(EDGE_EGRESS_TICKET_HEADER) || ''
+      const { openEdgeEgressTicket } = await import('../src/crypto.ts')
+      const opened = await openEdgeEgressTicket(edgeToken, sealed)
+      lastEgressTicketTarget = opened.t
+      return new Response(JSON.stringify({ AccessToken: 'real-upstream-secret', User: { Id: 'u-orig' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', [EDGE_EGRESS_MARKER_HEADER]: '1' },
+      })
+    }
+    if (u.includes('/_yundu/ctrl')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    throw new Error(`unexpected fetch: ${u}`)
+  }) as typeof fetch
+
+  try {
+    const loginResp = await handleRequest(
+      new Request('https://master.example.com/bob/Users/AuthenticateByName', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ Username: 'bob', Pw: bobPass }),
+      }) as WorkerRequest,
+      env,
+    )
+    assert.equal(loginResp.status, 200)
+    assert.ok(lastEgressTicketTarget.startsWith('https://origin.example.com/emby/Users/AuthenticateByName'), `base path dropped: ${lastEgressTicketTarget}`)
+    const loginJson = (await loginResp.json()) as { AccessToken: string }
+    assert.notEqual(loginJson.AccessToken, 'real-upstream-secret', 'upstream AccessToken leaked to share user')
+
+    // Valid proxy token works
+    const authed = await handleRequest(
+      new Request('https://master.example.com/bob/Users/u-orig/Views', { headers: { 'X-Emby-Token': loginJson.AccessToken } }) as WorkerRequest,
+      env,
+    )
+    assert.equal(authed.status, 200)
+
+    // Kick bob -> subsequent requests with the old token fail closed with 401
+    const kickRes = await reqJson(env, 'POST', `/api/share-users/${bobId}/kick`, {}, authHdr)
+    assert.equal(kickRes.status, 200)
+    const afterKick = await handleRequest(
+      new Request('https://master.example.com/bob/Users/u-orig/Views', { headers: { 'X-Emby-Token': loginJson.AccessToken } }) as WorkerRequest,
+      env,
+    )
+    assert.equal(afterKick.status, 401)
   } finally {
     globalThis.fetch = origFetch
   }

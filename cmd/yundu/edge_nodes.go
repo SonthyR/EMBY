@@ -2182,13 +2182,16 @@ func (a *App) handleEdgeNodes(w http.ResponseWriter, r *http.Request) {
 			a.jsonErr(w, http.StatusInternalServerError, "从机列表读取失败")
 			return
 		}
-		defer rows.Close()
-		result := make([]EdgeNode, 0)
+		var ids []int64
 		for rows.Next() {
 			var id int64
-			if err := rows.Scan(&id); err != nil {
-				continue
+			if err := rows.Scan(&id); err == nil {
+				ids = append(ids, id)
 			}
+		}
+		_ = rows.Close()
+		result := make([]EdgeNode, 0, len(ids))
+		for _, id := range ids {
 			if view, ok := a.buildEdgeNodeView(id, origin, true); ok {
 				result = append(result, view)
 			}

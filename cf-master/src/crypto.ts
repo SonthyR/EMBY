@@ -58,6 +58,10 @@ export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0
 }
 
+export function timingSafeEqualString(a: string, b: string): boolean {
+  return timingSafeEqual(encoder.encode(a), encoder.encode(b))
+}
+
 // ---------------------------------------------------------------------------
 // Password hashing (PBKDF2-HMAC-SHA256, 100k iterations)
 

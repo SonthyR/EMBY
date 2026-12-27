@@ -39,51 +39,78 @@ func shareSessionFingerprint(passwordHash string) string {
 }
 
 func signShareSession(userID int64, passwordHash string, issued time.Time) string {
-	payload := strconv.FormatInt(userID, 10) + "." + strconv.FormatInt(issued.Unix(), 10) + "." + shareSessionFingerprint(passwordHash)
+	gen := sessionGeneration.Load()
+	if gen == 0 {
+		gen = 1
+	}
+	payload := strconv.FormatInt(userID, 10) + "." + strconv.FormatInt(issued.Unix(), 10) + "." + strconv.FormatUint(gen, 10) + "." + shareSessionFingerprint(passwordHash)
 	mac := hmac.New(sha256.New, shareSessionKey())
 	mac.Write([]byte(payload))
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func (a *App) shareSessionUser(r *http.Request) (*storedShareUser, error) {
-	cookie, err := r.Cookie(shareSessionCookie)
-	if err != nil || cookie.Value == "" || len(cookie.Value) > 512 {
+	if r == nil {
 		return nil, errors.New("no share session")
 	}
-	encoded, signature, ok := strings.Cut(cookie.Value, ".")
-	if !ok {
-		return nil, errors.New("malformed share session")
+	expectedGen := sessionGeneration.Load()
+	if expectedGen == 0 {
+		expectedGen = 1
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil {
-		return nil, err
+	lastErr := errors.New("no share session")
+	for _, cookie := range r.Cookies() {
+		if cookie.Name != shareSessionCookie || cookie.Value == "" || len(cookie.Value) > 512 {
+			continue
+		}
+		encoded, signature, ok := strings.Cut(cookie.Value, ".")
+		if !ok {
+			lastErr = errors.New("malformed share session")
+			continue
+		}
+		payload, err := base64.RawURLEncoding.DecodeString(encoded)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		gotSig, err := base64.RawURLEncoding.DecodeString(signature)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		mac := hmac.New(sha256.New, shareSessionKey())
+		mac.Write(payload)
+		if !hmac.Equal(gotSig, mac.Sum(nil)) {
+			lastErr = errors.New("bad share session signature")
+			continue
+		}
+		parts := strings.Split(string(payload), ".")
+		if len(parts) != 4 {
+			lastErr = errors.New("malformed share session")
+			continue
+		}
+		userID, err1 := strconv.ParseInt(parts[0], 10, 64)
+		issued, err2 := strconv.ParseInt(parts[1], 10, 64)
+		gen, err3 := strconv.ParseUint(parts[2], 10, 64)
+		if err1 != nil || err2 != nil || err3 != nil || time.Since(time.Unix(issued, 0)) > shareSessionDuration {
+			lastErr = errors.New("expired share session")
+			continue
+		}
+		if gen == 0 || gen != expectedGen {
+			lastErr = errors.New("share session epoch invalidated")
+			continue
+		}
+		var hash string
+		if err := a.db.db.QueryRow(`SELECT password_hash FROM share_users WHERE id=?`, userID).Scan(&hash); err != nil {
+			lastErr = err
+			continue
+		}
+		if !hmac.Equal([]byte(parts[3]), []byte(shareSessionFingerprint(hash))) {
+			lastErr = errors.New("share session revoked")
+			continue
+		}
+		return a.db.getShareUser(userID)
 	}
-	gotSig, err := base64.RawURLEncoding.DecodeString(signature)
-	if err != nil {
-		return nil, err
-	}
-	mac := hmac.New(sha256.New, shareSessionKey())
-	mac.Write(payload)
-	if !hmac.Equal(gotSig, mac.Sum(nil)) {
-		return nil, errors.New("bad share session signature")
-	}
-	parts := strings.Split(string(payload), ".")
-	if len(parts) != 3 {
-		return nil, errors.New("malformed share session")
-	}
-	userID, err1 := strconv.ParseInt(parts[0], 10, 64)
-	issued, err2 := strconv.ParseInt(parts[1], 10, 64)
-	if err1 != nil || err2 != nil || time.Since(time.Unix(issued, 0)) > shareSessionDuration {
-		return nil, errors.New("expired share session")
-	}
-	var hash string
-	if err := a.db.db.QueryRow(`SELECT password_hash FROM share_users WHERE id=?`, userID).Scan(&hash); err != nil {
-		return nil, err
-	}
-	if !hmac.Equal([]byte(parts[2]), []byte(shareSessionFingerprint(hash))) {
-		return nil, errors.New("share session revoked")
-	}
-	return a.db.getShareUser(userID)
+	return nil, lastErr
 }
 
 func (a *App) setShareSessionCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
@@ -115,6 +142,12 @@ func (a *App) handleShareSelfLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	username := strings.TrimSpace(req.Username)
+	client := "share|" + requestClientKey(r, a.trustedProxies)
+	now := time.Now()
+	if allowed, retryAfter := a.limiter().allow(client, now); !allowed {
+		a.authRateLimitErr(w, "登录失败次数过多，请稍后再试", retryAfter)
+		return
+	}
 	var id int64
 	var hash string
 	err := a.db.db.QueryRow(`SELECT id, password_hash FROM share_users WHERE username=? COLLATE NOCASE`, username).Scan(&id, &hash)
@@ -125,12 +158,6 @@ func (a *App) handleShareSelfLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		a.jsonErr(w, http.StatusInternalServerError, "登录暂时不可用")
-		return
-	}
-	client := "share|" + requestClientKey(r, a.trustedProxies)
-	now := time.Now()
-	if allowed, retryAfter := a.limiter().allow(client, now); !allowed {
-		a.authRateLimitErr(w, "登录失败次数过多，请稍后再试", retryAfter)
 		return
 	}
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {

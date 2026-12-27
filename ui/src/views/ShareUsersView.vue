@@ -50,7 +50,7 @@ async function load(silent = false) {
       sitesApi.list(),
       danmakuApi.list().catch(() => [] as DanmakuSource[]),
     ])
-    if (gen !== listLoadGen) return
+    if (gen !== listLoadGen || (silent && (pointerSort.isDragging.value || savingOrder.value))) return
     users.value = list
     sites.value = siteList
     danmakuSources.value = dmList
@@ -131,6 +131,7 @@ function startUserSort(event: PointerEvent, user: ShareUser) {
   const itemEl = (event.currentTarget as HTMLElement | null)?.closest<HTMLElement>('[data-share-sort-id]')
   const containerEl = itemEl?.closest<HTMLElement>('.table')
   if (!itemEl || !containerEl) return
+  listLoadGen++
 
   pointerSort.start<ShareUser>({
     event,

@@ -49,11 +49,15 @@ async function kickLiveSession(item: LiveShareSession) {
     kickingSessionId.value = ''
   }
 }
+let trendReqGen = 0
 const loadTrend = async () => {
+  const gen = ++trendReqGen
   try {
-    trend.value = await dashboardApi.trends(siteId.value, range.value)
+    const res = await dashboardApi.trends(siteId.value, range.value)
+    if (gen !== trendReqGen) return
+    trend.value = res
   } catch {
-    trend.value = null
+    if (gen === trendReqGen) trend.value = null
   }
 }
 async function loadSide() {
@@ -69,12 +73,12 @@ onMounted(() => {
   loadTrend()
   loadSide()
   fast = setInterval(() => {
-    if (document.visibilityState !== 'visible') return
+    if (document.visibilityState !== 'visible' || dashTab.value !== 'overview') return
     loadSnapshot()
     if (range.value === 'realtime' || range.value === 'hour') loadTrend()
   }, 5000)
   slow = setInterval(() => {
-    if (document.visibilityState !== 'visible') return
+    if (document.visibilityState !== 'visible' || dashTab.value !== 'overview') return
     loadSide()
     if (range.value !== 'realtime') loadTrend()
   }, 60000)
@@ -84,6 +88,12 @@ onBeforeUnmount(() => {
   clearInterval(slow)
 })
 watch([range, siteId], loadTrend)
+watch(dashTab, tab => {
+  if (tab === 'overview') {
+    loadSnapshot()
+    loadTrend()
+  }
+})
 
 const rate = (bps: number) => formatBytes(bps) + '/s'
 function playbackTime(seconds: number): string {

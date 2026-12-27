@@ -371,17 +371,7 @@ func newShareLoginFunc(
 }
 
 func (rt *shareUserRuntime) sessionHandoffLock(tokenHash string) *sync.Mutex {
-	rt.handoffMu.Lock()
-	defer rt.handoffMu.Unlock()
-	if rt.handoffLocks == nil {
-		rt.handoffLocks = make(map[string]*sync.Mutex)
-	}
-	lock := rt.handoffLocks[tokenHash]
-	if lock == nil {
-		lock = &sync.Mutex{}
-		rt.handoffLocks[tokenHash] = lock
-	}
-	return lock
+	return &rt.handoffLocks[shareLockStripe(tokenHash)]
 }
 
 func (rt *shareUserRuntime) handoffCredentials(siteID, accountID int64) (shareUpstreamCandidate, bool) {
@@ -496,9 +486,6 @@ func (rt *shareUserRuntime) dropLocalSession(tokenHash string, expected shareSes
 	delete(rt.activity, tokenHash)
 	delete(rt.dirtyClientIP, tokenHash)
 	rt.mu.Unlock()
-	rt.handoffMu.Lock()
-	delete(rt.handoffLocks, tokenHash)
-	rt.handoffMu.Unlock()
 }
 
 // maybeHandoffEdgeFull performs a seamless, single-IP-safe session handoff for

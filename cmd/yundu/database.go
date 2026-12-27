@@ -22,6 +22,9 @@ type DB struct {
 	dynamicObservationClosed    atomic.Bool
 	droppedDynamicObservations  atomic.Uint64
 	droppedRequestLogs          atomic.Uint64
+	requestLogPruneMu           sync.Mutex
+	requestLogRowsSincePrune    int
+	requestLogLastPruneAt       time.Time
 	systemSettings              atomic.Pointer[SystemSettings]
 	siteIconCache               sync.Map
 	siteIconFetchInflight       sync.Map

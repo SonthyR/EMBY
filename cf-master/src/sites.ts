@@ -111,8 +111,28 @@ export async function handleSites(req: WorkerRequest, env: Env): Promise<Respons
       )
       .run()
     const id = Number(res.meta?.last_row_id || 0)
+    let accountCount = 0
+    if (Array.isArray(body.accounts) && body.accounts.length > 0) {
+      const accStmts = []
+      for (const rawAcc of body.accounts as Array<Record<string, unknown>>) {
+        const username = String(rawAcc.username || rawAcc.account_name || '').trim()
+        const accountName = String(rawAcc.account_name || username).trim()
+        if (!username) continue
+        const pwCipher = rawAcc.password ? await encryptSecret(String(rawAcc.password), env.JWT_SECRET) : ''
+        const secCipher = rawAcc.security_password ? await encryptSecret(String(rawAcc.security_password), env.JWT_SECRET) : ''
+        const expiresAt = String(rawAcc.expires_at || '').trim()
+        const note = String(rawAcc.note || '').trim()
+        accStmts.push(
+          env.DB.prepare(
+            'INSERT INTO site_accounts(site_id, account_name, username, password_ciphertext, security_password_ciphertext, expires_at, note) VALUES(?, ?, ?, ?, ?, ?, ?)',
+          ).bind(id, accountName, username, pwCipher, secCipher, expiresAt, note),
+        )
+        accountCount++
+      }
+      if (accStmts.length > 0) await env.DB.batch(accStmts)
+    }
     const created = (await env.DB.prepare('SELECT * FROM sites WHERE id=?').bind(id).first<SiteRow>())!
-    return jsonOK(formatSiteView(created, 0), 201)
+    return jsonOK(formatSiteView(created, accountCount), 201)
   }
   return jsonErr(405, 'method not allowed')
 }
@@ -154,9 +174,19 @@ export async function handleSiteByID(req: WorkerRequest, env: Env, id: number, t
       return jsonErr(400, 'CF 主控禁止站点直连主控回源，必须使用同源单 IP 从机出口（edge_full）')
     }
     const name = String(body.name ?? site.name).trim() || site.name
-    const targetUrl = body.target_url ? normalizeTargetUrl(String(body.target_url)) : site.target_url
-    const pathPrefix = body.path_prefix !== undefined ? normalizePathPrefix(String(body.path_prefix)) : site.path_prefix
+    let targetUrl: string
+    let pathPrefix: string
+    try {
+      targetUrl = body.target_url ? normalizeTargetUrl(String(body.target_url)) : site.target_url
+      pathPrefix = body.path_prefix !== undefined ? normalizePathPrefix(String(body.path_prefix)) : site.path_prefix
+    } catch (err) {
+      return jsonErr(400, err instanceof Error ? err.message : '站点配置无效')
+    }
     const publicHost = body.public_host !== undefined ? String(body.public_host).trim().toLowerCase() : site.public_host
+    if (!pathPrefix && !publicHost) {
+      return jsonErr(400, 'CF 主控模式下站点必须配置路径前缀（如 /emby）或访问域名')
+    }
+    const ingressMode = publicHost && !pathPrefix ? 'host' : 'path'
     const pinnedNodeId = Math.max(0, Number(body.edge_pinned_node_id ?? site.edge_pinned_node_id) || 0)
     const streamMode = String(body.main_video_stream_mode ?? site.main_video_stream_mode) === 'direct' ? 'direct' : 'proxy'
     const uaMode = String(body.ua_mode ?? site.ua_mode) || 'passthrough'
@@ -168,7 +198,7 @@ export async function handleSiteByID(req: WorkerRequest, env: Env, id: number, t
     const directCache = Math.max(0, Number(body.direct_redirect_cache_sec ?? site.direct_redirect_cache_sec) || 0)
 
     await env.DB.prepare(
-      `UPDATE sites SET name=?, path_prefix=?, public_host=?, target_url=?, main_video_stream_mode=?, edge_routing_mode='edge_full',
+      `UPDATE sites SET name=?, path_prefix=?, public_host=?, ingress_mode=?, target_url=?, main_video_stream_mode=?, edge_routing_mode='edge_full',
        edge_pinned_node_id=?, ua_mode=?, custom_user_agent=?, traffic_quota=?, speed_limit=?, max_concurrent_streams=?,
        block_download=?, direct_redirect_cache_sec=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
     )
@@ -176,6 +206,7 @@ export async function handleSiteByID(req: WorkerRequest, env: Env, id: number, t
         name,
         pathPrefix,
         publicHost,
+        ingressMode,
         targetUrl,
         streamMode,
         pinnedNodeId,
@@ -190,7 +221,8 @@ export async function handleSiteByID(req: WorkerRequest, env: Env, id: number, t
       )
       .run()
     const updated = (await env.DB.prepare('SELECT * FROM sites WHERE id=?').bind(id).first<SiteRow>())!
-    return jsonOK(formatSiteView(updated))
+    const cnt = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM site_accounts WHERE site_id=?').bind(id).first<{ cnt: number }>()
+    return jsonOK(formatSiteView(updated, Number(cnt?.cnt || 0)))
   }
   if (req.method === 'DELETE') {
     await env.DB.batch([

@@ -43,16 +43,20 @@ const range = ref('24h')
 const live = ref(true)
 const selected = ref<RequestLog | null>(null)
 
+let loadGen = 0
 async function load() {
+  const gen = ++loadGen
   const span = RANGES.find(r => r.key === range.value)?.ms || 86400e3
   try {
     const result = await logsApi.list({ from_ms: Date.now() - span, to_ms: Date.now() + 60e3, category: category.value, status: status.value, q: query.value.trim(), limit: 300 })
+    if (gen !== loadGen) return
     logs.value = result.logs || []
     dropped.value = result.dropped_logs || 0
   } catch (error) {
+    if (gen !== loadGen) return
     toast.error(errorMessage(error, '读取日志失败'))
   } finally {
-    loading.value = false
+    if (gen === loadGen) loading.value = false
   }
 }
 let debounce: ReturnType<typeof setTimeout> | undefined
@@ -66,7 +70,10 @@ onMounted(() => {
   load()
   timer = setInterval(() => live.value && document.visibilityState === 'visible' && !selected.value && load(), 8000)
 })
-onBeforeUnmount(() => clearInterval(timer))
+onBeforeUnmount(() => {
+  clearInterval(timer)
+  clearTimeout(debounce)
+})
 
 const pad = (n: number) => String(n).padStart(2, '0')
 function time(ms: number) {

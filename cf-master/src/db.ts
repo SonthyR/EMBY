@@ -245,6 +245,13 @@ const OPTIONAL_ALTER_STATEMENTS: string[] = [
   `ALTER TABLE site_keepalive_settings ADD COLUMN custom_client TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE site_keepalive_settings ADD COLUMN custom_device TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE site_keepalive_settings ADD COLUMN custom_version TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE share_users ADD COLUMN isolate_watch_history INTEGER NOT NULL DEFAULT 0`,
+  `UPDATE OR IGNORE isp_route_rules SET isp_group='ct' WHERE isp_group='telecom'`,
+  `UPDATE OR IGNORE isp_route_rules SET isp_group='cu' WHERE isp_group='unicom'`,
+  `UPDATE OR IGNORE isp_route_rules SET isp_group='cm' WHERE isp_group='mobile'`,
+  `UPDATE OR IGNORE isp_group_settings SET isp_group='ct' WHERE isp_group='telecom'`,
+  `UPDATE OR IGNORE isp_group_settings SET isp_group='cu' WHERE isp_group='unicom'`,
+  `UPDATE OR IGNORE isp_group_settings SET isp_group='cm' WHERE isp_group='mobile'`,
 ]
 
 const initializedDBs = new WeakSet<object>()

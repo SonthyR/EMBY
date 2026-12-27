@@ -28,14 +28,19 @@ const historyStatus = ref<'all' | 'watching' | 'played'>('all')
 const historySiteId = ref<number>(0)
 const historyBusy = ref(false)
 let touchDragActive = false
+let historyReqGen = 0
+let meReqGen = 0
 
 async function loadHistory() {
+  const gen = ++historyReqGen
   try {
-    historyData.value = await meApi.history({
+    const res = await meApi.history({
       site_id: historySiteId.value || undefined,
       status: historyStatus.value,
       limit: 50,
     })
+    if (gen !== historyReqGen) return
+    historyData.value = res
   } catch {
     /* ignore transient history fetch errors */
   }
@@ -145,11 +150,15 @@ const usagePct = computed(() => {
 
 async function load() {
   if (draggingId.value !== null || savingOrder.value) return
+  const gen = ++meReqGen
   try {
-    me.value = await meApi.get()
+    const fresh = await meApi.get()
+    if (gen !== meReqGen || draggingId.value !== null || savingOrder.value) return
+    me.value = fresh
     loadError.value = ''
     loadHistory()
   } catch (error) {
+    if (gen !== meReqGen) return
     loadError.value = errorMessage(error, '读取失败')
   }
 }
@@ -192,6 +201,7 @@ async function commitOrder(previousIds: number[], previousActiveId?: number) {
   if (!me.value) return
   const nextIds = me.value.servers.map(item => item.site_id)
   if (nextIds.length === previousIds.length && nextIds.every((id, idx) => id === previousIds[idx])) return
+  meReqGen++
   savingOrder.value = true
   try {
     const res = await meApi.reorderSites(nextIds)
@@ -219,6 +229,7 @@ async function commitOrder(previousIds: number[], previousActiveId?: number) {
 
 function onDragStart(event: DragEvent, server: MyAccountServer) {
   if (!canReorder.value || savingOrder.value || !me.value) return
+  meReqGen++
   draggingId.value = server.site_id
   dragOverId.value = server.site_id
   dragOrderBefore.value = me.value.servers.map(item => item.site_id)
@@ -252,6 +263,7 @@ async function onDragEnd() {
 
 function onTouchStart(event: TouchEvent, server: MyAccountServer) {
   if (!canReorder.value || savingOrder.value || !me.value || event.touches.length !== 1) return
+  meReqGen++
   touchDragActive = true
   draggingId.value = server.site_id
   dragOverId.value = server.site_id
@@ -319,6 +331,7 @@ async function submitRedeem() {
   redeem.error = ''
   const code = redeem.code.trim()
   if (!code) return (redeem.error = '请输入续期兑换码')
+  meReqGen++
   redeem.busy = true
   try {
     const res = await meApi.redeem(code)

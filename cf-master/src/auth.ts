@@ -1,4 +1,4 @@
-import { hashPassword, signJwt, verifyJwt, verifyPassword, type JwtClaims } from './crypto.ts'
+import { hashPassword, signJwt, timingSafeEqualString, verifyJwt, verifyPassword, type JwtClaims } from './crypto.ts'
 import { appVersion, buildCookie, jsonErr, jsonOK, parseCookies, readJsonBody } from './http.ts'
 import type { Env } from './types.ts'
 
@@ -60,7 +60,7 @@ export async function handleSetup(req: Request, env: Env): Promise<Response> {
   }
   const body = await readJsonBody<{ username?: string; password?: string; setup_token?: string }>(req)
   if (env.SETUP_TOKEN && env.SETUP_TOKEN.trim() !== '') {
-    if ((body.setup_token || '').trim() !== env.SETUP_TOKEN.trim()) {
+    if (!timingSafeEqualString((body.setup_token || '').trim(), env.SETUP_TOKEN.trim())) {
       return jsonErr(403, '初始化令牌无效')
     }
   }

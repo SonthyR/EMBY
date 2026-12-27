@@ -437,6 +437,43 @@ func (d *DB) lookupMediaKeyBySiteItem(siteID int64, itemID string) string {
 	return key
 }
 
+type watchSiteMapEntry struct {
+	MediaKey string
+	ItemID   string
+}
+
+func (d *DB) batchUpsertShareWatchSiteMap(siteID int64, entries []watchSiteMapEntry, checkedAtMS int64) {
+	if d == nil || d.db == nil || siteID <= 0 || len(entries) == 0 {
+		return
+	}
+	if checkedAtMS <= 0 {
+		checkedAtMS = time.Now().UnixMilli()
+	}
+	watchHistoryWriteMu.Lock()
+	defer watchHistoryWriteMu.Unlock()
+	tx, err := d.db.Begin()
+	if err != nil {
+		return
+	}
+	stmt, err := tx.Prepare(
+		`INSERT INTO share_watch_site_map(site_id, media_key, item_id, checked_at_ms) VALUES(?,?,?,?)
+		 ON CONFLICT(site_id, media_key) DO UPDATE SET item_id=excluded.item_id, checked_at_ms=excluded.checked_at_ms`,
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		return
+	}
+	defer stmt.Close()
+	for _, e := range entries {
+		mk := strings.TrimSpace(e.MediaKey)
+		if mk == "" {
+			continue
+		}
+		_, _ = stmt.Exec(siteID, mk, strings.TrimSpace(e.ItemID), checkedAtMS)
+	}
+	_ = tx.Commit()
+}
+
 func (d *DB) upsertShareWatchSiteMap(siteID int64, mediaKey, itemID string, checkedAtMS int64) {
 	if d == nil || d.db == nil || siteID <= 0 || strings.TrimSpace(mediaKey) == "" {
 		return
@@ -1116,7 +1153,8 @@ func (d *DB) listUserGlobalNextUpTargets(userID int64, seriesKeyFilter string, l
 	defer rows.Close()
 
 	seenSeries := make(map[string]struct{})
-	out := make([]nextUpTarget, 0, limit)
+	playedKeys := make(map[string]struct{})
+	var rawList []ShareWatchHistoryItem
 	for rows.Next() {
 		var item ShareWatchHistoryItem
 		var played int
@@ -1132,6 +1170,17 @@ func (d *DB) listUserGlobalNextUpTargets(userID int64, seriesKeyFilter string, l
 		}
 		item.ShareUserID = userID
 		item.Played = played != 0
+		if item.Played && item.MediaKey != "" {
+			playedKeys[item.MediaKey] = struct{}{}
+		}
+		rawList = append(rawList, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]nextUpTarget, 0, limit)
+	for _, item := range rawList {
 		if _, done := seenSeries[item.SeriesKey]; done {
 			continue
 		}
@@ -1145,8 +1194,16 @@ func (d *DB) listUserGlobalNextUpTargets(userID int64, seriesKeyFilter string, l
 				wantNextAfter: false,
 			})
 		} else if item.Played {
+			// Advance past episodes already marked played in this season (e.g. user rewatched an earlier episode).
 			nextEp := item.EpisodeNumber + 1
 			targetMK := buildEpisodeMediaKey(item.SeriesKey, item.SeasonNumber, nextEp)
+			for steps := 0; steps < 50; steps++ {
+				if _, alreadyPlayed := playedKeys[targetMK]; !alreadyPlayed {
+					break
+				}
+				nextEp++
+				targetMK = buildEpisodeMediaKey(item.SeriesKey, item.SeasonNumber, nextEp)
+			}
 			out = append(out, nextUpTarget{
 				baseItem:      item,
 				targetMedia:   targetMK,
@@ -1159,7 +1216,7 @@ func (d *DB) listUserGlobalNextUpTargets(userID int64, seriesKeyFilter string, l
 			break
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (d *DB) listShareWatchHistory(userID int64, filter shareWatchHistoryFilter, isolate bool) (ShareWatchHistoryResponse, error) {
@@ -1599,14 +1656,26 @@ func (rt *shareUserRuntime) resolveItemOnSite(ctx context.Context, inst *ProxyIn
 
 	// 4. Live lookup against target site's Emby API (only for canonical cross-server items).
 	var foundID string
+	var matchedKey string
 	if strings.EqualFold(rec.ItemType, "Episode") || rec.SeriesKey != "" {
-		foundID = rt.resolveEpisodeOnSite(ctx, inst, upstreamUID, token, userAgent, rec, targetMediaKey, targetSeason, targetEpisode, wantNextAfter)
+		foundID, matchedKey = rt.resolveEpisodeOnSite(ctx, inst, upstreamUID, token, userAgent, rec, targetSeason, targetEpisode, wantNextAfter)
 	} else {
 		foundID = rt.resolveMovieOnSite(ctx, inst, upstreamUID, token, userAgent, rec)
+		matchedKey = targetMediaKey
 	}
 
-	if targetMediaKey != "" && !isTempWatchMediaKey(targetMediaKey) {
-		rt.db.upsertShareWatchSiteMap(siteID, targetMediaKey, foundID, nowMS)
+	if foundID != "" {
+		// Record under the actual matched canonical key (never poison s1e11 -> s2e1ID on season rollover).
+		saveKey := matchedKey
+		if saveKey == "" {
+			saveKey = targetMediaKey
+		}
+		if saveKey != "" && !isTempWatchMediaKey(saveKey) {
+			rt.db.upsertShareWatchSiteMap(siteID, saveKey, foundID, nowMS)
+		}
+	} else if targetMediaKey != "" && !isTempWatchMediaKey(targetMediaKey) {
+		// Cache negative miss for targetMediaKey to avoid repeated remote lookups.
+		rt.db.upsertShareWatchSiteMap(siteID, targetMediaKey, "", nowMS)
 	}
 	return foundID
 }
@@ -1748,17 +1817,17 @@ func (rt *shareUserRuntime) resolveSeriesIDOnSite(ctx context.Context, inst *Pro
 	return foundSeriesID
 }
 
-func (rt *shareUserRuntime) resolveEpisodeOnSite(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent string, rec ShareWatchHistoryItem, targetMediaKey string, targetSeason, targetEpisode int, wantNextAfter bool) string {
+func (rt *shareUserRuntime) resolveEpisodeOnSite(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent string, rec ShareWatchHistoryItem, targetSeason, targetEpisode int, wantNextAfter bool) (string, string) {
 	seriesID := rt.resolveSeriesIDOnSite(ctx, inst, upstreamUID, token, userAgent, rec)
 	if seriesID == "" {
-		return ""
+		return "", ""
 	}
 	siteID := inst.Site.ID
 	nowMS := time.Now().UnixMilli()
 
-	// Fetch episodes for the series (or target season) and cache every episode's mapping on this site!
-	findInEpisodes := func(eps []map[string]any, wantSeason, wantEp int) string {
-		var matched string
+	var batch []watchSiteMapEntry
+	findInEpisodes := func(eps []map[string]any, wantSeason, wantEp int) (string, string) {
+		var matchedID, matchedMK string
 		for _, ep := range eps {
 			id, _ := ep["Id"].(string)
 			if !validPlaybackTitlePathID(id) {
@@ -1766,39 +1835,47 @@ func (rt *shareUserRuntime) resolveEpisodeOnSite(ctx context.Context, inst *Prox
 			}
 			sNum := jsonIntField(ep["ParentIndexNumber"])
 			eNum := jsonIntField(ep["IndexNumber"])
+			var epMK string
 			if rec.SeriesKey != "" && eNum > 0 {
-				epMK := buildEpisodeMediaKey(rec.SeriesKey, sNum, eNum)
-				rt.db.upsertShareWatchSiteMap(siteID, epMK, id, nowMS)
+				epMK = buildEpisodeMediaKey(rec.SeriesKey, sNum, eNum)
+				batch = append(batch, watchSiteMapEntry{MediaKey: epMK, ItemID: id})
 			}
-			if sNum == wantSeason && eNum == wantEp && matched == "" {
-				matched = id
+			if sNum == wantSeason && eNum == wantEp && matchedID == "" {
+				matchedID = id
+				matchedMK = epMK
 			}
 		}
-		return matched
+		return matchedID, matchedMK
 	}
 
-	eps := queryUpstreamShowEpisodes(ctx, inst, upstreamUID, token, userAgent, seriesID)
+	eps := queryUpstreamShowEpisodes(ctx, inst, upstreamUID, token, userAgent, seriesID, targetSeason, targetEpisode)
 	if len(eps) == 0 {
-		return ""
+		return "", ""
 	}
-	if id := findInEpisodes(eps, targetSeason, targetEpisode); id != "" {
-		return id
-	}
-	// If looking for next episode after the final episode of season S, check S+1 E1!
-	if wantNextAfter {
-		if id := findInEpisodes(eps, targetSeason+1, 1); id != "" {
-			return id
+	matchedID, matchedMK := findInEpisodes(eps, targetSeason, targetEpisode)
+	if matchedID == "" && wantNextAfter {
+		// Check S+1 E1 on season rollover (fetch S+1 if not present in the first batch).
+		matchedID, matchedMK = findInEpisodes(eps, targetSeason+1, 1)
+		if matchedID == "" {
+			nextSeasonEps := queryUpstreamShowEpisodes(ctx, inst, upstreamUID, token, userAgent, seriesID, targetSeason+1, 1)
+			if len(nextSeasonEps) > 0 {
+				matchedID, matchedMK = findInEpisodes(nextSeasonEps, targetSeason+1, 1)
+			}
 		}
 	}
-	return ""
+	if len(batch) > 0 {
+		rt.db.batchUpsertShareWatchSiteMap(siteID, batch, nowMS)
+	}
+	return matchedID, matchedMK
 }
 
 func queryUpstreamEmbyItems(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent string, query url.Values) []map[string]any {
-	if inst == nil || inst.egressTransport == nil || inst.upstreamTarget == nil || token == "" || !validPlaybackTitlePathID(upstreamUID) {
+	target := inst.activeUpstreamTarget()
+	if inst == nil || inst.egressTransport == nil || target == nil || token == "" || !validPlaybackTitlePathID(upstreamUID) {
 		return nil
 	}
-	endpoint := *inst.upstreamTarget
-	endpoint.Path = singleJoiningSlash(inst.upstreamTarget.Path, "/Users/"+upstreamUID+"/Items")
+	endpoint := *target
+	endpoint.Path = singleJoiningSlash(target.Path, "/Users/"+upstreamUID+"/Items")
 	endpoint.RawPath = ""
 	endpoint.RawQuery = query.Encode()
 
@@ -1835,50 +1912,92 @@ func queryUpstreamEmbyItems(ctx context.Context, inst *ProxyInstance, upstreamUI
 	return env.Items
 }
 
-func queryUpstreamShowEpisodes(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent, seriesID string) []map[string]any {
-	if inst == nil || inst.egressTransport == nil || inst.upstreamTarget == nil || token == "" || !validPlaybackTitlePathID(seriesID) {
+func queryUpstreamShowEpisodes(ctx context.Context, inst *ProxyInstance, upstreamUID, token, userAgent, seriesID string, targetSeason, targetEpisode int) []map[string]any {
+	target := inst.activeUpstreamTarget()
+	if inst == nil || inst.egressTransport == nil || target == nil || token == "" || !validPlaybackTitlePathID(seriesID) {
 		return nil
 	}
-	endpoint := *inst.upstreamTarget
-	endpoint.Path = singleJoiningSlash(inst.upstreamTarget.Path, "/Shows/"+seriesID+"/Episodes")
-	endpoint.RawPath = ""
-	q := url.Values{}
-	q.Set("UserId", upstreamUID)
-	q.Set("Fields", "ProviderIds")
-	q.Set("Limit", "200")
-	endpoint.RawQuery = q.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
-	if err != nil {
-		return nil
-	}
-	applyUpstreamEmbyJSONHeaders(req, ctx, inst, token, userAgent)
 	client := &http.Client{
 		Transport: inst.egressTransport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	// #nosec G704 -- authority comes from configured site upstreamTarget; redirects disabled.
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil
+	fetchPage := func(season int, startIndex int) ([]map[string]any, int) {
+		endpoint := *target
+		endpoint.Path = singleJoiningSlash(target.Path, "/Shows/"+seriesID+"/Episodes")
+		endpoint.RawPath = ""
+		q := url.Values{}
+		q.Set("UserId", upstreamUID)
+		q.Set("Fields", "ProviderIds")
+		q.Set("Limit", "200")
+		if season > 0 {
+			q.Set("Season", strconv.Itoa(season))
+		}
+		if startIndex > 0 {
+			q.Set("StartIndex", strconv.Itoa(startIndex))
+		}
+		endpoint.RawQuery = q.Encode()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+		if err != nil {
+			return nil, 0
+		}
+		applyUpstreamEmbyJSONHeaders(req, ctx, inst, token, userAgent)
+		// #nosec G704 -- authority comes from configured site upstreamTarget; redirects disabled.
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, 0
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, 0
+		}
+		data, err := readDecompressedLimited(resp, playbackTitleBodyLimit)
+		if err != nil {
+			return nil, 0
+		}
+		var env struct {
+			Items            []map[string]any `json:"Items"`
+			TotalRecordCount int              `json:"TotalRecordCount"`
+		}
+		if json.Unmarshal(data, &env) != nil {
+			return nil, 0
+		}
+		return env.Items, env.TotalRecordCount
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil
+
+	// Calculate an appropriate starting offset for long-running seasons (>200 episodes, e.g., One Piece/Conan).
+	startIdx := 0
+	if targetEpisode > 180 {
+		startIdx = ((targetEpisode - 1) / 200) * 200
 	}
-	data, err := readDecompressedLimited(resp, playbackTitleBodyLimit)
-	if err != nil {
-		return nil
+	items, total := fetchPage(targetSeason, startIdx)
+	if len(items) == 0 && startIdx > 0 {
+		items, total = fetchPage(targetSeason, 0)
+		startIdx = 0
 	}
-	var env struct {
-		Items []map[string]any `json:"Items"`
+	// If season filter returned nothing (some Emby variants expect unfiltered), retry without Season filter.
+	if len(items) == 0 && targetSeason > 0 {
+		items, total = fetchPage(0, startIdx)
 	}
-	if json.Unmarshal(data, &env) != nil {
-		return nil
+	// If we didn't find the target in the first page and more pages exist, fetch up to 2 additional pages.
+	hasTarget := func(list []map[string]any) bool {
+		for _, ep := range list {
+			if jsonIntField(ep["ParentIndexNumber"]) == targetSeason && jsonIntField(ep["IndexNumber"]) == targetEpisode {
+				return true
+			}
+		}
+		return false
 	}
-	return env.Items
+	for page := 1; page <= 2 && len(items) > 0 && !hasTarget(items) && startIdx+len(items) < total; page++ {
+		more, _ := fetchPage(targetSeason, startIdx+len(items))
+		if len(more) == 0 {
+			break
+		}
+		items = append(items, more...)
+	}
+	return items
 }
 
 // ---------------------------------------------------------------------------
@@ -1979,6 +2098,25 @@ func (rt *shareUserRuntime) enrichWatchHistoryFromMetadata(ctx context.Context, 
 	}
 }
 
+func withWatchClientHeadersContext(ctx context.Context, r *http.Request, entry shareSessionEntry) context.Context {
+	hdrs := shareHandoffClientHeadersFromContext(ctx)
+	if r != nil {
+		extracted := extractShareHandoffClientHeaders(r)
+		hdrs.ClientName = firstNonEmptyString(extracted.ClientName, hdrs.ClientName)
+		hdrs.DeviceName = firstNonEmptyString(extracted.DeviceName, hdrs.DeviceName)
+		hdrs.DeviceID = firstNonEmptyString(extracted.DeviceID, hdrs.DeviceID)
+		hdrs.ClientVersion = firstNonEmptyString(extracted.ClientVersion, hdrs.ClientVersion)
+		hdrs.UserAgent = firstNonEmptyString(extracted.UserAgent, hdrs.UserAgent)
+	}
+	hdrs.ClientName = firstNonEmptyString(hdrs.ClientName, entry.clientName)
+	hdrs.DeviceName = firstNonEmptyString(hdrs.DeviceName, entry.deviceName)
+	hdrs.DeviceID = firstNonEmptyString(hdrs.DeviceID, entry.deviceID)
+	if hdrs != (shareHandoffClientHeaders{}) {
+		return context.WithValue(ctx, shareHandoffClientHeadersKey{}, hdrs)
+	}
+	return ctx
+}
+
 func (rt *shareUserRuntime) scheduleWatchMetadataLookup(ctx context.Context, inst *ProxyInstance, tokenHash string, userID, siteID int64, itemID, userAgent string, fetchNextIfEpisode bool) {
 	if rt == nil || inst == nil || inst.fetchPlaybackTitle == nil || rt.playbackTitleSlots == nil || !validPlaybackTitlePathID(itemID) {
 		return
@@ -1998,7 +2136,11 @@ func (rt *shareUserRuntime) scheduleWatchMetadataLookup(ctx context.Context, ins
 	if egress, ok := edgeEgressTargetFrom(ctx); ok {
 		bgCtx = withEdgeEgressTarget(bgCtx, egress)
 	}
-	if hdrs := shareHandoffClientHeadersFromContext(ctx); hdrs != (shareHandoffClientHeaders{}) {
+	hdrs := shareHandoffClientHeadersFromContext(ctx)
+	hdrs.ClientName = firstNonEmptyString(hdrs.ClientName, entry.clientName)
+	hdrs.DeviceName = firstNonEmptyString(hdrs.DeviceName, entry.deviceName)
+	hdrs.DeviceID = firstNonEmptyString(hdrs.DeviceID, entry.deviceID)
+	if hdrs != (shareHandoffClientHeaders{}) {
 		bgCtx = context.WithValue(bgCtx, shareHandoffClientHeadersKey{}, hdrs)
 	}
 	go func() {
@@ -2037,7 +2179,11 @@ func (rt *shareUserRuntime) scheduleNextEpisodeLookup(ctx context.Context, inst 
 	if egress, ok := edgeEgressTargetFrom(ctx); ok {
 		bgCtx = withEdgeEgressTarget(bgCtx, egress)
 	}
-	if hdrs := shareHandoffClientHeadersFromContext(ctx); hdrs != (shareHandoffClientHeaders{}) {
+	hdrs := shareHandoffClientHeadersFromContext(ctx)
+	hdrs.ClientName = firstNonEmptyString(hdrs.ClientName, entry.clientName)
+	hdrs.DeviceName = firstNonEmptyString(hdrs.DeviceName, entry.deviceName)
+	hdrs.DeviceID = firstNonEmptyString(hdrs.DeviceID, entry.deviceID)
+	if hdrs != (shareHandoffClientHeaders{}) {
 		bgCtx = context.WithValue(bgCtx, shareHandoffClientHeadersKey{}, hdrs)
 	}
 	go func() {
@@ -2051,11 +2197,12 @@ func (rt *shareUserRuntime) scheduleNextEpisodeLookup(ctx context.Context, inst 
 }
 
 func fetchNextEpisodeID(ctx context.Context, inst *ProxyInstance, upstreamUID, token, seriesID, currentItemID, userAgent string) string {
-	if inst == nil || inst.egressTransport == nil || inst.upstreamTarget == nil || token == "" || !validPlaybackTitlePathID(seriesID) || !validPlaybackTitlePathID(currentItemID) {
+	target := inst.activeUpstreamTarget()
+	if inst == nil || inst.egressTransport == nil || target == nil || token == "" || !validPlaybackTitlePathID(seriesID) || !validPlaybackTitlePathID(currentItemID) {
 		return ""
 	}
-	endpoint := *inst.upstreamTarget
-	endpoint.Path = singleJoiningSlash(inst.upstreamTarget.Path, "/Shows/"+seriesID+"/Episodes")
+	endpoint := *target
+	endpoint.Path = singleJoiningSlash(target.Path, "/Shows/"+seriesID+"/Episodes")
 	endpoint.RawPath = ""
 	q := url.Values{}
 	q.Set("UserId", upstreamUID)
@@ -2154,6 +2301,10 @@ func (rt *shareUserRuntime) handleIsolatedWatchWrite(w http.ResponseWriter, r *h
 	}
 	siteID := inst.Site.ID
 	isolated := rt.isWatchHistoryIsolated(user.id)
+	rt.mu.RLock()
+	sessEntry := rt.sessions[tokenHash]
+	rt.mu.RUnlock()
+	watchCtx := withWatchClientHeadersContext(r.Context(), r, sessEntry)
 
 	// 1. PlayedItems mark/unmark: POST/DELETE /Users/{uid}/PlayedItems/{itemId}
 	if (r.Method == http.MethodPost || r.Method == http.MethodDelete) && strings.Contains(strings.ToLower(r.URL.Path), "/playeditems/") {
@@ -2161,7 +2312,7 @@ func (rt *shareUserRuntime) handleIsolatedWatchWrite(w http.ResponseWriter, r *h
 			played := r.Method == http.MethodPost
 			if !isolated {
 				_, _ = rt.db.setShareWatchHistoryPlayed(user.id, siteID, inst.Site.Name, itemID, played, time.Now().UnixMilli())
-				rt.scheduleWatchMetadataLookup(r.Context(), inst, tokenHash, user.id, siteID, itemID, r.UserAgent(), played)
+				rt.scheduleWatchMetadataLookup(watchCtx, inst, tokenHash, user.id, siteID, itemID, r.UserAgent(), played)
 				return false
 			}
 			rec, err := rt.db.setShareWatchHistoryPlayed(user.id, siteID, inst.Site.Name, itemID, played, time.Now().UnixMilli())
@@ -2172,7 +2323,7 @@ func (rt *shareUserRuntime) handleIsolatedWatchWrite(w http.ResponseWriter, r *h
 			if rt.pm != nil && rt.pm.homeMetadataCache != nil {
 				rt.pm.homeMetadataCache.clear()
 			}
-			rt.scheduleWatchMetadataLookup(r.Context(), inst, tokenHash, user.id, siteID, itemID, r.UserAgent(), played)
+			rt.scheduleWatchMetadataLookup(watchCtx, inst, tokenHash, user.id, siteID, itemID, r.UserAgent(), played)
 			ud := map[string]any{
 				"PlaybackPositionTicks": int64(0),
 				"PlayCount":             rec.PlayCount,
@@ -2201,7 +2352,10 @@ func (rt *shareUserRuntime) handleIsolatedWatchWrite(w http.ResponseWriter, r *h
 			}
 		}
 		if ok {
-			rt.recordPlaybackWatchEvent(r.Context(), inst, tokenHash, user, siteID, report, r.UserAgent())
+			rt.recordPlaybackWatchEvent(watchCtx, inst, tokenHash, user, siteID, report, r.UserAgent())
+			if isolated && report.start && validPlaybackTitlePathID(report.identity.itemID) {
+				rt.scheduleWatchMetadataLookup(watchCtx, inst, tokenHash, user.id, siteID, report.identity.itemID, r.UserAgent(), false)
+			}
 		}
 		if isolated {
 			w.Header().Set("Cache-Control", "no-store")
@@ -2236,9 +2390,9 @@ func (rt *shareUserRuntime) handleIsolatedWatchWrite(w http.ResponseWriter, r *h
 				hasPositionTicks: hasPos,
 				paused:           paused,
 			}
-			rt.recordPlaybackWatchEvent(r.Context(), inst, tokenHash, user, siteID, report, r.UserAgent())
+			rt.recordPlaybackWatchEvent(watchCtx, inst, tokenHash, user, siteID, report, r.UserAgent())
 			if report.start {
-				rt.scheduleWatchMetadataLookup(r.Context(), inst, tokenHash, user.id, siteID, itemID, r.UserAgent(), false)
+				rt.scheduleWatchMetadataLookup(watchCtx, inst, tokenHash, user.id, siteID, itemID, r.UserAgent(), false)
 			}
 			if isolated {
 				w.Header().Set("Cache-Control", "no-store")
@@ -2283,6 +2437,7 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 		writeEmbyEmptyItemsList(w, startIndex)
 		return true
 	}
+	reqCtx := withWatchClientHeadersContext(r.Context(), r, entry)
 
 	type resolveJob struct {
 		rec           ShareWatchHistoryItem
@@ -2310,7 +2465,7 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 	} else {
 		seriesKeyFilter := ""
 		if rawSeriesID := strings.TrimSpace(queryParamCaseInsensitive(r, "SeriesId")); rawSeriesID != "" && validPlaybackTitlePathID(rawSeriesID) {
-			seriesKeyFilter = rt.resolveSeriesKeyForSiteSeriesID(r.Context(), inst, entry.upstreamUID, entry.upstreamToken, r.UserAgent(), rawSeriesID)
+			seriesKeyFilter = rt.resolveSeriesKeyForSiteSeriesID(reqCtx, inst, entry.upstreamUID, entry.upstreamToken, r.UserAgent(), rawSeriesID)
 			if seriesKeyFilter == "" {
 				writeEmbyEmptyItemsList(w, startIndex)
 				return true
@@ -2338,7 +2493,7 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 
 	// Resolve each unified history target into an item_id on the CURRENT site (bounded concurrency + timeout).
 	resolvedIDs := make([]string, len(jobs))
-	resolveCtx, cancelResolve := context.WithTimeout(r.Context(), watchHistoryResolveTimeout)
+	resolveCtx, cancelResolve := context.WithTimeout(reqCtx, watchHistoryResolveTimeout)
 	defer cancelResolve()
 
 	sem := make(chan struct{}, watchHistoryResolveConcurrency)
@@ -2409,8 +2564,13 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 	pageIDs := orderedIDs[startIndex:min(startIndex+limit, totalCount)]
 
 	// Single batched upstream fetch for the resolved item IDs on the current site.
-	endpoint := *inst.upstreamTarget
-	endpoint.Path = singleJoiningSlash(inst.upstreamTarget.Path, "/Users/"+entry.upstreamUID+"/Items")
+	activeTarget := inst.activeUpstreamTarget()
+	if activeTarget == nil {
+		writeEmbyEmptyItemsList(w, startIndex)
+		return true
+	}
+	endpoint := *activeTarget
+	endpoint.Path = singleJoiningSlash(activeTarget.Path, "/Users/"+entry.upstreamUID+"/Items")
 	endpoint.RawPath = ""
 	q := url.Values{}
 	q.Set("Ids", strings.Join(pageIDs, ","))
@@ -2424,12 +2584,12 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 	}
 	endpoint.RawQuery = q.Encode()
 
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, endpoint.String(), nil)
+	upReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		writeEmbyEmptyItemsList(w, startIndex)
 		return true
 	}
-	applyUpstreamEmbyJSONHeaders(upReq, r.Context(), inst, entry.upstreamToken, r.UserAgent())
+	applyUpstreamEmbyJSONHeaders(upReq, reqCtx, inst, entry.upstreamToken, r.UserAgent())
 	client := &http.Client{
 		Transport: inst.egressTransport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -2476,19 +2636,25 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 		virtualServerID = rt.personalVirtualServerID(routeUserID)
 	}
 
+	var newlyMapped []watchSiteMapEntry
 	sorted := make([]any, 0, len(pageIDs))
 	for _, id := range pageIDs {
 		m, found := byID[id]
 		if !found {
 			continue
 		}
-		applyIsolatedUserDataToItem(m, watchIdx, rt.db, inst.Site.ID)
+		if _, entry := applyIsolatedUserDataToItem(m, watchIdx); entry != nil {
+			newlyMapped = append(newlyMapped, *entry)
+		}
 		if virtualServerID != "" {
 			if _, has := m["ServerId"]; has {
 				m["ServerId"] = virtualServerID
 			}
 		}
 		sorted = append(sorted, m)
+	}
+	if len(newlyMapped) > 0 {
+		rt.db.batchUpsertShareWatchSiteMap(inst.Site.ID, newlyMapped, time.Now().UnixMilli())
 	}
 
 	envelope["Items"] = sorted
@@ -2568,16 +2734,21 @@ func (rt *shareUserRuntime) rewriteIsolatedUserDataResponse(resp *http.Response,
 		return nil
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, watchHistoryRewriteBodyLimit+1))
-	_ = resp.Body.Close()
+	origBody := resp.Body
+	rawBody, err := io.ReadAll(io.LimitReader(origBody, watchHistoryRewriteBodyLimit+1))
 	if err != nil {
-		resp.Body = io.NopCloser(bytes.NewReader(rawBody))
-		return nil
+		_ = origBody.Close()
+		return err
 	}
 	if int64(len(rawBody)) > watchHistoryRewriteBodyLimit {
-		resp.Body = io.NopCloser(bytes.NewReader(rawBody))
+		// Restore complete un-truncated response stream for large chunked library syncs (>4 MiB).
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{Reader: io.MultiReader(bytes.NewReader(rawBody), origBody), Closer: origBody}
 		return nil
 	}
+	_ = origBody.Close()
 
 	decodedBody := rawBody
 	wasGzip := strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip")
@@ -2615,13 +2786,20 @@ func (rt *shareUserRuntime) rewriteIsolatedUserDataResponse(resp *http.Response,
 	}
 
 	changed := false
+	var newlyMapped []watchSiteMapEntry
 	for _, m := range itemMaps {
 		if idStr, _ := m["Id"].(string); idStr == "" || isShareSwitchAnyVirtualID(idStr) || isShareProfileAnyVirtualID(idStr) {
 			continue
 		}
-		if applyIsolatedUserDataToItem(m, watchIdx, rt.db, siteID) {
+		if didChange, mapEntry := applyIsolatedUserDataToItem(m, watchIdx); didChange {
 			changed = true
+			if mapEntry != nil {
+				newlyMapped = append(newlyMapped, *mapEntry)
+			}
 		}
+	}
+	if len(newlyMapped) > 0 {
+		rt.db.batchUpsertShareWatchSiteMap(siteID, newlyMapped, time.Now().UnixMilli())
 	}
 	if !changed {
 		resp.Body = io.NopCloser(bytes.NewReader(rawBody))
@@ -2677,37 +2855,40 @@ func collectEmbyItemMaps(parsed any) []map[string]any {
 	return nil
 }
 
-func applyIsolatedUserDataToItem(item map[string]any, watchIdx *userWatchIndex, db *DB, siteID int64) bool {
+func applyIsolatedUserDataToItem(item map[string]any, watchIdx *userWatchIndex) (bool, *watchSiteMapEntry) {
 	idStr, _ := item["Id"].(string)
 	if idStr == "" {
-		return false
+		return false, nil
 	}
 	rec, hasRec, newlyMapped := watchIdx.matchEmbyItem(item)
-	if hasRec && newlyMapped && db != nil && siteID > 0 && rec.MediaKey != "" {
-		db.upsertShareWatchSiteMap(siteID, rec.MediaKey, idStr, time.Now().UnixMilli())
+	var mapEntry *watchSiteMapEntry
+	if hasRec && newlyMapped && rec.MediaKey != "" {
+		mapEntry = &watchSiteMapEntry{MediaKey: rec.MediaKey, ItemID: idStr}
 	}
 
 	ud, ok := item["UserData"].(map[string]any)
 	if !ok || ud == nil {
 		if !hasRec {
-			return false
+			return false, mapEntry
 		}
 		ud = map[string]any{"IsFavorite": false, "Key": idStr}
 		item["UserData"] = ud
 		applyRecordToUserDataMap(ud, rec, item)
-		return true
+		return true, mapEntry
 	}
 	if hasRec {
 		applyRecordToUserDataMap(ud, rec, item)
-		return true
+		return true, mapEntry
 	}
-	// Reset shared upstream watch progress while preserving IsFavorite and Key.
+	// Reset shared upstream watch progress (including Series/Season UnplayedItemCount)
+	// while preserving IsFavorite and Key.
 	ud["PlaybackPositionTicks"] = int64(0)
 	ud["Played"] = false
 	ud["PlayCount"] = 0
 	delete(ud, "PlayedPercentage")
 	delete(ud, "LastPlayedDate")
-	return true
+	delete(ud, "UnplayedItemCount")
+	return true, mapEntry
 }
 
 func applyRecordToUserDataMap(ud map[string]any, rec ShareWatchHistoryItem, item map[string]any) {

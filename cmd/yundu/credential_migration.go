@@ -1,6 +1,10 @@
 package main
 
-import "fmt"
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+)
 
 // migrateStoredCredentialCiphertexts upgrades PR #50 credentials that were
 // derived from JWT_SECRET to the dedicated MERIDIAN_SECRET_KEY. It never
@@ -45,6 +49,28 @@ func migrateStoredCredentialCiphertexts(db *DB) error {
 			}
 			if _, err := db.db.Exec("UPDATE telegram_report_settings SET bot_token_ciphertext=? WHERE id=1", ciphertext); err != nil {
 				return fmt.Errorf("store migrated Telegram credential: %w", err)
+			}
+		}
+	}
+
+	if hasEdgeCF, err := backupSQLiteColumnExists(db.db, "edge_tls_settings", "cf_token_ciphertext"); err == nil && hasEdgeCF {
+		var edgeCFCipher string
+		if err := db.db.QueryRow("SELECT cf_token_ciphertext FROM edge_tls_settings WHERE id=1").Scan(&edgeCFCipher); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("read edge TLS Cloudflare token ciphertext: %w", err)
+		}
+		if edgeCFCipher != "" {
+			if _, err := decryptPanelACMETokenWithSecret(edgeCFCipher, meridianSecretKey); err != nil {
+				plain, legacyErr := decryptPanelACMETokenWithSecret(edgeCFCipher, jwtSecret)
+				if legacyErr != nil {
+					return fmt.Errorf("decrypt legacy edge TLS Cloudflare token: %w", legacyErr)
+				}
+				ciphertext, encErr := encryptPanelACMETokenWithSecret(plain, meridianSecretKey)
+				if encErr != nil {
+					return fmt.Errorf("re-encrypt edge TLS Cloudflare token: %w", encErr)
+				}
+				if _, err := db.db.Exec("UPDATE edge_tls_settings SET cf_token_ciphertext=? WHERE id=1", ciphertext); err != nil {
+					return fmt.Errorf("store migrated edge TLS Cloudflare token: %w", err)
+				}
 			}
 		}
 	}

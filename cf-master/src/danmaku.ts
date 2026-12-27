@@ -1,6 +1,6 @@
 import { sealEdgeEgressTicket } from './crypto.ts'
 import { getEdgeNodeWithToken } from './edges.ts'
-import { jsonErr, jsonOK, normalizeTargetUrl, readJsonBody } from './http.ts'
+import { joinOriginPath, jsonErr, jsonOK, normalizeTargetUrl, readJsonBody } from './http.ts'
 import { shareUserStatus } from './shares.ts'
 import type { Env, ShareUserRow } from './types.ts'
 import { EDGE_EGRESS_PATH, EDGE_EGRESS_TICKET_HEADER } from './types.ts'
@@ -29,7 +29,12 @@ export async function handleDanmakuSources(req: Request, env: Env): Promise<Resp
     const body = await readJsonBody<Record<string, unknown>>(req)
     const name = String(body.name || '').trim()
     if (!name) return jsonErr(400, '请填写弹幕源名称')
-    const upstreamUrl = normalizeTargetUrl(String(body.upstream_url || ''))
+    let upstreamUrl: string
+    try {
+      upstreamUrl = normalizeTargetUrl(String(body.upstream_url || ''))
+    } catch (err) {
+      return jsonErr(400, err instanceof Error ? err.message : '弹幕源地址无效')
+    }
     const egressNodeId = Number(body.egress_node_id || 0)
     if (egressNodeId <= 0) return jsonErr(400, 'CF 主控模式下弹幕源必须绑定指定从机出口（禁止直连 CF IP）')
     const res = await env.DB.prepare(
@@ -54,25 +59,45 @@ export async function handleDanmakuSourceByID(req: Request, env: Env, id: number
     const body = await readJsonBody<Record<string, unknown>>(req)
     const egressNodeId = Number(body.egress_node_id || 0)
     if (egressNodeId <= 0) return jsonErr(400, '弹幕源必须绑定从机出口')
+    let upstreamUrl: string
+    try {
+      upstreamUrl = normalizeTargetUrl(String(body.upstream_url || ''))
+    } catch (err) {
+      return jsonErr(400, err instanceof Error ? err.message : '弹幕源地址无效')
+    }
     await env.DB.prepare('UPDATE danmaku_sources SET name=?, upstream_url=?, egress_node_id=?, enabled=?, note=?, updated_at=CURRENT_TIMESTAMP WHERE id=?')
-      .bind(String(body.name || '').trim(), normalizeTargetUrl(String(body.upstream_url || '')), egressNodeId, body.enabled === false ? 0 : 1, String(body.note || '').trim(), id)
+      .bind(String(body.name || '').trim(), upstreamUrl, egressNodeId, body.enabled === false ? 0 : 1, String(body.note || '').trim(), id)
       .run()
     return jsonOK({ id, updated: true })
   }
   return jsonErr(404, 'not found')
 }
 
-// GET /dm/{token}/{sourceId}/... — Forced edge egress proxy for account-linked danmaku
+// GET /dm/{sourceId}/{token}/... (Go Master format) or /dm/{token}/{sourceId}/... (legacy CF format)
 export async function handleDanmakuProxy(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url)
   const parts = url.pathname.replace(/^\/dm\//, '').split('/')
   if (parts.length < 2) return jsonErr(404, 'not found')
-  const token = parts[0]
-  const sourceId = Number(parts[1])
-  if (!token || !sourceId) return jsonErr(404, 'not found')
+  let token = ''
+  let sourceId = 0
+  if (/^\d+$/.test(parts[0]) && parts[1]) {
+    sourceId = Number(parts[0])
+    token = parts[1].trim()
+  } else {
+    token = parts[0].trim()
+    sourceId = Number(parts[1])
+  }
+  if (!token || !Number.isInteger(sourceId) || sourceId <= 0) return jsonErr(404, 'not found')
 
   const user = await env.DB.prepare('SELECT * FROM share_users WHERE danmaku_token=?').bind(token).first<ShareUserRow>()
   if (!user || shareUserStatus(user) !== 'active') return jsonErr(403, '弹幕授权已失效')
+
+  const assigned = await env.DB.prepare(
+    'SELECT 1 FROM share_user_danmaku WHERE share_user_id=? AND danmaku_source_id=?',
+  )
+    .bind(user.id, sourceId)
+    .first()
+  if (!assigned) return jsonErr(403, '该账号未分配此弹幕服务')
 
   const src = await env.DB.prepare('SELECT * FROM danmaku_sources WHERE id=? AND enabled=1')
     .bind(sourceId)
@@ -83,8 +108,13 @@ export async function handleDanmakuProxy(req: Request, env: Env): Promise<Respon
   if (!edge || !edge.online || !edge.token || !edge.publicURL) {
     return jsonErr(503, '弹幕绑定的从机离线（已拦截，绝不回落 CF IP）')
   }
-  const restPath = '/' + parts.slice(2).join('/')
-  const target = new URL(restPath + url.search, src.upstream_url)
+  const restPath = parts.length > 2 ? '/' + parts.slice(2).join('/') : ''
+  let target: URL
+  try {
+    target = restPath ? joinOriginPath(src.upstream_url, restPath, url.search) : new URL(src.upstream_url + url.search)
+  } catch (err) {
+    return jsonErr(400, err instanceof Error ? err.message : '弹幕请求路径无效')
+  }
   const sealed = await sealEdgeEgressTicket(edge.token, {
     n: edge.node.id,
     t: target.toString(),

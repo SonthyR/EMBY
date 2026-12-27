@@ -286,11 +286,11 @@ func (rt *shareUserRuntime) handoffEdgeBalanceOrder(ctx context.Context, inst *P
 			}
 		} else {
 			log.Printf("[%s] edge_full route order old logout failed: %v", inst.Site.Name, err)
+			rt.deferEdgeOrderRetry(hash)
+			return http.StatusServiceUnavailable, edgeOrderUnavailable
 		}
-	}
-
-	ctx = context.WithoutCancel(ctx)
-	if entry.edgeOrderRecovery == edgeOrderLogoutPending && entry.edgeOrderAttempt.NodeID == 0 && eval.shouldHandoff {
+	} else if entry.edgeOrderRecovery == edgeOrderLogoutPending && entry.edgeOrderAttempt.NodeID == 0 && eval.shouldHandoff {
+		ctx = context.WithoutCancel(ctx)
 		oldCleanupDecision, oldCleanupErr := resolveEdgeFullCleanupDecision(rt.pm, inst.Site, entry.egressNodeID)
 		if oldCleanupErr == nil {
 			if err := edgeOrderLogout(ctx, inst, r, oldCleanupDecision, entry, entry.upstreamToken); err == nil {
@@ -300,13 +300,19 @@ func (rt *shareUserRuntime) handoffEdgeBalanceOrder(ctx context.Context, inst *P
 				}
 			} else {
 				log.Printf("[%s] edge_full recovery old logout retry failed: %v", inst.Site.Name, err)
-				if oldErr != nil {
-					rt.deferEdgeOrderRetry(hash)
-					return http.StatusServiceUnavailable, edgeOrderUnavailable
-				}
+				rt.deferEdgeOrderRetry(hash)
+				return http.StatusServiceUnavailable, edgeOrderUnavailable
+			}
+		} else {
+			// Bound old node is genuinely offline/unreachable: cannot log out via old node,
+			// so transition to OldLoggedOut (matching edge_handoff.go) to avoid permanent 503 wedge.
+			entry.edgeOrderRecovery = edgeOrderOldLoggedOut
+			if status, _ := rt.recordEdgeOrderState(hash, entry); status != 0 {
+				entry.edgeOrderRecovery = edgeOrderLogoutPending
 			}
 		}
 	}
+	ctx = context.WithoutCancel(ctx)
 	if attempt := entry.edgeOrderAttempt; attempt.NodeID != 0 {
 		decision, _, err := resolveEdgeFullDecision(rt.pm, inst.Site, clientIP, attempt.NodeID, false)
 		if err != nil {

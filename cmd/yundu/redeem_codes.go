@@ -427,6 +427,16 @@ func (a *App) handleShareSelfRedeem(w http.ResponseWriter, r *http.Request, user
 		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	if user == nil || !user.Enabled {
+		a.jsonErr(w, http.StatusForbidden, "账号已停用，无法兑换续期码")
+		return
+	}
+	client := "redeem-self|" + requestClientKey(r, a.trustedProxies)
+	now := time.Now()
+	if allowed, retryAfter := a.limiter().allow(client, now); !allowed {
+		a.authRateLimitErr(w, "尝试次数过多，请稍后再试", retryAfter)
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -453,6 +463,7 @@ func (a *App) handleShareSelfRedeem(w http.ResponseWriter, r *http.Request, user
 	).Scan(&c.ID, &c.Code, &c.Kind, &c.Days, &c.TrafficQuota, &c.ResetDay, &c.MaxDevices, &c.SpeedLimit, &sitesJSON, &c.ExpiresAt, &c.Status)
 	if errors.Is(err, sql.ErrNoRows) {
 		_ = tx.Rollback()
+		a.limiter().recordFailure(client, now)
 		a.jsonErr(w, http.StatusBadRequest, "兑换码无效或不存在")
 		return
 	}
@@ -463,6 +474,7 @@ func (a *App) handleShareSelfRedeem(w http.ResponseWriter, r *http.Request, user
 	}
 	if c.Status != redeemCodeStatusUnused {
 		_ = tx.Rollback()
+		a.limiter().recordFailure(client, now)
 		a.jsonErr(w, http.StatusBadRequest, "该兑换码已被使用或已作废")
 		return
 	}
@@ -471,7 +483,6 @@ func (a *App) handleShareSelfRedeem(w http.ResponseWriter, r *http.Request, user
 		a.jsonErr(w, http.StatusBadRequest, "这是新账号开号兑换码，请在登录页使用「卡密开号」")
 		return
 	}
-	now := time.Now()
 	if strings.TrimSpace(c.ExpiresAt) != "" {
 		if exp := a.db.shareExpiryTime(c.ExpiresAt); !exp.IsZero() && !now.Before(exp) {
 			_ = tx.Rollback()
@@ -587,6 +598,7 @@ func (a *App) handleShareSelfRedeem(w http.ResponseWriter, r *http.Request, user
 		a.jsonErr(w, http.StatusInternalServerError, "兑换提交失败")
 		return
 	}
+	a.limiter().reset(client)
 	a.reloadShareUsers()
 	updated, err := a.db.getShareUser(user.ID)
 	if err != nil || updated == nil {
@@ -661,6 +673,24 @@ func (a *App) handleRedeemRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Pre-compute expensive password hashing and secret encryption before
+	// starting the SQLite write transaction so MaxOpenConns(1) is never blocked.
+	portalToken, err := newSharePortalToken()
+	if err != nil {
+		a.jsonErr(w, http.StatusInternalServerError, "创建账号失败")
+		return
+	}
+	pwHash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		a.jsonErr(w, http.StatusInternalServerError, "创建账号失败")
+		return
+	}
+	pwCipher, err := encryptSiteAccountSecret(req.Password)
+	if err != nil {
+		a.jsonErr(w, http.StatusInternalServerError, "创建账号失败")
+		return
+	}
+
 	tx, err := a.db.db.Begin()
 	if err != nil {
 		a.jsonErr(w, http.StatusInternalServerError, "注册暂时不可用")
@@ -721,24 +751,6 @@ func (a *App) handleRedeemRegister(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		_ = tx.Rollback()
 		a.jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	portalToken, err := newSharePortalToken()
-	if err != nil {
-		_ = tx.Rollback()
-		a.jsonErr(w, http.StatusInternalServerError, "创建账号失败")
-		return
-	}
-	pwHash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-	if err != nil {
-		_ = tx.Rollback()
-		a.jsonErr(w, http.StatusInternalServerError, "创建账号失败")
-		return
-	}
-	pwCipher, err := encryptSiteAccountSecret(req.Password)
-	if err != nil {
-		_ = tx.Rollback()
-		a.jsonErr(w, http.StatusInternalServerError, "创建账号失败")
 		return
 	}
 

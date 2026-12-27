@@ -1,5 +1,32 @@
 # 更新记录
 
+## v1.13.2
+
+- **全栈代码审计安全加固与稳定性修复（Go 代理核心 / 从机 Agent / 观影记录 / Cloudflare Workers 主控 / Vue 3 面板）**：
+  - **代理与从机 Agent 核心修复**：
+    - 修复从机 `autoTLSListener.Accept()` 同步探测首字节导致的 1 条静默连接阻塞整台从机 5 秒的 DoS 漏洞，改为异步非阻塞 Accept + 并发上限信号量。
+    - 加固从机票据路径拼接（`resolveAgentTicketURL`），阻断单文件票据查询参数注入与清单元路径目录穿越（`..` / `//` / `\`），强制同源同目录隔离。
+    - 修复请求头与响应 `Set-Cookie` 仅清理管理员 `meridian_session` 而漏清分享用户 `yundu_share_session` 的会话泄露问题。
+    - 修复直连模式（115 / 302）触发备用线路故障转移时误剥离 `X-Emby-Token` 导致 `401` 的问题，并修复备用线路成功时误清空主线路探测冷却窗口的问题；302 缓存命中补齐 `Referrer-Policy: no-referrer` 与转码/跳转查询参数隔离。
+    - 修复首页列表短缓存的 `Accept-Encoding: gzip;q=0` 解析与 CORS 响应头（`Origin` / `Access-Control-Allow-*` / `Vary`）丢失问题。
+    - 修复大于 4 MiB 的分块 JSON 响应在品牌改写、客户端切服与独立观影进度改写时被静默截断的问题。
+    - 修复从机控制面推送（撤销/启用）与心跳同步的竞态回写、票据与用户限速未取更严格值、以及 Agent 关闭时未取消并登出本地保活会话的问题。
+  - **独立观影记录与跨服同步优化**：
+    - 独立观影进度上报与跨服 TMDB / NextUp 补全改为复用真实客户端请求头（`Client / Device / DeviceId / User-Agent`）并跟随故障转移后的活跃源站，不再发送随机 UUID 触发严格源站风控。
+    - 修复跨季 NextUp 映射污染、超过 200 集剧集分页截断、同季已看集重复推荐、以及列表批量映射的 SQLite 事务合并优化与 `seriesProviderCache` 有界缓存。
+  - **安全、保活、数据库与资源管理加固**：
+    - 源站拉流保活新增总时长上下文超时、45 秒单次读空闲看门狗及跨站重定向 HTTPS 降级/内网 SSRF 防护。
+    - 弹幕代理新增并发信号量限制、降低默认体上限至 16 MiB、已知长度响应零缓冲直通流式转发，并优化鉴权查询减少 6 倍 SQLite 开销。
+    - 站点图标校验新增 `image.DecodeConfig` 像素防炸弹校验并在删站时清理图标缓存；虚拟海报 PNG 缓存与失败登录表改为有界容量；会话并发锁改为 256 分片定长锁消除重映射竞态。
+    - 分享自助登录 Cookie 绑定全局 `session_epoch` 并遍历全部同名 Cookie 防遮蔽攻击；`/api/me/logout` 补齐 CSRF 防护；`/api/me/redeem` 增加停用拦截与限流；注册与保存用户将 `bcrypt` 移出 SQLite 写事务；请求日志清理按 500 条/5 分钟节流；修复 `edge_nodes` 查询期间持有游标触发嵌套查库的风险；补全 `edge_tls_settings.cf_token_ciphertext` 凭据迁移与恢复检测；站点流量周期对齐配置时区；WebSocket 握手增加 10 秒写超时与 TCP KeepAlive。
+  - **Cloudflare Workers 主控版全面对齐与安全修复**：
+    - 补齐旧库 `share_users.isolate_watch_history` 自动迁移，修复 `/api/me/history` 的 `action` 未定义崩溃，补全 `/api/me/kick`、`/api/me/password`、`/api/share-users/reorder`、`/api/share-users/admin-owner`、`/api/ip2region` 与完整 `ISPRoutesResponse`（统一运营商分组键 `ct / cu / cm / other`）。
+    - 分享登录改发代理不透明 Token（不再将源站 `AccessToken` 暴露给用户），缺失或被踢会话严格 Fail-Closed 返回 `401` 并校验 `max_devices` 与指定源站账号。
+    - 修复代理与弹幕路径拼接的 `//evil.com` SSRF 风险与上游子路径丢失问题，修复弹幕代理跨用户未授权访问（IDOR）与兑换码并发双花（原子化 `UPDATE ... WHERE status='unused'`），并默认强制派生并校验 Telegram Webhook Secret。
+    - 修复统计看板缺失 `offload_percent / master_traffic / edge_traffic` 导致前端报错的问题，并在 Cron 调度中自动清理超时卡死的 `running=1` 保活状态。
+  - **Vue 3 管理面板与自助页交互修复**：
+    - 修复 `SiteDetail`、`IspRoutesView`、`MyAccountView`、`DashboardView`、`EdgeNodesView`、`ShareUsersView`、`SiteEditor`、`LogsView` 的异步竞态覆盖与残留定时器问题，并修复 `TlsSettings` 卸载后继续轮询与 `ShareUserDetail / ShareUserForm` 移动端触摸滚动被拦截的问题。
+
 ## v1.13.1
 
 - **升级为「一人一套固定观影记录」跨服统一模型（换服 / 新分配服 / 删服全自动同步）**：

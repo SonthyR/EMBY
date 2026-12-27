@@ -41,7 +41,13 @@ export function parseCookies(req: Request): Record<string, string> {
     if (idx <= 0) continue
     const k = part.slice(0, idx).trim()
     const v = part.slice(idx + 1).trim()
-    if (k) out[k] = decodeURIComponent(v)
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v)
+      } catch {
+        out[k] = v
+      }
+    }
   }
   return out
 }
@@ -83,6 +89,34 @@ export function normalizeTargetUrl(raw: string): string {
     throw new Error('目标地址缺少主机名')
   }
   return parsed.toString().replace(/\/+$/, '')
+}
+
+export function joinOriginPath(baseUrl: string, relPath: string, search = ''): URL {
+  const originBase = new URL(baseUrl)
+  const raw = (relPath || '/').trim()
+  if (raw.startsWith('//') || raw.includes('\\') || raw.includes('\r') || raw.includes('\n')) {
+    throw new Error('请求路径不合法')
+  }
+  const cleanRel = raw.startsWith('/') ? raw : '/' + raw
+  for (const seg of cleanRel.split('/')) {
+    if (seg === '..') throw new Error('请求路径不允许上级目录穿越')
+    try {
+      const dec = decodeURIComponent(seg)
+      if (dec === '..' || dec.includes('/') || dec.includes('\\')) {
+        throw new Error('请求路径不允许上级目录穿越')
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('穿越')) throw err
+    }
+  }
+  const basePath = originBase.pathname.replace(/\/+$/, '')
+  const target = new URL(originBase.origin)
+  target.pathname = basePath ? `${basePath}${cleanRel}` : cleanRel
+  target.search = search || ''
+  if (target.origin !== originBase.origin) {
+    throw new Error('目标源站不匹配')
+  }
+  return target
 }
 
 export function requestOrigin(req: Request, env: Env): string {

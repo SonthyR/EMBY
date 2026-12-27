@@ -1,4 +1,4 @@
-import { decryptSecret, randomUUIDv4, sha256Hex } from './crypto.ts'
+import { decryptSecret, randomUUIDv4, sha256Hex, timingSafeEqualString } from './crypto.ts'
 import { pushEdgeCtrl, resolveForcedEdgeNode } from './edges.ts'
 import { jsonErr, jsonOK, readJsonBody, requestOrigin } from './http.ts'
 import { notifyTelegramFailure } from './telegram.ts'
@@ -374,7 +374,7 @@ export async function handleAgentKeepAliveReport(req: Request, env: Env): Promis
   const bearer = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim()
   if (nodeId <= 0 || !bearer) return jsonErr(401, 'unauthorized')
   const node = await env.DB.prepare('SELECT * FROM edge_nodes WHERE id=?').bind(nodeId).first<EdgeNodeRow>()
-  if (!node || (await sha256Hex(bearer)) !== node.token_hash) {
+  if (!node || !timingSafeEqualString(await sha256Hex(bearer), node.token_hash)) {
     return jsonErr(401, 'invalid node credentials')
   }
 
@@ -467,7 +467,19 @@ export async function handleAgentKeepAliveReport(req: Request, env: Env): Promis
 
 // Scheduled Cloudflare Cron entry (runs every 30 min — fixed schedule, never skips recent human watch!)
 export async function runScheduledKeepAlive(env: Env): Promise<{ dispatched: number; failed: number }> {
-  const origin = (env.PUBLIC_URL || '').trim()
+  let origin = (env.PUBLIC_URL || '').trim().replace(/\/+$/, '')
+  if (!origin) {
+    const tg = await env.DB.prepare('SELECT public_url FROM telegram_settings WHERE id=1').first<{ public_url: string }>()
+    origin = (tg?.public_url || '').trim().replace(/\/+$/, '')
+  }
+  // Auto-release stale running flags (> 45 min) so crashed edge agents never wedge cron runs.
+  const staleCutoff = new Date(Date.now() - 45 * 60 * 1000).toISOString()
+  await env.DB.prepare(
+    `UPDATE site_keepalive_settings SET running=0, running_since='' WHERE running=1 AND (running_since='' OR running_since <= ?)`,
+  )
+    .bind(staleCutoff)
+    .run()
+
   const nowIso = new Date().toISOString()
   const due = await env.DB.prepare(
     `SELECT s.* FROM sites s

@@ -121,6 +121,15 @@ func directRedirectCacheKey(siteID int64, sessionHash, clientIP string, r *http.
 		"tag",
 		"videocodec",
 		"audiocodec",
+		"starttimeticks",
+		"maxstreamingbitrate",
+		"videobitrate",
+		"audiobitrate",
+		"maxwidth",
+		"maxheight",
+		"subtitlemethod",
+		"transcodingprotocol",
+		"segmentcontainer",
 	}
 	var queryParts []string
 	for k, vals := range q {

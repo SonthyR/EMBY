@@ -136,6 +136,7 @@ function onTouchStart(index: number) {
 }
 function onTouchMove(event: TouchEvent) {
   if (draggingIdx.value === null || !dragListEl.value) return
+  if (event.cancelable) event.preventDefault()
   const touch = event.touches[0]
   if (!touch) return
   const rows = Array.from(dragListEl.value.querySelectorAll<HTMLElement>('[data-form-drag-row]'))
@@ -166,7 +167,7 @@ async function loadAccounts() {
       try {
         accounts[site.id] = await sitesApi.accounts(site.id)
       } catch {
-        accounts[site.id] = []
+        /* do not cache transient errors so next drawer open retries */
       }
     }),
   )
@@ -361,7 +362,7 @@ async function save() {
           v-if="assignedSites.length"
           ref="dragListEl"
           class="drag-sites"
-          @touchmove.prevent="onTouchMove"
+          @touchmove="onTouchMove"
           @touchend="onTouchEnd"
           @touchcancel="onTouchEnd"
         >
