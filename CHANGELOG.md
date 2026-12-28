@@ -1,5 +1,31 @@
 # 更新记录
 
+## v1.13.5
+
+- **仪表盘交互全面重构（方案一：曜石指挥台 + 等高 7:5 作战区 + 底部三列工作带 + 升级版深度统计）**：
+  - **曜石指挥台 Hero**：收口原先与图表重复的 4 张白底 KPI 卡片，顶部一栏集成实时上下行速率、在线流与设备数、本周期流量、从机卸载分担比例（无从机时自适应展示「主机直出」）与运行中站点。
+  - **可折叠运行提醒条（全绿自动隐藏）**：自动聚合离线边缘节点、三网熔断、晚高峰自适应选路避让链路、请求日志异常与临期/超额分享账号，展开即可一键直达对应排查页。
+  - **等高 7:5 实时作战区**：左侧带宽趋势新增窗口峰值/均值统计；右侧「正在观影」桌面端与左侧图表严格等高锁死，内置「观影 / 待机」双标签原地切换（播放卡新增进度条与左侧状态色条，待机改为紧凑单行分组列表）、防误触二次确认踢出，以及右下角「全部设备明细」宽幅弹窗。
+  - **底部三列工作带与深度统计升级**：底部三列并排呈现「节点实时负载」、「可点击直达 `/sites?site=ID` 的站点流量排行」与「系统脉搏 + 带刻度与悬停读数的 24 小时请求柱图」；「深度统计」Tab 新增节点堆叠卸载条、账号预警筛选与配额进度条、近 14 天峰值单日 KPI 及移动端友好稀疏横轴刻度。
+- **全栈安全审计加固与高危缺陷修复（Go 主控/从机 + Vue 3 前端 + Cloudflare Workers 主控）**：
+  - **Go 主控与从机（严重/高危修复）**：
+    - 修复 `edgeNodeRuntime.reload()` 与 `applyIdempotentEdgeTrafficBatch()` 在单连接 SQLite（`MaxOpenConns(1)`）下的 **AB-BA 死锁**；修复删站后从机心跳因 `traffic_logs` 外键冲突永久离线（毒丸 DoS）。
+    - 加固从机 `fetchUpstream` 重定向安全：跨域跳转严格剥离 `sites.upstream_headers` 与 Emby 鉴权头（仅保留 `User-Agent` 及 Range/Accept 头），并拦截内网/回环/云元数据（`169.254.169.254`）与 HTTPS 降级（公网源站启用 DNS 固定拨号）；同步收紧 KeepAlive 重定向 SSRF 校验（DNS 失败 fail-closed、内网源站禁止跳回环/元数据）并为从机本地 KeepAlive 补齐总超时与读空闲超时。
+    - 停用从机心跳不再下发通配符 TLS 私钥（`TLSKeyPEM`）或写入流量计费/质量评分/告警状态；从机自更新新增防降级（`versionNewer`）与仅限 HTTPS 重定向校验；`autoTLSListener` 扩容至 1024 并发、缩短首字节探测超时至 2s 并增加单 IP 并发上限。
+    - 补齐 `MERIDIAN_SECRET_KEY` 全表凭据迁移（含 `site_accounts` / `share_users` / `share_user_sessions` / `edge_nodes`），备份恢复支持 `oldJWT` 回退解密、完整打包/恢复 `edge-tls/` 通配符证书（`include_tls=false` 时保留 `edge_tls_settings`）、扩展临时密钥恢复检查范围并将恢复上传读超时放宽至 10 分钟。
+    - 修复 `/api/redeem/register` 未验卡密即枚举管理员用户名及 `bcrypt` CPU 放大问题；`/api/me/login` 对不存在账号补充恒定时间 `bcrypt` 与限流记次，并禁止停用分享账号登录或修改设置；CSRF/CORS 同源校验新增 HTTPS 协议一致性检查；修复 `asset_cache` 超限回退连接泄漏、`speedtest` 写超时残留、`handleEgressWebSocket` 拨号上下文与弹幕响应计流。
+  - **Go `v1.13.4` 新功能精准修正**：
+    - 自动选节点：`classifyAdaptiveTimeBucket` 统一转为北京时间（UTC+8），修正 Docker UTC 容器晚高峰时段偏移；票据内嵌主控识别的 `ISPGroup` 避免默认落入 `other` 组；跳过主控直连（`node_id=0`）黑洞误杀并将快速重拉最小窗口提高至 8s、排除 `< 1 MiB` 探测 Range 与负差值；严格钳制心跳 `QualityEvents` 浮点/长度/用户存在性并在删用户时清理评分；质量评估排除源站瓶颈、限速多连接、中途踢下线与短片正常 EOF 误伤；`DELETE` 接口严格校验畸形查询参数。
+    - 跨服收藏：为 `Season` 增加独立剧集+季号索引防串剧污染；`buildCanonicalMediaKey` 区分非电影命名空间防 TMDB ID 撞车；列表透传 `ParentId` 并精确扣减失联条目总数；解析超时不再污染 15 分钟负缓存；非隔离模式写收藏及切服均同步失效 `homeMetadataCache`。
+    - 无缝续传：统一将 `tryResume` 所有提前中止路径的 `io.EOF` 规范为 `io.ErrUnexpectedEOF`；重连前先释放旧连接避免单流限额源站拒连；补齐 `newResp.Body == nil` 保护、瞬时 5xx/429 重试、`Close()` 取消重连与 206 空体拦截。
+  - **Vue 3 前端修复**：
+    - 修复 `SiteDetail.vue` 一键设为主线路发送后端拒绝的 `keep_existing` / `playback_mode: 'proxy'` / `null` 发现源导致 400 错误，及诊断中途切站按钮永久锁死问题。
+    - 修复 `MyAccountView.vue` / `ShareUserDetail.vue` 分页删空陷入空白页、删空单站筛选器卡死与最近在追预览过期；修复 `IspRoutesView.vue` 加载/清空竞态与晚高峰 `HH:MM` 格式校验、`EdgeNodesView.vue` 重置令牌后部署命令缓存陈旧、`RedeemCodesPanel.vue` 续期校验，以及原生 `fetch` 401 统一登出与列表请求代次保护。
+  - **Cloudflare Workers 主控全面加固与 `v1.13.4` 对齐**：
+    - 修复切服后 `share_user_sessions` 未限定 `site_id` 导致的跨站上游 Emby AccessToken 泄露，以及 `PUT /api/me/sites/order`、`POST /api/me/redeem` 漏返 `servers` 字段与 `all_sites=1` 忽略自定义排序问题。
+    - 补齐全局同源 CSRF 校验、`SameSite=Strict` 与安全响应头、隐藏 500 内部报错、D1 认证限流、改密立即作废旧 JWT（绑定密码哈希指纹）与 Emby 会话、大小写无关 Emby Token 提取、防下载绕过拦截及非大陆/运营商/客户端过滤/站点配额/并发路数策略执行。
+    - 弹幕代理增加 `redirect: 'manual'` 并剥离出口标记头；`GET /api/edge-nodes` 列表不再暴露明文从机令牌；补齐 `/api/me/favorites`、`/api/share-users/{id}/favorites`、`/api/isp-routes/adaptive-scores` 与 `/api/danmaku-sources/test` 接口并持久化自适应选路配置。
+
 ## v1.13.4
 
 - **按用户实时网络质量全自动选节点（稳健型 · 平峰/晚高峰双桶记忆 · 优先级与负载均衡双策略兼容）**：

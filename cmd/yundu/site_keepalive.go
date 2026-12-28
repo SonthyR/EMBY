@@ -2007,7 +2007,8 @@ func keepAliveHostIsPrivate(ctx context.Context, host string) bool {
 	defer cancel()
 	addrs, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
 	if err != nil || len(addrs) == 0 {
-		return false
+		// Fail closed on DNS lookup failures so unreachable/spoofed hosts cannot bypass SSRF checks.
+		return true
 	}
 	for _, addr := range addrs {
 		if !dynamicIPIsPublic(addr.Unmap()) {
@@ -2015,6 +2016,30 @@ func keepAliveHostIsPrivate(ctx context.Context, host string) bool {
 		}
 	}
 	return false
+}
+
+func keepAliveResolveCandidateIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil, errors.New("空的视频流主机名")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{addr.Unmap()}, nil
+	}
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
+	if err != nil || len(addrs) == 0 {
+		return nil, errors.New("无法解析视频流重定向目标地址")
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		out = append(out, a.Unmap())
+	}
+	return out, nil
 }
 
 func keepAliveURLAllowed(ctx context.Context, origin, candidate *url.URL) error {
@@ -2027,10 +2052,28 @@ func keepAliveURLAllowed(ctx context.Context, origin, candidate *url.URL) error 
 	if origin.Scheme == "https" && candidate.Scheme != "https" {
 		return errors.New("拒绝跨站 HTTPS 降级为 HTTP")
 	}
-	// If the configured Emby origin itself is public, block cross-host pivots
-	// into loopback, RFC1918, or link-local/cloud metadata addresses.
-	if !keepAliveHostIsPrivate(ctx, origin.Hostname()) && keepAliveHostIsPrivate(ctx, candidate.Hostname()) {
-		return errors.New("拒绝跳转到内网或本地地址")
+	originIsLoopback := edgeHostIsLoopback(origin.Hostname())
+	originIsPublic := !keepAliveHostIsPrivate(ctx, origin.Hostname())
+	addrs, err := keepAliveResolveCandidateIPs(ctx, candidate.Hostname())
+	if err != nil {
+		if originIsPublic {
+			return errors.New("拒绝跳转到无法解析的地址")
+		}
+		return nil
+	}
+	for _, addr := range addrs {
+		// Unconditionally block link-local / cloud metadata / unspecified addresses on cross-host redirects.
+		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
+			return errors.New("拒绝跳转到元数据或链路本地地址")
+		}
+		// Prevent RFC1918/LAN origins from pivoting to localhost/panel loopback.
+		if addr.IsLoopback() && !originIsLoopback {
+			return errors.New("拒绝跳转到本地回环地址")
+		}
+		// Public Emby origins must never pivot to private/non-public addresses.
+		if originIsPublic && !dynamicIPIsPublic(addr) {
+			return errors.New("拒绝跳转到内网或本地地址")
+		}
 	}
 	return nil
 }
@@ -2048,11 +2091,13 @@ func (m *siteKeepAliveManager) openKeepAliveStream(
 	if ua == "" {
 		ua = presetKeepAliveClientIdentity(keepAliveClientProfileInfuse).UserAgent
 	}
+	originIsPublic := bundle != nil && bundle.target != nil && !keepAliveHostIsPrivate(ctx, bundle.target.Hostname())
 	cur := initialURL
 	for hop := 0; hop <= keepAliveMaxRedirects; hop++ {
 		if err := keepAliveURLAllowed(ctx, bundle.target, cur); err != nil {
 			return nil, err
 		}
+		sameOrigin := sameRedirectAuthority(bundle.target, cur)
 		// #nosec G704 -- stream URL originates from the configured Emby site and redirect hops validate cross-host targets and strip Emby auth headers.
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur.String(), nil)
 		if err != nil {
@@ -2066,7 +2111,7 @@ func (m *siteKeepAliveManager) openKeepAliveStream(
 		}
 		// Only send Emby credentials and custom site headers to the configured origin authority.
 		// Cross-host 302 targets (e.g. 115 / Aliyun / CDN) must never receive Emby auth tokens.
-		if sameRedirectAuthority(bundle.target, cur) {
+		if sameOrigin {
 			req.Header.Set("X-Emby-Authorization", authHeader)
 			if token != "" {
 				req.Header.Set("X-Emby-Token", token)
@@ -2077,15 +2122,49 @@ func (m *siteKeepAliveManager) openKeepAliveStream(
 			bundle.headers.apply(req.Header, cur)
 		}
 
-		// #nosec G704 -- initialURL is from the configured site upstream and redirect hops validate cross-host targets and strip Emby auth headers.
-		resp, err := client.Do(req)
+		// Pin DNS for direct cross-host redirects from public origins (avoids DNS rebinding TOCTOU)
+		// while preserving edge-egress or custom mock transports when present.
+		var pinnedTr *http.Transport
+		var resp *http.Response
+		_, isStdTransport := client.Transport.(*http.Transport)
+		if !sameOrigin && originIsPublic && (client.Transport == nil || isStdTransport) {
+			if normalized, normErr := normalizeDynamicURL(cur.String()); normErr == nil {
+				if localIPs, ipErr := snapshotDynamicInterfaceIPs(net.InterfaceAddrs); ipErr == nil {
+					selfPolicy := &dynamicSelfTargetPolicy{
+						deniedHosts:    map[string]struct{}{},
+						localIPs:       localIPs,
+						interfaceAddrs: net.InterfaceAddrs,
+					}
+					if pinnedIPs, resErr := resolveDynamicURLIPs(ctx, nil, normalized, maxDynamicResolvedIPCount, selfPolicy); resErr == nil {
+						dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: -1}
+						if tr, trErr := newDynamicTransportWithDialer(normalized, pinnedIPs, dialer.DialContext, selfPolicy); trErr == nil {
+							pinnedTr = tr
+						}
+					}
+				}
+			}
+		}
+		if pinnedTr != nil {
+			req.Host = cur.Host
+			req.Close = true
+			resp, err = pinnedTr.RoundTrip(req)
+		} else {
+			// #nosec G704 -- initialURL is from the configured site upstream and redirect hops validate cross-host targets and strip Emby auth headers.
+			resp, err = client.Do(req)
+		}
 		if err != nil {
+			if pinnedTr != nil {
+				pinnedTr.CloseIdleConnections()
+			}
 			return nil, err
 		}
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			loc := strings.TrimSpace(resp.Header.Get("Location"))
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
+			if pinnedTr != nil {
+				pinnedTr.CloseIdleConnections()
+			}
 			if loc == "" {
 				return nil, fmt.Errorf("视频流重定向缺少 Location（HTTP %d）", resp.StatusCode)
 			}
@@ -2103,7 +2182,13 @@ func (m *siteKeepAliveManager) openKeepAliveStream(
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
+			if pinnedTr != nil {
+				pinnedTr.CloseIdleConnections()
+			}
 			return nil, fmt.Errorf("视频流返回 HTTP %d", resp.StatusCode)
+		}
+		if pinnedTr != nil {
+			resp.Body = &transportCloserBody{ReadCloser: resp.Body, transport: pinnedTr}
 		}
 		return resp, nil
 	}

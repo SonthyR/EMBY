@@ -183,18 +183,44 @@ func ensureEdgeNodeSchema(ctx context.Context, conn *sql.Conn) error {
 }
 
 // reencryptEdgeNodeSecrets moves edge node secrets to a new credential key during backup restore.
-func reencryptEdgeNodeSecrets(tx *sql.Tx, oldKey, newKey []byte) error {
-	if hasTable, err := backupSQLiteColumnExists(tx, "edge_tls_settings", "cf_token_ciphertext"); err == nil && hasTable {
+func reencryptEdgeNodeSecrets(tx *sql.Tx, oldKeys [][]byte, newKey []byte) error {
+	decryptKeys := make([][]byte, 0, len(oldKeys)+1)
+	for _, k := range oldKeys {
+		if len(k) > 0 {
+			decryptKeys = append(decryptKeys, k)
+		}
+	}
+	if len(newKey) > 0 {
+		decryptKeys = append(decryptKeys, newKey)
+	}
+	if hasTable, err := backupSQLiteColumnExists(tx, "edge_tls_settings", "cf_token_ciphertext"); err != nil {
+		return err
+	} else if hasTable {
 		var cipher string
-		if err := tx.QueryRow(`SELECT cf_token_ciphertext FROM edge_tls_settings WHERE id=1`).Scan(&cipher); err == nil && cipher != "" {
-			plain, decErr := decryptPanelACMETokenWithSecret(cipher, oldKey)
-			if decErr != nil {
-				plain, decErr = decryptPanelACMETokenWithSecret(cipher, newKey)
+		if err := tx.QueryRow(`SELECT cf_token_ciphertext FROM edge_tls_settings WHERE id=1`).Scan(&cipher); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if cipher != "" {
+			var plain string
+			var decErr error
+			for _, key := range decryptKeys {
+				plain, decErr = decryptPanelACMETokenWithSecret(cipher, key)
+				if decErr == nil {
+					break
+				}
 			}
 			if decErr != nil {
-				_, _ = tx.Exec(`UPDATE edge_tls_settings SET cf_token_ciphertext='' WHERE id=1`)
-			} else if reenc, encErr := encryptPanelACMETokenWithSecret(plain, newKey); encErr == nil {
-				_, _ = tx.Exec(`UPDATE edge_tls_settings SET cf_token_ciphertext=? WHERE id=1`, reenc)
+				if _, err := tx.Exec(`UPDATE edge_tls_settings SET cf_token_ciphertext='' WHERE id=1`); err != nil {
+					return err
+				}
+			} else {
+				reenc, encErr := encryptPanelACMETokenWithSecret(plain, newKey)
+				if encErr != nil {
+					return fmt.Errorf("无法迁移从机自动 HTTPS Cloudflare Token: %w", encErr)
+				}
+				if _, err := tx.Exec(`UPDATE edge_tls_settings SET cf_token_ciphertext=? WHERE id=1`, reenc); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -220,7 +246,7 @@ func reencryptEdgeNodeSecrets(tx *sql.Tx, oldKey, newKey []byte) error {
 		if item.cipher == "" {
 			continue
 		}
-		plain, err := decryptSiteAccountSecretWithSecrets(item.cipher, [][]byte{oldKey, newKey})
+		plain, err := decryptSiteAccountSecretWithSecrets(item.cipher, decryptKeys)
 		if err != nil {
 			item.cipher = ""
 		} else if item.cipher, err = encryptSiteAccountSecretWithSecret(plain, newKey); err != nil {
@@ -364,6 +390,7 @@ type edgePlaybackTicket struct {
 	ShareUserID  int64                   `json:"u,omitempty"`
 	TokenHash    string                  `json:"th,omitempty"`
 	ClientIP     string                  `json:"cip,omitempty"`
+	ISPGroup     string                  `json:"isp,omitempty"`
 	IPCheckMode  string                  `json:"icm,omitempty"`
 	SpeedMbps    int                     `json:"sp,omitempty"`
 	TargetURL    string                  `json:"t"`
@@ -963,6 +990,11 @@ func (rt *edgeNodeRuntime) reload() error {
 
 	speedMap := rt.loadSpeedMetricsFromDB()
 	ispProbeCfg := rt.db.loadISPProbeSettings()
+	// Reload adaptive config BEFORE acquiring rt.mu to preserve lock order
+	// (never acquire SQLite MaxOpenConns(1) while holding rt.mu).
+	if rt.adaptive != nil {
+		rt.adaptive.reloadConfigOnly()
+	}
 
 	var (
 		mName        = defaultMasterNodeName
@@ -1095,9 +1127,6 @@ func (rt *edgeNodeRuntime) reload() error {
 	rt.edgeBindClientIP = edgeBindClientIP
 	rt.edgeBindClientIPMode = edgeBindClientIPMode
 	rt.ispProbe = ispProbeCfg
-	if rt.adaptive != nil {
-		rt.adaptive.reloadConfigOnly()
-	}
 	return nil
 }
 
@@ -3454,6 +3483,39 @@ func (a *App) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		detectedIP = ""
 	}
 
+	if !nodeEnabled {
+		// Disabled edge nodes must not mutate billing/routing/alert state or
+		// receive wildcard TLS private keys, probe targets, or speedtest jobs.
+		a.pm.edges.mu.Lock()
+		node.lastSeen = now
+		if req.Version != "" && len(req.Version) <= 64 {
+			node.agentVersion = req.Version
+		}
+		node.tlsActive = req.TLSActive
+		node.activeStreams = max(0, req.ActiveStreams)
+		node.currentBps = max(int64(0), req.CurrentBps)
+		node.memoryBytes = req.MemoryBytes
+		if req.UptimeSec >= 0 {
+			node.uptimeSec = req.UptimeSec
+		}
+		a.pm.edges.mu.Unlock()
+
+		resp := agentHeartbeatResponse{
+			OK:                       true,
+			NodeEnabled:              false,
+			BlockedUsers:             []int64{},
+			RevokedHashes:            []string{},
+			UserSpeedLimits:          map[int64]int{},
+			TrafficBatchAckSupported: true,
+		}
+		if a.pm.shares != nil {
+			resp.BlockedUsers, resp.RevokedHashes, resp.UserSpeedLimits = a.pm.shares.agentSyncSnapshot(now)
+		}
+		w.Header().Set(edgeMasterTrafficBatchAckHeader, "1")
+		a.jsonOK(w, resp)
+		return
+	}
+
 	billingMode := trafficBillingModeBidirectional
 	if a.db != nil {
 		billingMode = a.db.currentSystemSettings().TrafficBillingMode
@@ -3529,8 +3591,27 @@ func (a *App) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 			if ev.ShareUserID <= 0 {
 				continue
 			}
-			ispGrp := a.pm.edges.lookupISPGroup(ev.ClientIP)
-			if ispGrp == "" {
+			// Verify share user exists to prevent orphaned/forged user_node_quality entries.
+			userExists := false
+			if a.pm.shares != nil {
+				a.pm.shares.mu.RLock()
+				_, userExists = a.pm.shares.users[ev.ShareUserID]
+				a.pm.shares.mu.RUnlock()
+			}
+			if !userExists && a.db != nil && a.db.db != nil {
+				var dummy int
+				if a.db.db.QueryRow(`SELECT 1 FROM share_users WHERE id=?`, ev.ShareUserID).Scan(&dummy) == nil {
+					userExists = true
+				}
+			}
+			if !userExists {
+				continue
+			}
+			ispGrp := strings.TrimSpace(ev.ISPGroup)
+			if !validISPGroup(ispGrp) {
+				ispGrp = a.pm.edges.lookupISPGroup(ev.ClientIP)
+			}
+			if !validISPGroup(ispGrp) {
 				ispGrp = ispGroupOther
 			}
 			a.pm.edges.adaptive.recordQualityEvent(ev.ShareUserID, ispGrp, nodeID, ev.Status, ev.Reason, ev.RTTMs, ev.RetransRate, ev.AvgBps, schedNow)
@@ -3747,9 +3828,6 @@ func (a *App) applyIdempotentEdgeTrafficBatch(
 		if report.ShareUserID > 0 && billed > 0 {
 			userTotals[report.ShareUserID] += billed
 		}
-		if a.pm != nil && a.pm.edges != nil && a.pm.edges.adaptive != nil && report.ShareUserID > 0 && report.BytesOut > 0 {
-			a.pm.edges.adaptive.recordUserNodeTraffic(report.ShareUserID, nodeID, report.BytesOut)
-		}
 	}
 
 	tx, err := a.db.db.Begin()
@@ -3770,7 +3848,8 @@ func (a *App) applyIdempotentEdgeTrafficBatch(
 		return affErr
 	}
 	if affected == 0 {
-		// Already committed in SQLite (for example before a master restart).
+		// Release SQLite connection BEFORE acquiring edges.mu to avoid AB-BA deadlock.
+		_ = tx.Rollback()
 		a.pm.edges.mu.Lock()
 		node.rememberTrafficBatchLocked(batchID)
 		a.pm.edges.mu.Unlock()
@@ -3794,6 +3873,14 @@ func (a *App) applyIdempotentEdgeTrafficBatch(
 	}
 	minute := trafficMinuteBucket(now)
 	for siteID, sd := range siteTotals {
+		var siteExists int
+		if err := tx.QueryRow(`SELECT 1 FROM sites WHERE id=?`, siteID).Scan(&siteExists); errors.Is(err, sql.ErrNoRows) {
+			// Skip sites deleted while traffic was in flight on the edge node so
+			// FK constraints never poison-pill this heartbeat batch forever.
+			continue
+		} else if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(
 			`INSERT INTO traffic_logs (site_id, bytes_in, bytes_out, requests, recorded_at)
 			 VALUES (?,?,?,?,?)
@@ -3827,6 +3914,13 @@ func (a *App) applyIdempotentEdgeTrafficBatch(
 	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if a.pm != nil && a.pm.edges != nil && a.pm.edges.adaptive != nil {
+		for _, report := range reports {
+			if report.ShareUserID > 0 && report.BytesOut > 0 {
+				a.pm.edges.adaptive.recordUserNodeTraffic(report.ShareUserID, nodeID, report.BytesOut)
+			}
+		}
 	}
 
 	// Update in-memory persisted mirrors strictly AFTER durable SQLite commit.

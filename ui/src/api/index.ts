@@ -1,4 +1,4 @@
-import { api } from './client'
+import { api, notifyUnauthorized } from './client'
 import type {
   AdaptiveRouteScoresResponse,
   AuthCheck,
@@ -274,6 +274,10 @@ export const sitesApi = {
   iconUrl: (siteId: number, rev = 0) => `/api/sites/${id(siteId)}/icon${rev ? `?v=${rev}` : ''}`,
   async iconMeta(siteId: number): Promise<{ hasIcon: boolean; source: 'custom' | 'auto' | 'default' }> {
     const res = await fetch(`/api/sites/${id(siteId)}/icon`, { credentials: 'same-origin', cache: 'no-store' })
+    if (res.status === 401) {
+      notifyUnauthorized()
+      throw new Error('登录已过期，请重新登录')
+    }
     const raw = (res.headers.get('X-Site-Icon-Source') || 'default') as 'custom' | 'auto' | 'default'
     return { hasIcon: res.status === 200, source: raw }
   },
@@ -294,6 +298,10 @@ export const sitesApi = {
       headers: { 'Content-Type': blob.type || 'image/png' },
       body: blob,
     })
+    if (res.status === 401) {
+      notifyUnauthorized()
+      throw new Error('登录已过期，请重新登录')
+    }
     const data = await res.json().catch(() => null)
     if (!res.ok) throw new Error(data?.error || '上传图标失败')
     return data
@@ -311,6 +319,10 @@ export const sitesApi = {
     const query = new URLSearchParams({ format, include_accounts: String(includeAccounts), include_passwords: String(includePasswords) })
     if (mode) query.set('line_mode', mode)
     const response = await fetch('/api/site-data/export?' + query.toString(), { credentials: 'same-origin' })
+    if (response.status === 401) {
+      notifyUnauthorized()
+      throw new Error('登录已过期，请重新登录')
+    }
     if (!response.ok) {
       let message = '导出失败'
       try {
@@ -529,6 +541,10 @@ export const clientBrandingApi = {
       headers: { 'Content-Type': blob.type || 'image/png' },
       body: blob,
     })
+    if (res.status === 401) {
+      notifyUnauthorized()
+      throw new Error('登录已过期，请重新登录')
+    }
     const data = await res.json().catch(() => null)
     if (!res.ok) throw new Error(data?.error || '上传图标失败')
     return data

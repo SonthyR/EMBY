@@ -3210,10 +3210,19 @@ func (rt *shareUserRuntime) resetTraffic(userID int64) error {
 // be decrypted is dropped rather than failing the restore: the stored bcrypt
 // hash still verifies the password, and an orphaned session only needs a new
 // sign-in.
-func reencryptShareSecrets(tx *sql.Tx, oldKey, newKey []byte) error {
+func reencryptShareSecrets(tx *sql.Tx, oldKeys [][]byte, newKey []byte) error {
 	hasUsers, err := backupSQLiteColumnExists(tx, "share_users", "password_ciphertext")
 	if err != nil || !hasUsers {
 		return err
+	}
+	decryptKeys := make([][]byte, 0, len(oldKeys)+1)
+	for _, k := range oldKeys {
+		if len(k) > 0 {
+			decryptKeys = append(decryptKeys, k)
+		}
+	}
+	if len(newKey) > 0 {
+		decryptKeys = append(decryptKeys, newKey)
 	}
 	type secretUpdate struct {
 		key    string
@@ -3234,7 +3243,7 @@ func reencryptShareSecrets(tx *sql.Tx, oldKey, newKey []byte) error {
 			if item.cipher == "" {
 				continue
 			}
-			plain, err := decryptSiteAccountSecretWithSecrets(item.cipher, [][]byte{oldKey, newKey})
+			plain, err := decryptSiteAccountSecretWithSecrets(item.cipher, decryptKeys)
 			if err != nil {
 				item.cipher = ""
 			} else if item.cipher, err = encryptSiteAccountSecretWithSecret(plain, newKey); err != nil {

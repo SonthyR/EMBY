@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -260,19 +261,58 @@ type autoTLSListener struct {
 	net.Listener
 	getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 
-	mu       sync.Mutex
-	started  bool
-	closed   bool
-	acceptCh chan net.Conn
-	errCh    chan error
-	closedCh chan struct{}
+	mu        sync.Mutex
+	started   bool
+	closed    bool
+	acceptCh  chan net.Conn
+	errCh     chan error
+	closedCh  chan struct{}
+	ipPeeks   map[string]int
+	ipPeeksMu sync.Mutex
 }
 
-const autoTLSMaxConcurrentPeeks = 256
+const (
+	autoTLSMaxConcurrentPeeks = 1024
+	autoTLSMaxPerIPPeeks      = 16
+	autoTLSPeekTimeout        = 2 * time.Second
+)
+
+func (l *autoTLSListener) acquireIPPeekSlot(remoteAddr net.Addr) (string, bool) {
+	if remoteAddr == nil {
+		return "", true
+	}
+	host := remoteAddr.String()
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	l.ipPeeksMu.Lock()
+	defer l.ipPeeksMu.Unlock()
+	if l.ipPeeks == nil {
+		l.ipPeeks = make(map[string]int)
+	}
+	if l.ipPeeks[host] >= autoTLSMaxPerIPPeeks {
+		return "", false
+	}
+	l.ipPeeks[host]++
+	return host, true
+}
+
+func (l *autoTLSListener) releaseIPPeekSlot(host string) {
+	if host == "" {
+		return
+	}
+	l.ipPeeksMu.Lock()
+	defer l.ipPeeksMu.Unlock()
+	if n := l.ipPeeks[host]; n <= 1 {
+		delete(l.ipPeeks, host)
+	} else {
+		l.ipPeeks[host] = n - 1
+	}
+}
 
 func (l *autoTLSListener) classifyConn(conn net.Conn) (net.Conn, bool) {
 	br := bufio.NewReaderSize(conn, 64)
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(autoTLSPeekTimeout))
 	first, err := br.Peek(1)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
@@ -307,10 +347,18 @@ func (l *autoTLSListener) acceptLoop(acceptCh chan net.Conn, errCh chan error, c
 			}
 			return
 		}
+		peerHost, ipAllowed := l.acquireIPPeekSlot(conn.RemoteAddr())
+		if !ipAllowed {
+			_ = conn.Close()
+			continue
+		}
 		select {
 		case sem <- struct{}{}:
-			go func(c net.Conn) {
-				defer func() { <-sem }()
+			go func(c net.Conn, host string) {
+				defer func() {
+					l.releaseIPPeekSlot(host)
+					<-sem
+				}()
 				wrapped, ok := l.classifyConn(c)
 				if !ok {
 					return
@@ -320,8 +368,9 @@ func (l *autoTLSListener) acceptLoop(acceptCh chan net.Conn, errCh chan error, c
 				case <-closedCh:
 					_ = wrapped.Close()
 				}
-			}(conn)
+			}(conn, peerHost)
 		default:
+			l.releaseIPPeekSlot(peerHost)
 			_ = conn.Close()
 		}
 	}
@@ -1766,12 +1815,17 @@ func (a *edgeAgent) handler() http.Handler {
 		buf := make([]byte, edgeAgentCopyBufSize)
 		var unreported int64
 		var totalWritten int64
+		var upstreamReadDur time.Duration
 		var earlyStallChecked bool
 		var earlyStallReported bool
 		var upstreamFailed bool
+		var kickedMidStream bool
+		var reachedCleanEOF bool
 		first := true
 		for {
+			readStart := time.Now()
 			n, readErr := streamReader.Read(buf)
+			upstreamReadDur += time.Since(readStart)
 			if n > 0 {
 				if limiter != nil {
 					if waitErr := limiter.wait(r.Context(), n); waitErr != nil {
@@ -1791,26 +1845,32 @@ func (a *edgeAgent) handler() http.Handler {
 					unreported = 0
 					// Mid-stream check so kicked/blocked users are cut off promptly.
 					if blocked, _ := a.isRequestBlocked(ticket); blocked {
+						kickedMidStream = true
 						break
 					}
 				}
 				if !earlyStallChecked && ticket.ShareUserID > 0 && time.Since(streamStart) >= 6*time.Second {
 					earlyStallChecked = true
+					elapsedNow := time.Since(streamStart)
+					upstreamSlow := elapsedNow > 0 && upstreamReadDur > elapsedNow*6/10
 					curTCP, hasCurTCP := readTCPStreamMetrics(clientConn)
-					eval := evaluateStreamQualitySample(startTCP, curTCP, hasStartTCP && hasCurTCP, totalWritten, time.Since(streamStart), effectiveLimitMbps, true)
-					if eval.Status == "stalled" {
+					eval := evaluateStreamQualitySample(startTCP, curTCP, hasStartTCP && hasCurTCP, totalWritten, elapsedNow, effectiveLimitMbps, true)
+					// Do not blame this edge node for low throughput when time was mostly spent
+					// waiting on a slow origin server (unless client-side TCP retransmissions are high).
+					if eval.Status == "stalled" && (!upstreamSlow || eval.RetransRate >= 0.08) {
 						earlyStallReported = true
 						a.recordQualityEvent(agentQualityEvent{
 							ShareUserID: ticket.ShareUserID,
 							SiteID:      ticket.SiteID,
 							ClientIP:    streamClientIP,
+							ISPGroup:    ticket.ISPGroup,
 							Status:      eval.Status,
 							Reason:      eval.Reason,
 							RTTMs:       eval.RTTMs,
 							RetransRate: eval.RetransRate,
 							AvgBps:      eval.AvgBps,
 							BytesSent:   totalWritten,
-							DurationMs:  time.Since(streamStart).Milliseconds(),
+							DurationMs:  elapsedNow.Milliseconds(),
 						}, true)
 					}
 				}
@@ -1819,7 +1879,9 @@ func (a *edgeAgent) handler() http.Handler {
 				}
 			}
 			if readErr != nil {
-				if readErr != io.EOF && r.Context().Err() == nil && !errors.Is(readErr, context.Canceled) {
+				if readErr == io.EOF {
+					reachedCleanEOF = true
+				} else if r.Context().Err() == nil && !errors.Is(readErr, context.Canceled) {
 					upstreamFailed = true
 					log.Printf("edge agent upstream stream interrupted (site #%d): %v", ticket.SiteID, readErr)
 				}
@@ -1833,15 +1895,19 @@ func (a *edgeAgent) handler() http.Handler {
 		if unreported > 0 || reqs > 0 {
 			a.recordTraffic(ticket.SiteID, ticket.ShareUserID, ticket.TokenHash, 0, unreported, reqs, false)
 		}
-		if ticket.ShareUserID > 0 && !upstreamFailed && !earlyStallReported {
+		if ticket.ShareUserID > 0 && !upstreamFailed && !kickedMidStream && !earlyStallReported {
 			endTCP, hasEndTCP := readTCPStreamMetrics(clientConn)
 			elapsed := time.Since(streamStart)
+			upstreamSlow := elapsed > 0 && upstreamReadDur > elapsed*6/10
 			eval := evaluateStreamQualitySample(startTCP, endTCP, hasStartTCP && hasEndTCP, totalWritten, elapsed, effectiveLimitMbps, false)
-			if eval.Status != "" {
+			// Skip negative score on cleanly completed tiny files or origin-bottlenecked slow reads.
+			if eval.Status != "" && !(reachedCleanEOF && totalWritten < (512<<10) && eval.Status == "stalled") &&
+				!(upstreamSlow && eval.Status != "good" && eval.RetransRate < 0.06) {
 				a.recordQualityEvent(agentQualityEvent{
 					ShareUserID: ticket.ShareUserID,
 					SiteID:      ticket.SiteID,
 					ClientIP:    streamClientIP,
+					ISPGroup:    ticket.ISPGroup,
 					Status:      eval.Status,
 					Reason:      eval.Reason,
 					RTTMs:       eval.RTTMs,
@@ -1925,20 +1991,65 @@ func (a *edgeAgent) fetchUpstream(ctx context.Context, inbound *http.Request, in
 	if ticket.DynamicGuard != nil {
 		return a.fetchGuardedDynamicUpstream(ctx, inbound, initialURL, ticket, false)
 	}
+	originIsPublic := edgeHostAllPublicIPs(ctx, a.dynamicResolver, initialURL.Hostname())
+	originIsLoopback := edgeHostIsLoopback(initialURL.Hostname())
+	var selfTargets *dynamicSelfTargetPolicy
+	if originIsPublic {
+		if st, stErr := a.buildDynamicSelfTargetPolicy(nil); stErr == nil {
+			selfTargets = st
+		}
+	}
 	currentURL := initialURL
 	originAuthority := redirectHostKey(initialURL)
 	for hop := 0; hop <= edgeAgentMaxRedirects; hop++ {
-		// #nosec G704 -- currentURL comes from an AES-256-GCM ticket authenticated by the master's node token and scheme-validated to http/https.
+		sameOrigin := redirectHostKey(currentURL) == originAuthority
+		var pinnedTransport *http.Transport
+		if !sameOrigin {
+			if err := a.validateCrossOriginRedirectTarget(ctx, originIsPublic, originIsLoopback, currentURL, selfTargets); err != nil {
+				return nil, err
+			}
+			if originIsPublic {
+				normalized, normErr := normalizeDynamicURL(currentURL.String())
+				if normErr != nil {
+					return nil, fmt.Errorf("%w: %v", errEdgeDynamicTargetDenied, normErr)
+				}
+				pinnedIPs, resolveErr := resolveDynamicURLIPs(ctx, a.dynamicResolver, normalized, maxDynamicResolvedIPCount, selfTargets)
+				if resolveErr != nil {
+					return nil, fmt.Errorf("%w: %v", errEdgeDynamicTargetDenied, resolveErr)
+				}
+				dialFn := a.dynamicDial
+				if dialFn == nil {
+					dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: -1}
+					dialFn = dialer.DialContext
+				}
+				tr, trErr := newDynamicTransportWithDialer(normalized, pinnedIPs, dialFn, selfTargets)
+				if trErr != nil {
+					return nil, fmt.Errorf("%w: %v", errEdgeDynamicTargetDenied, trErr)
+				}
+				pinnedTransport = tr
+			}
+		}
+		// #nosec G704 -- currentURL comes from an AES-256-GCM ticket authenticated by the master's node token and cross-origin hops are SSRF-validated & DNS-pinned.
 		req, err := http.NewRequestWithContext(ctx, inbound.Method, currentURL.String(), nil)
 		if err != nil {
+			if pinnedTransport != nil {
+				pinnedTransport.CloseIdleConnections()
+			}
 			return nil, err
 		}
-		sameOrigin := redirectHostKey(currentURL) == originAuthority
-		for k, v := range ticket.Headers {
-			if !sameOrigin && isSensitiveEdgeRedirectHeader(k) {
-				continue
+		if sameOrigin {
+			for k, v := range ticket.Headers {
+				req.Header.Set(k, v)
 			}
-			req.Header.Set(k, v)
+		} else {
+			// Cross-origin redirects must NEVER receive Emby auth tokens or custom
+			// sites.upstream_headers secrets; only preserve User-Agent.
+			for k, v := range ticket.Headers {
+				if strings.EqualFold(strings.TrimSpace(k), "user-agent") && strings.TrimSpace(v) != "" {
+					req.Header.Set("User-Agent", v)
+					break
+				}
+			}
 		}
 		for _, passthrough := range []string{"Range", "If-Range", "Accept", "Accept-Encoding", "If-Modified-Since", "If-None-Match"} {
 			if vals := inbound.Header.Values(passthrough); len(vals) > 0 {
@@ -1952,27 +2063,161 @@ func (a *edgeAgent) fetchUpstream(ctx context.Context, inbound *http.Request, in
 				req.Header.Set("User-Agent", "Yundu-Agent/"+appVersion)
 			}
 		}
-		// #nosec G704 -- upstream media URL is authorized by the master's AES-GCM playback ticket.
-		resp, err := a.upstreamClient.Do(req)
+		var resp *http.Response
+		if pinnedTransport != nil {
+			req.Host = currentURL.Host
+			req.Close = true
+			resp, err = pinnedTransport.RoundTrip(req)
+		} else {
+			// #nosec G704 -- upstream media URL is authorized by the master's AES-GCM playback ticket.
+			resp, err = a.upstreamClient.Do(req)
+		}
 		if err != nil {
+			if pinnedTransport != nil {
+				pinnedTransport.CloseIdleConnections()
+			}
 			return nil, err
 		}
 		if !ticket.FollowRedir || !isEdgeRedirectStatus(resp.StatusCode) {
+			if pinnedTransport != nil {
+				resp.Body = &transportCloserBody{ReadCloser: resp.Body, transport: pinnedTransport}
+			}
 			return resp, nil
 		}
 		loc := strings.TrimSpace(resp.Header.Get("Location"))
 		if loc == "" {
+			if pinnedTransport != nil {
+				resp.Body = &transportCloserBody{ReadCloser: resp.Body, transport: pinnedTransport}
+			}
 			return resp, nil
 		}
 		next, parseErr := currentURL.Parse(loc)
 		if parseErr != nil || (next.Scheme != "http" && next.Scheme != "https") || next.Host == "" {
+			if pinnedTransport != nil {
+				resp.Body = &transportCloserBody{ReadCloser: resp.Body, transport: pinnedTransport}
+			}
 			return resp, nil
+		}
+		if currentURL.Scheme == "https" && next.Scheme != "https" && redirectHostKey(next) != originAuthority {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if pinnedTransport != nil {
+				pinnedTransport.CloseIdleConnections()
+			}
+			return nil, fmt.Errorf("%w: cross-origin HTTPS downgrade blocked", errEdgeDynamicTargetDenied)
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+		if pinnedTransport != nil {
+			pinnedTransport.CloseIdleConnections()
+		}
 		currentURL = next
 	}
 	return nil, errors.New("too many upstream redirects")
+}
+
+func edgeHostIsLoopback(host string) bool {
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func edgeHostAllPublicIPs(ctx context.Context, resolver dynamicIPResolver, host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" || edgeHostIsLoopback(host) {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return dynamicIPIsPublic(addr.Unmap())
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var ipAddrs []net.IPAddr
+	var err error
+	if resolver != nil {
+		ipAddrs, err = resolver.LookupIPAddr(lookupCtx, host)
+	} else {
+		ipAddrs, err = net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	}
+	if err != nil || len(ipAddrs) == 0 {
+		return false
+	}
+	for _, ipa := range ipAddrs {
+		addr, ok := netip.AddrFromSlice(ipa.IP)
+		if !ok || !dynamicIPIsPublic(addr.Unmap()) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *edgeAgent) validateCrossOriginRedirectTarget(ctx context.Context, originIsPublic, originIsLoopback bool, candidate *url.URL, selfTargets *dynamicSelfTargetPolicy) error {
+	if candidate == nil || (candidate.Scheme != "http" && candidate.Scheme != "https") || candidate.Host == "" {
+		return fmt.Errorf("%w: invalid redirect target", errEdgeDynamicTargetDenied)
+	}
+	host := strings.TrimSpace(candidate.Hostname())
+	if host == "" {
+		return fmt.Errorf("%w: empty redirect host", errEdgeDynamicTargetDenied)
+	}
+	if selfTargets != nil {
+		if err := selfTargets.validateNormalizedTarget(candidate); err != nil {
+			return fmt.Errorf("%w: %v", errEdgeDynamicTargetDenied, err)
+		}
+	}
+	checkAddr := func(addr netip.Addr) error {
+		addr = addr.Unmap()
+		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
+			return fmt.Errorf("%w: link-local/metadata redirect blocked", errEdgeDynamicTargetDenied)
+		}
+		if addr.IsLoopback() && !originIsLoopback {
+			return fmt.Errorf("%w: loopback redirect blocked", errEdgeDynamicTargetDenied)
+		}
+		if originIsPublic && !dynamicIPIsPublic(addr) {
+			return fmt.Errorf("%w: private IP redirect blocked", errEdgeDynamicTargetDenied)
+		}
+		if selfTargets != nil {
+			if err := selfTargets.validateIP(net.IP(addr.AsSlice())); err != nil {
+				return fmt.Errorf("%w: %v", errEdgeDynamicTargetDenied, err)
+			}
+		}
+		return nil
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return checkAddr(addr)
+	}
+	if edgeHostIsLoopback(host) && !originIsLoopback {
+		return fmt.Errorf("%w: localhost redirect blocked", errEdgeDynamicTargetDenied)
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var ipAddrs []net.IPAddr
+	var err error
+	if a.dynamicResolver != nil {
+		ipAddrs, err = a.dynamicResolver.LookupIPAddr(lookupCtx, host)
+	} else {
+		ipAddrs, err = net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	}
+	if err != nil || len(ipAddrs) == 0 {
+		if originIsPublic {
+			return fmt.Errorf("%w: redirect host DNS lookup failed", errEdgeDynamicTargetDenied)
+		}
+		return nil
+	}
+	for _, ipa := range ipAddrs {
+		addr, ok := netip.AddrFromSlice(ipa.IP)
+		if !ok {
+			return fmt.Errorf("%w: invalid resolved IP", errEdgeDynamicTargetDenied)
+		}
+		if err := checkAddr(addr); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type transportCloserBody struct {
@@ -2106,11 +2351,17 @@ func (a *edgeAgent) fetchGuardedDynamicUpstream(ctx context.Context, inbound *ht
 		req.Host = normalized.Host
 		req.Close = true
 		sameOrigin := redirectHostKey(normalized) == originAuthority
-		for k, v := range ticket.Headers {
-			if !sameOrigin && isSensitiveEdgeRedirectHeader(k) {
-				continue
+		if sameOrigin {
+			for k, v := range ticket.Headers {
+				req.Header.Set(k, v)
 			}
-			req.Header.Set(k, v)
+		} else {
+			for k, v := range ticket.Headers {
+				if strings.EqualFold(strings.TrimSpace(k), "user-agent") && strings.TrimSpace(v) != "" {
+					req.Header.Set("User-Agent", v)
+					break
+				}
+			}
 		}
 		for _, passthrough := range []string{"Range", "If-Range", "Accept"} {
 			if vals := inbound.Header.Values(passthrough); len(vals) > 0 {
@@ -2368,9 +2619,10 @@ func (a *edgeAgent) handleEgressWebSocket(w http.ResponseWriter, r *http.Request
 	var upstreamConn net.Conn
 	var err error
 	if target.Scheme == "https" {
-		upstreamConn, err = tls.DialWithDialer(dialer, "tcp", hostPort, secureTLSConfig(target.Hostname()))
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: secureTLSConfig(target.Hostname())}
+		upstreamConn, err = tlsDialer.DialContext(r.Context(), "tcp", hostPort)
 	} else {
-		upstreamConn, err = dialer.Dial("tcp", hostPort)
+		upstreamConn, err = dialer.DialContext(r.Context(), "tcp", hostPort)
 	}
 	if err != nil {
 		log.Printf("edge agent egress ws dial error: %v", err)
@@ -2380,11 +2632,18 @@ func (a *edgeAgent) handleEgressWebSocket(w http.ResponseWriter, r *http.Request
 	}
 	defer upstreamConn.Close()
 
+	writeUpstreamFail := func(err error) {
+		log.Printf("edge agent egress ws write error: %v", err)
+		w.Header().Set(edgeEgressMarkerHeader, "1")
+		writeShareJSONError(w, http.StatusBadGateway, "上游 WebSocket 写入失败")
+	}
 	if err := upstreamConn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		writeUpstreamFail(err)
 		return
 	}
 	reqLine := fmt.Sprintf("%s %s HTTP/1.1\r\n", r.Method, target.RequestURI())
 	if _, err := io.WriteString(upstreamConn, reqLine); err != nil { // #nosec G705 -- method and RequestURI are validated by net/http and url.Parse.
+		writeUpstreamFail(err)
 		return
 	}
 	outHeader := r.Header.Clone()
@@ -2395,15 +2654,19 @@ func (a *edgeAgent) handleEgressWebSocket(w http.ResponseWriter, r *http.Request
 	}
 	outHeader.Set("Host", upstreamHost)
 	if err := outHeader.Write(upstreamConn); err != nil {
+		writeUpstreamFail(err)
 		return
 	}
 	if _, err := io.WriteString(upstreamConn, "\r\n"); err != nil {
+		writeUpstreamFail(err)
 		return
 	}
 	if err := upstreamConn.SetWriteDeadline(time.Time{}); err != nil {
+		writeUpstreamFail(err)
 		return
 	}
 	if err := upstreamConn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		writeUpstreamFail(err)
 		return
 	}
 	upstreamReader := bufio.NewReader(upstreamConn)

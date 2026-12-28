@@ -168,10 +168,20 @@ async function buildISPRoutesResponse(env: Env) {
   for (const s of settingsRes.results) {
     settingsMap.set(s.isp_group, {
       block_connect: Number(s.block_connect) === 1,
-      strategy: s.strategy === 'balance' ? 'balance' : 'priority',
+      strategy: s.isp_group === '_user_adaptive_routing' ? String(s.strategy || '19:30-00:30') : s.strategy === 'balance' ? 'balance' : 'priority',
     })
   }
   const blockNonMainland = settingsMap.get('non_mainland')?.block_connect ?? false
+  const adaptiveRow = settingsMap.get('_user_adaptive_routing')
+  const adaptiveEnabled = adaptiveRow ? adaptiveRow.block_connect : true
+  const [peakStartRaw, peakEndRaw] = (adaptiveRow?.strategy || '19:30-00:30').split('-')
+  const adaptivePeakStart = /^([01]?\d|2[0-3]):[0-5]\d$/.test((peakStartRaw || '').trim()) ? peakStartRaw.trim() : '19:30'
+  const adaptivePeakEnd = /^([01]?\d|2[0-3]):[0-5]\d$/.test((peakEndRaw || '').trim()) ? peakEndRaw.trim() : '00:30'
+  const adaptiveBucket = currentBeijingBucket(adaptivePeakStart, adaptivePeakEnd)
+  const degradedRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM user_node_quality WHERE time_bucket=? AND score<70')
+    .bind(adaptiveBucket)
+    .first<{ cnt: number }>()
+    .catch(() => ({ cnt: 0 }))
 
   const maxAge = edgeNodeOnlineWindowSec(env)
   const edgeMap = new Map(edgesRes.results.map(e => [e.id, e]))
@@ -234,9 +244,33 @@ async function buildISPRoutesResponse(env: Env) {
     edge_bind_client_ip: true,
     edge_bind_client_ip_mode: 'compatible',
     legacy_ip_check_nodes: 0,
+    user_adaptive_routing: adaptiveEnabled,
+    adaptive_peak_start: adaptivePeakStart,
+    adaptive_peak_end: adaptivePeakEnd,
+    adaptive_current_bucket: adaptiveBucket,
+    adaptive_bucket_label: adaptiveBucket === 'peak' ? '晚高峰' : '平峰',
+    adaptive_degraded_count: Number(degradedRow?.cnt || 0),
     groups,
     asn_source: 'cloudflare_native',
   }
+}
+
+function parseHHMMMinutes(raw: string): { norm: string; min: number } | null {
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec((raw || '').trim())
+  if (!m) return null
+  const h = Number(m[1])
+  const mm = Number(m[2])
+  return { norm: `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}`, min: h * 60 + mm }
+}
+
+function currentBeijingBucket(startStr: string, endStr: string): 'peak' | 'offpeak' {
+  const s = parseHHMMMinutes(startStr)?.min ?? 19 * 60 + 30
+  const e = parseHHMMMinutes(endStr)?.min ?? 30
+  // UTC+8 Beijing time
+  const bj = new Date(Date.now() + 8 * 3600 * 1000)
+  const cur = bj.getUTCHours() * 60 + bj.getUTCMinutes()
+  if (s < e) return cur >= s && cur < e ? 'peak' : 'offpeak'
+  return cur >= s || cur < e ? 'peak' : 'offpeak'
 }
 
 export async function handleISPRoutes(req: Request, env: Env): Promise<Response> {
@@ -250,6 +284,9 @@ export async function handleISPRoutes(req: Request, env: Env): Promise<Response>
       strategy?: string
       block_connect?: boolean
       block_non_mainland?: boolean
+      user_adaptive_routing?: boolean
+      adaptive_peak_start?: string
+      adaptive_peak_end?: string
       rules?: Array<{ isp_group: string; node_id: number; sort_order: number; enabled: boolean }>
     }>(req)
 
@@ -259,6 +296,34 @@ export async function handleISPRoutes(req: Request, env: Env): Promise<Response>
          ON CONFLICT(isp_group) DO UPDATE SET block_connect=excluded.block_connect, updated_at=CURRENT_TIMESTAMP`,
       )
         .bind(body.block_non_mainland ? 1 : 0)
+        .run()
+    }
+
+    if (
+      typeof body.user_adaptive_routing === 'boolean' ||
+      body.adaptive_peak_start !== undefined ||
+      body.adaptive_peak_end !== undefined
+    ) {
+      const existing = await env.DB.prepare(`SELECT block_connect, strategy FROM isp_group_settings WHERE isp_group='_user_adaptive_routing'`)
+        .first<{ block_connect: number; strategy: string }>()
+      const curEnabled = existing ? Number(existing.block_connect) !== 0 : true
+      const [curStart = '19:30', curEnd = '00:30'] = (existing?.strategy || '19:30-00:30').split('-')
+      const nextEnabled = typeof body.user_adaptive_routing === 'boolean' ? body.user_adaptive_routing : curEnabled
+      const nextStartRaw = body.adaptive_peak_start !== undefined ? String(body.adaptive_peak_start) : curStart
+      const nextEndRaw = body.adaptive_peak_end !== undefined ? String(body.adaptive_peak_end) : curEnd
+      const sParsed = parseHHMMMinutes(nextStartRaw)
+      const eParsed = parseHHMMMinutes(nextEndRaw)
+      if (!sParsed || !eParsed) {
+        return jsonErr(400, '晚高峰时段格式无效，请使用 HH:MM')
+      }
+      if (sParsed.min === eParsed.min) {
+        return jsonErr(400, '晚高峰开始与结束时间不能相同')
+      }
+      await env.DB.prepare(
+        `INSERT INTO isp_group_settings(isp_group, block_connect, strategy, updated_at) VALUES('_user_adaptive_routing', ?, ?, CURRENT_TIMESTAMP)
+         ON CONFLICT(isp_group) DO UPDATE SET block_connect=excluded.block_connect, strategy=excluded.strategy, updated_at=CURRENT_TIMESTAMP`,
+      )
+        .bind(nextEnabled ? 1 : 0, `${sParsed.norm}-${eParsed.norm}`)
         .run()
     }
 
@@ -311,6 +376,79 @@ export async function handleISPRoutes(req: Request, env: Env): Promise<Response>
     }
 
     return jsonOK(await buildISPRoutesResponse(env))
+  }
+  return jsonErr(405, 'method not allowed')
+}
+
+export async function handleAdaptiveRouteScores(req: Request, env: Env): Promise<Response> {
+  if (req.method === 'GET') {
+    const cfg = await buildISPRoutesResponse(env)
+    const rows = (
+      await env.DB.prepare(
+        `SELECT q.*, COALESCE(u.username, '') AS username, COALESCE(e.name, '') AS node_name
+         FROM user_node_quality q
+         LEFT JOIN share_users u ON u.id=q.share_user_id
+         LEFT JOIN edge_nodes e ON e.id=q.node_id
+         ORDER BY q.score ASC, q.last_event_ms DESC LIMIT 200`,
+      ).all<Record<string, unknown>>()
+    ).results
+    const ispLabels: Record<string, string> = { ct: '电信', cu: '联通', cm: '移动', other: '其他 / 海外' }
+    return jsonOK({
+      enabled: cfg.user_adaptive_routing,
+      peak_start: cfg.adaptive_peak_start,
+      peak_end: cfg.adaptive_peak_end,
+      current_bucket: cfg.adaptive_current_bucket,
+      bucket_label: cfg.adaptive_bucket_label,
+      items: rows.map(r => {
+        const sc = Number(r.score ?? 100)
+        const tier = sc >= 70 ? 'healthy' : sc >= 45 ? 'degraded' : 'severe'
+        return {
+          share_user_id: Number(r.share_user_id),
+          username: String(r.username || `用户 #${r.share_user_id}`),
+          isp_group: String(r.isp_group || 'other'),
+          isp_label: ispLabels[String(r.isp_group || 'other')] || '其他 / 海外',
+          node_id: Number(r.node_id),
+          node_name: String(r.node_name || `节点 #${r.node_id}`),
+          time_bucket: String(r.time_bucket || 'offpeak'),
+          bucket_label: String(r.time_bucket) === 'peak' ? '晚高峰' : '平峰',
+          effective_score: Math.round(sc * 10) / 10,
+          health_tier: tier,
+          avg_rtt_ms: Number(r.avg_rtt_ms ?? -1),
+          retrans_percent: Math.round(Math.min(1, Math.max(0, Number(r.retrans_rate || 0))) * 1000) / 10,
+          avg_mbps: Math.round((Math.max(0, Number(r.avg_bps || 0)) / 1_000_000) * 10) / 10,
+          good_samples: Number(r.good_samples || 0),
+          bad_samples: Number(r.bad_samples || 0),
+          last_reason: String(r.last_reason || ''),
+          last_event_at: Number(r.last_event_ms || 0) > 0 ? new Date(Number(r.last_event_ms)).toISOString() : '',
+        }
+      }),
+    })
+  }
+  if (req.method === 'DELETE') {
+    const url = new URL(req.url)
+    const rawUser = (url.searchParams.get('user_id') || '').trim()
+    const rawNode = (url.searchParams.get('node_id') || '').trim()
+    let userId = 0
+    let nodeId = -1
+    if (rawUser !== '') {
+      userId = Number(rawUser)
+      if (!Number.isInteger(userId) || userId <= 0) return jsonErr(400, '无效的 user_id 参数')
+    }
+    if (rawNode !== '') {
+      nodeId = Number(rawNode)
+      if (!Number.isInteger(nodeId) || nodeId < 0) return jsonErr(400, '无效的 node_id 参数')
+    }
+    let res
+    if (userId > 0 && nodeId >= 0) {
+      res = await env.DB.prepare('DELETE FROM user_node_quality WHERE share_user_id=? AND node_id=?').bind(userId, nodeId).run()
+    } else if (userId > 0) {
+      res = await env.DB.prepare('DELETE FROM user_node_quality WHERE share_user_id=?').bind(userId).run()
+    } else if (nodeId >= 0) {
+      res = await env.DB.prepare('DELETE FROM user_node_quality WHERE node_id=?').bind(nodeId).run()
+    } else {
+      res = await env.DB.prepare('DELETE FROM user_node_quality').run()
+    }
+    return jsonOK({ deleted: Number(res.meta?.changes ?? 0) })
   }
   return jsonErr(405, 'method not allowed')
 }

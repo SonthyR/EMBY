@@ -564,10 +564,22 @@ async function saveForm() {
   saving.value = true
   try {
     if (editing.value) {
-      await edgeApi.update(editing.value.id, payload)
+      const editedId = editing.value.id
+      await edgeApi.update(editedId, payload)
       formOpen.value = false
       toast.success('从机配置已保存')
+      if (workspaceDeployInfo.value?.id === editedId) {
+        workspaceDeployInfo.value = null
+      }
       await load(true)
+      if (selectedNodeKey.value === String(editedId) && nodeTab.value === 'deploy') {
+        const gen = ++workspaceDeployGen
+        edgeApi.get(editedId).then(fresh => {
+          if (gen === workspaceDeployGen && selectedNodeKey.value === String(editedId)) {
+            workspaceDeployInfo.value = fresh
+          }
+        }).catch(() => { /* ignore */ })
+      }
     } else {
       const created = await edgeApi.create(payload)
       formOpen.value = false
@@ -655,6 +667,9 @@ async function resetToken(node: EdgeNode) {
   }))) return
   try {
     const updated = await edgeApi.resetToken(node.id)
+    if (selectedNodeKey.value === String(node.id) || workspaceDeployInfo.value?.id === node.id) {
+      workspaceDeployInfo.value = updated
+    }
     toast.success('密钥已重置')
     await load(true)
     installNode.value = updated

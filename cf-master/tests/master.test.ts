@@ -25,9 +25,13 @@ async function reqJson(
   body?: unknown,
   headers: Record<string, string> = {},
 ): Promise<{ status: number; data: Record<string, unknown>; resp: Response }> {
+  const defaultOrigin =
+    method !== 'GET' && method !== 'HEAD' && !('Origin' in headers) && !('origin' in headers) && !path.startsWith('/api/agent/') && path !== '/api/telegram/webhook'
+      ? { Origin: 'https://master.example.com' }
+      : {}
   const req = new Request(`https://master.example.com${path}`, {
     method,
-    headers: { 'Content-Type': 'application/json', ...headers },
+    headers: { 'Content-Type': 'application/json', ...defaultOrigin, ...headers },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   }) as WorkerRequest
   const resp = await handleRequest(req, env)
@@ -299,7 +303,7 @@ test('CF Master client branding: API, share vs all scope, icon intercept & 115 d
   const upResp = await handleRequest(
     new Request('https://master.example.com/api/client-branding/icon', {
       method: 'PUT',
-      headers: { ...authHdr, 'Content-Type': 'image/png' },
+      headers: { ...authHdr, Origin: 'https://master.example.com', 'Content-Type': 'image/png' },
       body: pngBytes,
     }) as WorkerRequest,
     env,
@@ -565,4 +569,170 @@ test('v1.13.2 CF Master audit hardening: migration, SSRF, opaque share token, ki
   } finally {
     globalThis.fetch = origFetch
   }
+})
+
+test('v1.13.5 CF Master security audit fixes: CSRF, cross-site token isolation, servers payload, policy enforcement, JWT invalidation, v1.13.4 APIs', async () => {
+  const env = makeEnv()
+
+  // Setup admin and check security headers + SameSite=Strict
+  const setup = await reqJson(env, 'POST', '/api/auth/setup', { username: 'admin', password: 'password123' })
+  assert.equal(setup.status, 200)
+  assert.equal(setup.resp.headers.get('X-Frame-Options'), 'DENY')
+  assert.equal(setup.resp.headers.get('X-Content-Type-Options'), 'nosniff')
+  assert.ok((setup.resp.headers.get('Set-Cookie') || '').includes('SameSite=Strict'))
+  const adminCookie = (setup.resp.headers.get('Set-Cookie') || '').split(';')[0]
+  const authHdr = { Cookie: adminCookie }
+
+  // 1. CSRF cross-origin POST must be rejected with 403
+  const csrfBad = await handleRequest(
+    new Request('https://master.example.com/api/edge-nodes', {
+      method: 'POST',
+      headers: { ...authHdr, Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Evil' }),
+    }) as WorkerRequest,
+    env,
+  )
+  assert.equal(csrfBad.status, 403)
+
+  // 2. Edge node creation returns install_command; list polling omits plaintext token
+  const edgeRes = await reqJson(env, 'POST', '/api/edge-nodes', { name: 'E1', public_host: 'e1.example.com', public_port: 19090, tls_mode: 'http' }, authHdr)
+  assert.equal(edgeRes.status, 201)
+  const edgeId = Number(edgeRes.data.id)
+  const edgeToken = String(edgeRes.data.install_command || '').match(/--token\s+([a-f0-9]+)/)?.[1] || ''
+  assert.ok(edgeToken.length > 0)
+
+  const listNodes = await reqJson(env, 'GET', '/api/edge-nodes', undefined, authHdr)
+  assert.equal(listNodes.status, 200)
+  const nodesArr = listNodes.data as unknown as Array<Record<string, unknown>>
+  assert.equal(nodesArr[0].install_command, undefined, 'GET /api/edge-nodes must not expose plaintext agent tokens')
+
+  // Reject loopback/metadata edge host & target_url
+  const badEdge = await reqJson(env, 'POST', '/api/edge-nodes', { name: 'Bad', public_host: '169.254.169.254' }, authHdr)
+  assert.equal(badEdge.status, 400)
+
+  await reqJson(
+    env,
+    'POST',
+    '/api/agent/heartbeat',
+    { version: 'v1.13.5', active_streams: 0 },
+    { Authorization: `Bearer ${edgeToken}`, 'X-Yundu-Node-ID': String(edgeId) },
+  )
+
+  // Create 2 sites: Site A (block_download=true) and Site B
+  const siteA = await reqJson(
+    env,
+    'POST',
+    '/api/sites',
+    { name: 'SiteA', target_url: 'https://a.emby.example', path_prefix: '/a', edge_pinned_node_id: edgeId, block_download: true, accounts: [{ account_name: 'a', username: 'ua', password: 'pa' }] },
+    authHdr,
+  )
+  const siteB = await reqJson(
+    env,
+    'POST',
+    '/api/sites',
+    { name: 'SiteB', target_url: 'https://b.emby.example', path_prefix: '/b', edge_pinned_node_id: edgeId, accounts: [{ account_name: 'b', username: 'ub', password: 'pb' }] },
+    authHdr,
+  )
+  const siteAId = Number(siteA.data.id)
+  const siteBId = Number(siteB.data.id)
+
+  // 3. Create share user with all_sites=true
+  const uRes = await reqJson(
+    env,
+    'POST',
+    '/api/share-users',
+    { username: 'carol', password: 'carol-pass', route_prefix: '/carol', all_sites: true },
+    authHdr,
+  )
+  assert.equal(uRes.status, 201)
+  const uId = Number(uRes.data.id)
+  const meLogin = await reqJson(env, 'POST', '/api/me/login', { username: 'carol', password: 'carol-pass' })
+  assert.equal(meLogin.status, 200)
+  const carolCookie = (meLogin.resp.headers.get('Set-Cookie') || '').split(';')[0]
+
+  // 4. Case-insensitive ApiKey query param & download bypass blocks
+  const dlBypass = await handleRequest(new Request('https://master.example.com/a/Items/1/%44ownload') as WorkerRequest, env)
+  assert.equal(dlBypass.status, 403)
+  const dlQuery = await handleRequest(new Request('https://master.example.com/a/Videos/1/stream.mkv?Download=true') as WorkerRequest, env)
+  assert.equal(dlQuery.status, 403)
+
+  // 5. Cross-site upstream token isolation on site switch
+  const origFetch = globalThis.fetch
+  const egressTargets: string[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (u.includes('/_yundu/egress')) {
+      const h = new Headers(init?.headers || {})
+      const { openEdgeEgressTicket } = await import('../src/crypto.ts')
+      const opened = await openEdgeEgressTicket(edgeToken, h.get(EDGE_EGRESS_TICKET_HEADER) || '')
+      egressTargets.push(opened.t)
+      return new Response(JSON.stringify({ AccessToken: 'secret-site-a-token', User: { Id: 'ua-1' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', [EDGE_EGRESS_MARKER_HEADER]: '1' },
+      })
+    }
+    if (u.includes('/_yundu/ctrl')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    throw new Error(`unexpected fetch: ${u}`)
+  }) as typeof fetch
+
+  try {
+    // Login on Site A (first site)
+    const loginA = await handleRequest(
+      new Request('https://master.example.com/carol/Users/AuthenticateByName', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ Username: 'carol', Pw: 'carol-pass' }),
+      }) as WorkerRequest,
+      env,
+    )
+    assert.equal(loginA.status, 200)
+    const { AccessToken: proxyTok } = (await loginA.json()) as { AccessToken: string }
+
+    // Switch carol's primary site to Site B via PUT /api/me/sites/order -> must return servers array AND respect order for all_sites=1!
+    const orderRes = await reqJson(env, 'PUT', '/api/me/sites/order', { site_ids: [siteBId, siteAId] }, { Cookie: carolCookie })
+    assert.equal(orderRes.status, 200)
+    const servers = orderRes.data.servers as Array<{ site_id: number; active: boolean }>
+    assert.ok(Array.isArray(servers) && servers.length === 2, 'PUT /api/me/sites/order must return servers')
+    assert.equal(servers[0].site_id, siteBId)
+    assert.equal(servers[0].active, true)
+
+    // Using Site A's token (even via mixed-case ?ApiKey=...) after switching to Site B MUST fail with 401 (zero cross-site token leak!)
+    const crossSiteReq = await handleRequest(
+      new Request(`https://master.example.com/carol/Users/ua-1/Views?ApiKey=${proxyTok}`) as WorkerRequest,
+      env,
+    )
+    assert.equal(crossSiteReq.status, 401)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // 6. v1.13.4 endpoints exist in CF Master: /api/me/favorites, /api/share-users/{id}/favorites, /api/isp-routes/adaptive-scores & PUT adaptive settings
+  const meFav = await reqJson(env, 'GET', '/api/me/favorites', undefined, { Cookie: carolCookie })
+  assert.equal(meFav.status, 200)
+  assert.ok(Array.isArray(meFav.data.items))
+  const admFav = await reqJson(env, 'GET', `/api/share-users/${uId}/favorites`, undefined, authHdr)
+  assert.equal(admFav.status, 200)
+
+  const putAdapt = await reqJson(
+    env,
+    'PUT',
+    '/api/isp-routes',
+    { user_adaptive_routing: false, adaptive_peak_start: '20:00', adaptive_peak_end: '23:30' },
+    authHdr,
+  )
+  assert.equal(putAdapt.status, 200)
+  assert.equal(putAdapt.data.user_adaptive_routing, false)
+  assert.equal(putAdapt.data.adaptive_peak_start, '20:00')
+  const scoresRes = await reqJson(env, 'GET', '/api/isp-routes/adaptive-scores', undefined, authHdr)
+  assert.equal(scoresRes.status, 200)
+  const badDelScores = await reqJson(env, 'DELETE', '/api/isp-routes/adaptive-scores?user_id=abc', undefined, authHdr)
+  assert.equal(badDelScores.status, 400)
+
+  // 7. Admin password change invalidates old JWT immediately
+  const pwChg = await reqJson(env, 'PUT', '/api/account', { current_password: 'password123', new_password: 'newpassword456' }, authHdr)
+  assert.equal(pwChg.status, 200)
+  const oldJwtCheck = await reqJson(env, 'GET', '/api/sites', undefined, authHdr)
+  assert.equal(oldJwtCheck.status, 401)
 })

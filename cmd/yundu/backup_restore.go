@@ -29,7 +29,7 @@ const (
 	backupSaltBytes          = 16
 	backupMaxUploadBytes     = 256 << 20
 	backupMaxExpandedBytes   = 512 << 20
-	backupMaxFiles           = 8
+	backupMaxFiles           = 16
 	backupMinPasswordBytes   = 6
 	backupMaxPasswordBytes   = 128
 	backupPendingSuffix      = ".restore-pending"
@@ -42,6 +42,9 @@ const (
 	backupTLSEnabled         = "tls/enabled"
 	backupACMEAccount        = "tls/acme-account.pem"
 	backupACMEAccountStaging = "tls/acme-account-staging.pem"
+	backupEdgeTLSCertificate = "edge-tls/fullchain.pem"
+	backupEdgeTLSPrivateKey  = "edge-tls/privkey.pem"
+	backupEdgeACMEAccount    = "edge-tls/acme-account.pem"
 )
 
 var backupAllowedEntries = map[string]int64{
@@ -52,6 +55,13 @@ var backupAllowedEntries = map[string]int64{
 	backupTLSEnabled:         64,
 	backupACMEAccount:        1 << 20,
 	backupACMEAccountStaging: 1 << 20,
+	backupEdgeTLSCertificate: 4 << 20,
+	backupEdgeTLSPrivateKey:  1 << 20,
+	backupEdgeACMEAccount:    1 << 20,
+}
+
+func isBackupTLSEntry(name string) bool {
+	return strings.HasPrefix(name, "tls/") || strings.HasPrefix(name, "edge-tls/")
 }
 
 type backupManifest struct {
@@ -278,6 +288,14 @@ func (a *App) buildBackup(password string, includeTLS bool) ([]byte, error) {
 				struct{ name, path string }{backupACMEAccountStaging, filepath.Join(tlsDir, "acme-account-staging.pem")},
 			)
 		}
+		edgeCertFile, edgeKeyFile, edgeAccountDir := edgeAutoHTTPSPaths(a.dbPath)
+		if edgeCertFile != "" {
+			tlsCandidates = append(tlsCandidates,
+				struct{ name, path string }{backupEdgeTLSCertificate, edgeCertFile},
+				struct{ name, path string }{backupEdgeTLSPrivateKey, edgeKeyFile},
+				struct{ name, path string }{backupEdgeACMEAccount, filepath.Join(edgeAccountDir, "acme-account.pem")},
+			)
+		}
 		for _, candidate := range tlsCandidates {
 			if candidate.path == "" {
 				continue
@@ -502,6 +520,14 @@ func reencryptRestoredSecrets(path string, oldJWT, oldCredentialKey, oldHeaderKe
 			return err
 		}
 	}
+	oldSecrets := [][]byte{oldCredentialKey}
+	if len(oldJWT) > 0 && !bytes.Equal(oldJWT, oldCredentialKey) {
+		oldSecrets = append(oldSecrets, oldJWT)
+	}
+	allDecryptSecrets := append(append([][]byte(nil), oldSecrets...), newCredentialKey)
+	if len(newJWT) > 0 && !bytes.Equal(newJWT, newCredentialKey) {
+		allDecryptSecrets = append(allDecryptSecrets, newJWT)
+	}
 	if hasAccounts, err := backupSQLiteColumnExists(tx, "site_accounts", "password_ciphertext"); err != nil {
 		return err
 	} else if hasAccounts {
@@ -522,7 +548,7 @@ func reencryptRestoredSecrets(path string, oldJWT, oldCredentialKey, oldHeaderKe
 				return err
 			}
 			if item.password != "" {
-				plain, err := decryptSiteAccountSecretWithSecrets(item.password, [][]byte{oldCredentialKey, newCredentialKey})
+				plain, err := decryptSiteAccountSecretWithSecrets(item.password, allDecryptSecrets)
 				if err != nil {
 					rows.Close()
 					return fmt.Errorf("无法解密站点账号 %d 的登录密码: %w", item.id, err)
@@ -534,7 +560,7 @@ func reencryptRestoredSecrets(path string, oldJWT, oldCredentialKey, oldHeaderKe
 				}
 			}
 			if item.security != "" {
-				plain, err := decryptSiteAccountSecretWithSecrets(item.security, [][]byte{oldCredentialKey, newCredentialKey})
+				plain, err := decryptSiteAccountSecretWithSecrets(item.security, allDecryptSecrets)
 				if err != nil {
 					rows.Close()
 					return fmt.Errorf("无法解密站点账号 %d 的安全密码: %w", item.id, err)
@@ -556,10 +582,10 @@ func reencryptRestoredSecrets(path string, oldJWT, oldCredentialKey, oldHeaderKe
 			}
 		}
 	}
-	if err := reencryptShareSecrets(tx, oldCredentialKey, newCredentialKey); err != nil {
+	if err := reencryptShareSecrets(tx, oldSecrets, newCredentialKey); err != nil {
 		return err
 	}
-	if err := reencryptEdgeNodeSecrets(tx, oldCredentialKey, newCredentialKey); err != nil {
+	if err := reencryptEdgeNodeSecrets(tx, oldSecrets, newCredentialKey); err != nil {
 		return err
 	}
 	var telegramCiphertext string
@@ -568,9 +594,16 @@ func reencryptRestoredSecrets(path string, oldJWT, oldCredentialKey, oldHeaderKe
 		return err
 	}
 	if telegramCiphertext != "" {
-		token, err := decryptTelegramBotTokenWithSecret(telegramCiphertext, oldCredentialKey)
-		if err != nil {
-			return fmt.Errorf("无法解密 Telegram Bot Token: %w", err)
+		var token string
+		var decErr error
+		for _, key := range oldSecrets {
+			token, decErr = decryptTelegramBotTokenWithSecret(telegramCiphertext, key)
+			if decErr == nil {
+				break
+			}
+		}
+		if decErr != nil {
+			return fmt.Errorf("无法解密 Telegram Bot Token: %w", decErr)
 		}
 		migrated, err := encryptTelegramBotTokenWithSecret(token, newCredentialKey)
 		if err != nil {
@@ -591,12 +624,19 @@ func reencryptRestoredSecrets(path string, oldJWT, oldCredentialKey, oldHeaderKe
 			return err
 		}
 		if acmeCiphertext != "" {
-			token, err := decryptPanelACMETokenWithSecret(acmeCiphertext, oldCredentialKey)
-			if err != nil {
+			var token string
+			var decErr error
+			for _, key := range oldSecrets {
+				token, decErr = decryptPanelACMETokenWithSecret(acmeCiphertext, key)
+				if decErr == nil {
+					break
+				}
+			}
+			if decErr != nil {
 				if _, currentErr := decryptPanelACMETokenWithSecret(acmeCiphertext, newCredentialKey); currentErr == nil {
 					return tx.Commit()
 				}
-				return fmt.Errorf("无法解密 DNS API Token: %w", err)
+				return fmt.Errorf("无法解密 DNS API Token: %w", decErr)
 			}
 			migrated, err := encryptPanelACMETokenWithSecret(token, newCredentialKey)
 			if err != nil {
@@ -669,17 +709,93 @@ func backupHasTelegramToken(database []byte) (bool, error) {
 			return false, err
 		}
 	}
-	return telegramCiphertext != "" || acmeCiphertext != "" || edgeCFCiphertext != "", nil
+	if telegramCiphertext != "" || acmeCiphertext != "" || edgeCFCiphertext != "" {
+		return true, nil
+	}
+	hasNonEmptyRow := func(table, column, query string) (bool, error) {
+		exists, err := backupSQLiteColumnExists(db, table, column)
+		if err != nil || !exists {
+			return false, err
+		}
+		var count int
+		if err := db.QueryRow(query).Scan(&count); err != nil {
+			return false, err
+		}
+		return count > 0, nil
+	}
+	checks := []struct{ table, column, query string }{
+		{"site_accounts", "password_ciphertext", "SELECT COUNT(*) FROM site_accounts WHERE password_ciphertext<>'' OR security_password_ciphertext<>''"},
+		{"share_users", "password_ciphertext", "SELECT COUNT(*) FROM share_users WHERE password_ciphertext<>''"},
+		{"share_user_sessions", "token_ciphertext", "SELECT COUNT(*) FROM share_user_sessions WHERE token_ciphertext<>''"},
+		{"edge_nodes", "token_ciphertext", "SELECT COUNT(*) FROM edge_nodes WHERE token_ciphertext<>''"},
+	}
+	for _, c := range checks {
+		found, err := hasNonEmptyRow(c.table, c.column, c.query)
+		if err != nil {
+			return false, err
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func validateEphemeralRestoreCredentials(hasStoredCredentials bool, preservedPanelSettings *backupPanelSettings) error {
-	if !jwtSecretEphemeral {
+	if meridianSecretKeyConfigured || !jwtSecretEphemeral {
 		return nil
 	}
 	if hasStoredCredentials || (preservedPanelSettings != nil && strings.TrimSpace(preservedPanelSettings.ACMETokenCiphertext) != "") {
-		return errors.New("当前 JWT_SECRET 不是持久密钥，无法安全恢复 Telegram 或 ACME 凭据；请先配置稳定密钥")
+		return errors.New("当前未使用持久密钥（JWT_SECRET / MERIDIAN_SECRET_KEY），无法安全恢复加密凭据；请先配置稳定密钥")
 	}
 	return nil
+}
+
+func readBackupEdgeTLSSettings(db *sql.DB) (*edgeAutoHTTPSSettings, error) {
+	if db == nil {
+		return nil, nil
+	}
+	hasCol, err := backupSQLiteColumnExists(db, "edge_tls_settings", "cf_token_ciphertext")
+	if err != nil || !hasCol {
+		return nil, err
+	}
+	var s edgeAutoHTTPSSettings
+	var enabled int
+	err = db.QueryRow(`SELECT enabled, base_domain, subdomain_prefix, acme_email, cf_token_ciphertext, zone_id, last_cert_error, last_renewed_at FROM edge_tls_settings WHERE id=1`).Scan(
+		&enabled, &s.BaseDomain, &s.SubdomainPrefix, &s.ACMEEmail, &s.CFTokenCiphertext, &s.ZoneID, &s.LastCertError, &s.LastRenewedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.Enabled = enabled != 0
+	return &s, nil
+}
+
+func preserveBackupEdgeTLSSettings(path string, settings *edgeAutoHTTPSSettings) error {
+	if settings == nil {
+		return nil
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(DELETE)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	hasCol, err := backupSQLiteColumnExists(db, "edge_tls_settings", "cf_token_ciphertext")
+	if err != nil || !hasCol {
+		return err
+	}
+	enabled := 0
+	if settings.Enabled {
+		enabled = 1
+	}
+	_, err = db.Exec(
+		`UPDATE edge_tls_settings SET enabled=?, base_domain=?, subdomain_prefix=?, acme_email=?, cf_token_ciphertext=?, zone_id=?, last_cert_error=?, last_renewed_at=?, updated_at=CURRENT_TIMESTAMP WHERE id=1`,
+		enabled, settings.BaseDomain, settings.SubdomainPrefix, settings.ACMEEmail, settings.CFTokenCiphertext, settings.ZoneID, settings.LastCertError, settings.LastRenewedAt,
+	)
+	return err
 }
 
 func readBackupPanelSettings(db *sql.DB) (*backupPanelSettings, error) {
@@ -845,7 +961,7 @@ func writeRestorePending(dbPath string, manifest backupManifest, entries map[str
 		return 0, err
 	}
 	for name, data := range entries {
-		if !strings.HasPrefix(name, "tls/") {
+		if !isBackupTLSEntry(name) {
 			continue
 		}
 		if err := writePrivateFileAtomic(filepath.Join(tmp, filepath.FromSlash(name)), data); err != nil {
@@ -878,20 +994,36 @@ func copyPrivateFile(source, target string) error {
 
 func targetTLSPath(dbPath, entry string) string {
 	certFile, keyFile := panelTLSPaths(dbPath)
-	if certFile == "" {
-		return ""
-	}
+	edgeCertFile, edgeKeyFile, edgeAccountDir := edgeAutoHTTPSPaths(dbPath)
 	switch entry {
 	case backupTLSCertificate:
 		return certFile
 	case backupTLSPrivateKey:
 		return keyFile
 	case backupTLSEnabled:
+		if certFile == "" {
+			return ""
+		}
 		return filepath.Join(filepath.Dir(certFile), "enabled")
 	case backupACMEAccount:
+		if certFile == "" {
+			return ""
+		}
 		return filepath.Join(filepath.Dir(certFile), "acme-account.pem")
 	case backupACMEAccountStaging:
+		if certFile == "" {
+			return ""
+		}
 		return filepath.Join(filepath.Dir(certFile), "acme-account-staging.pem")
+	case backupEdgeTLSCertificate:
+		return edgeCertFile
+	case backupEdgeTLSPrivateKey:
+		return edgeKeyFile
+	case backupEdgeACMEAccount:
+		if edgeAccountDir == "" {
+			return ""
+		}
+		return filepath.Join(edgeAccountDir, "acme-account.pem")
 	default:
 		return ""
 	}
@@ -965,7 +1097,7 @@ func applyPendingRestore(dbPath string) (*restoreAppliedState, error) {
 	rollbackReady = true
 	if markerIncludesTLS(marker) {
 		for entry := range backupAllowedEntries {
-			if !strings.HasPrefix(entry, "tls/") {
+			if !isBackupTLSEntry(entry) {
 				continue
 			}
 			target := targetTLSPath(dbPath, entry)
@@ -989,7 +1121,7 @@ func applyPendingRestore(dbPath string) (*restoreAppliedState, error) {
 	}
 	if markerIncludesTLS(marker) {
 		for entry := range backupAllowedEntries {
-			if !strings.HasPrefix(entry, "tls/") {
+			if !isBackupTLSEntry(entry) {
 				continue
 			}
 			target := targetTLSPath(dbPath, entry)
@@ -1010,7 +1142,7 @@ func applyPendingRestore(dbPath string) (*restoreAppliedState, error) {
 	}
 	if markerIncludesTLS(marker) {
 		for _, entry := range marker.Files {
-			if !strings.HasPrefix(entry, "tls/") {
+			if !isBackupTLSEntry(entry) {
 				continue
 			}
 			target := targetTLSPath(dbPath, entry)
@@ -1046,7 +1178,7 @@ func rollbackRestoreFiles(dbPath, rollback string) error {
 	}
 	if restoreDirectoryIncludesTLS(rollback) {
 		for entry := range backupAllowedEntries {
-			if !strings.HasPrefix(entry, "tls/") {
+			if !isBackupTLSEntry(entry) {
 				continue
 			}
 			target := targetTLSPath(dbPath, entry)
@@ -1124,6 +1256,9 @@ func (a *App) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusConflict, "当前数据库模式不支持恢复")
 		return
 	}
+	// Backups can be up to 256 MiB; extend the global 30s panel body deadline
+	// (auth and CSRF have already passed in authMiddleware).
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Minute))
 	r.Body = http.MaxBytesReader(w, r.Body, backupMaxUploadBytes+(1<<20))
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
 		a.jsonErr(w, http.StatusBadRequest, "上传文件过大或表单无效")
@@ -1161,7 +1296,7 @@ func (a *App) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hasStoredCredentials := false
-	if jwtSecretEphemeral {
+	if !meridianSecretKeyConfigured && jwtSecretEphemeral {
 		var tokenErr error
 		hasStoredCredentials, tokenErr = backupHasTelegramToken(entries[backupDatabaseEntry])
 		if tokenErr != nil {
@@ -1211,10 +1346,16 @@ func (a *App) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var preservedPanelSettings *backupPanelSettings
+	var preservedEdgeTLSSettings *edgeAutoHTTPSSettings
 	if !manifestIncludesTLS(manifest) {
 		preservedPanelSettings, err = readBackupPanelSettings(a.db.db)
 		if err != nil {
 			a.jsonErr(w, http.StatusInternalServerError, "恢复校验失败：无法读取当前 TLS 设置")
+			return
+		}
+		preservedEdgeTLSSettings, err = readBackupEdgeTLSSettings(a.db.db)
+		if err != nil {
+			a.jsonErr(w, http.StatusInternalServerError, "恢复校验失败：无法读取当前从机 TLS 设置")
 			return
 		}
 	}
@@ -1227,6 +1368,13 @@ func (a *App) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		a.jsonErr(w, http.StatusBadRequest, "恢复校验失败："+err.Error())
 		return
+	}
+	if !manifestIncludesTLS(manifest) && preservedEdgeTLSSettings != nil {
+		if err := preserveBackupEdgeTLSSettings(filepath.Join(a.dbPath+backupPendingSuffix, backupDatabaseEntry), preservedEdgeTLSSettings); err != nil {
+			_ = os.RemoveAll(a.dbPath + backupPendingSuffix)
+			a.jsonErr(w, http.StatusInternalServerError, "恢复校验失败：无法保留当前从机 TLS 设置")
+			return
+		}
 	}
 	a.clearSessionCookie(w, r)
 	message := "备份已通过校验，云渡正在重启并应用恢复数据"

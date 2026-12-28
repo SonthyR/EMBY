@@ -74,5 +74,90 @@ func migrateStoredCredentialCiphertexts(db *DB) error {
 			}
 		}
 	}
+
+	migrateSiteSecretColumn := func(table, column, keyExpr, querySQL, updateSQL string) error {
+		hasCol, err := backupSQLiteColumnExists(db.db, table, column)
+		if err != nil || !hasCol {
+			return err
+		}
+		rows, err := db.db.Query(querySQL)
+		if err != nil {
+			return err
+		}
+		type item struct {
+			key    string
+			cipher string
+		}
+		var updates []item
+		for rows.Next() {
+			var it item
+			if err := rows.Scan(&it.key, &it.cipher); err != nil {
+				rows.Close()
+				return err
+			}
+			if it.cipher == "" {
+				continue
+			}
+			if _, err := decryptSiteAccountSecretWithSecrets(it.cipher, [][]byte{meridianSecretKey}); err == nil {
+				continue
+			}
+			plain, legacyErr := decryptSiteAccountSecretWithSecrets(it.cipher, [][]byte{jwtSecret})
+			if legacyErr != nil {
+				rows.Close()
+				return fmt.Errorf("decrypt legacy %s.%s (%s=%s): %w", table, column, keyExpr, it.key, legacyErr)
+			}
+			reenc, encErr := encryptSiteAccountSecretWithSecret(plain, meridianSecretKey)
+			if encErr != nil {
+				rows.Close()
+				return fmt.Errorf("re-encrypt %s.%s (%s=%s): %w", table, column, keyExpr, it.key, encErr)
+			}
+			updates = append(updates, item{key: it.key, cipher: reenc})
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, it := range updates {
+			if _, err := db.db.Exec(updateSQL, it.cipher, it.key); err != nil {
+				return fmt.Errorf("store migrated %s.%s (%s=%s): %w", table, column, keyExpr, it.key, err)
+			}
+		}
+		return nil
+	}
+
+	if err := migrateSiteSecretColumn("site_accounts", "password_ciphertext", "id",
+		`SELECT CAST(id AS TEXT), password_ciphertext FROM site_accounts WHERE password_ciphertext<>''`,
+		`UPDATE site_accounts SET password_ciphertext=? WHERE CAST(id AS TEXT)=?`); err != nil {
+		return err
+	}
+	if err := migrateSiteSecretColumn("site_accounts", "security_password_ciphertext", "id",
+		`SELECT CAST(id AS TEXT), security_password_ciphertext FROM site_accounts WHERE security_password_ciphertext<>''`,
+		`UPDATE site_accounts SET security_password_ciphertext=? WHERE CAST(id AS TEXT)=?`); err != nil {
+		return err
+	}
+	if err := migrateSiteSecretColumn("share_users", "password_ciphertext", "id",
+		`SELECT CAST(id AS TEXT), password_ciphertext FROM share_users WHERE password_ciphertext<>''`,
+		`UPDATE share_users SET password_ciphertext=? WHERE CAST(id AS TEXT)=?`); err != nil {
+		return err
+	}
+	if err := migrateSiteSecretColumn("share_user_sessions", "token_ciphertext", "token_hash",
+		`SELECT token_hash, token_ciphertext FROM share_user_sessions WHERE token_ciphertext<>''`,
+		`UPDATE share_user_sessions SET token_ciphertext=? WHERE token_hash=?`); err != nil {
+		return err
+	}
+	if err := migrateSiteSecretColumn("share_user_sessions", "upstream_token_ciphertext", "token_hash",
+		`SELECT token_hash, upstream_token_ciphertext FROM share_user_sessions WHERE upstream_token_ciphertext<>''`,
+		`UPDATE share_user_sessions SET upstream_token_ciphertext=? WHERE token_hash=?`); err != nil {
+		return err
+	}
+	if err := migrateSiteSecretColumn("share_user_sessions", "edge_order_attempt", "token_hash",
+		`SELECT token_hash, COALESCE(json_extract(edge_order_attempt, '$.cleanup'), '') FROM share_user_sessions WHERE edge_order_attempt<>''`,
+		`UPDATE share_user_sessions SET edge_order_attempt=json_set(edge_order_attempt, '$.cleanup', ?) WHERE token_hash=?`); err != nil {
+		return err
+	}
+	if err := migrateSiteSecretColumn("edge_nodes", "token_ciphertext", "id",
+		`SELECT CAST(id AS TEXT), token_ciphertext FROM edge_nodes WHERE token_ciphertext<>''`,
+		`UPDATE edge_nodes SET token_ciphertext=? WHERE CAST(id AS TEXT)=?`); err != nil {
+		return err
+	}
 	return nil
 }

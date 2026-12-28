@@ -566,6 +566,18 @@ func (c *assetCache) enforceBudgetLocked(root *os.Root, site Site) error {
 	return nil
 }
 
+type assetCachePassthroughBody struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (b *assetCachePassthroughBody) Close() error {
+	if b == nil || b.closer == nil {
+		return nil
+	}
+	return b.closer.Close()
+}
+
 func prepareAssetCacheResponse(resp *http.Response, cache *assetCache, site Site) error {
 	cacheReq, _ := resp.Request.Context().Value(assetCacheContextKey{}).(*assetCacheRequest)
 	if cacheReq == nil || resp.Body == nil {
@@ -586,8 +598,12 @@ func prepareAssetCacheResponse(resp *http.Response, cache *assetCache, site Site
 	if int64(len(body)) > maxAssetCacheObject {
 		// Unknown-length/chunked responses may still be cacheable. If the body is
 		// larger than the object limit, put the bytes already read back in front
-		// of the unread stream so the proxy never truncates the upstream response.
-		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), originalBody))
+		// of the unread stream and preserve originalBody.Close() so upstream
+		// connections never leak.
+		resp.Body = &assetCachePassthroughBody{
+			Reader: io.MultiReader(bytes.NewReader(body), originalBody),
+			closer: originalBody,
+		}
 		resp.Header.Set("X-Meridian-Cache", "BYPASS")
 		return nil
 	}

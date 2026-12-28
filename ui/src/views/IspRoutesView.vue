@@ -78,7 +78,7 @@ function formatTimestamp(raw?: string): string {
 }
 
 async function load(silent = false) {
-  if (pointerSort.isDragging.value || savingGroup.value || savingNonMainland.value || savingEdgeBindIP.value) return
+  if (pointerSort.isDragging.value || savingGroup.value || savingNonMainland.value || savingEdgeBindIP.value || savingAdaptive.value) return
   const rev = routesRevision
   if (!silent) loading.value = true
   try {
@@ -91,7 +91,8 @@ async function load(silent = false) {
       !pointerSort.isDragging.value &&
       !savingGroup.value &&
       !savingNonMainland.value &&
-      !savingEdgeBindIP.value
+      !savingEdgeBindIP.value &&
+      !savingAdaptive.value
     ) {
       applyRouteSettings(routeRes)
     }
@@ -124,17 +125,21 @@ function applyRouteSettings(response: ISPRoutesResponse) {
   adaptiveDegradedCount.value = response.adaptive_degraded_count ?? 0
 }
 
+let adaptiveScoresReqGen = 0
+
 async function loadAdaptiveScores() {
   if (typeof ispRoutesApi.adaptiveScores !== 'function') return
+  const gen = ++adaptiveScoresReqGen
   adaptiveScoresLoading.value = true
   try {
     const res = await ispRoutesApi.adaptiveScores()
+    if (gen !== adaptiveScoresReqGen) return
     adaptiveScores.value = res.items || []
     if (res.bucket_label) adaptiveBucketLabel.value = res.bucket_label
   } catch {
     /* ignore transient score load failures */
   } finally {
-    adaptiveScoresLoading.value = false
+    if (gen === adaptiveScoresReqGen) adaptiveScoresLoading.value = false
   }
 }
 
@@ -159,14 +164,30 @@ async function toggleAdaptiveRouting(value: boolean) {
   }
 }
 
+const ADAPTIVE_HHMM_RE = /^([01]?\d|2[0-3]):[0-5]\d$/
+
 async function saveAdaptivePeakWindow() {
   if (savingAdaptive.value || typeof ispRoutesApi.setAdaptiveRouting !== 'function') return
+  const start = adaptivePeakStart.value.trim()
+  const end = adaptivePeakEnd.value.trim()
+  if (!ADAPTIVE_HHMM_RE.test(start) || !ADAPTIVE_HHMM_RE.test(end)) {
+    toast.error('请使用有效的 HH:MM 时间格式（例如 19:30 和 00:30）')
+    return
+  }
+  const norm = (v: string) => {
+    const [h, m] = v.split(':')
+    return `${h.padStart(2, '0')}:${m}`
+  }
+  if (norm(start) === norm(end)) {
+    toast.error('晚高峰开始与结束时间不能相同')
+    return
+  }
   routesRevision++
   savingAdaptive.value = true
   try {
     const res = await ispRoutesApi.setAdaptiveRouting({
-      adaptive_peak_start: adaptivePeakStart.value.trim(),
-      adaptive_peak_end: adaptivePeakEnd.value.trim(),
+      adaptive_peak_start: norm(start),
+      adaptive_peak_end: norm(end),
     })
     applyRouteSettings(res)
     toast.success(`晚高峰时段已更新为 ${adaptivePeakStart.value} – ${adaptivePeakEnd.value}`)
@@ -189,6 +210,7 @@ async function clearAdaptiveScores() {
     }))
   )
     return
+  adaptiveScoresReqGen++
   resettingAdaptiveScores.value = true
   try {
     await ispRoutesApi.resetAdaptiveScores()

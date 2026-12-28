@@ -98,6 +98,16 @@ async function loadHistory(resetPage = false) {
       offset: (historyPage.value - 1) * HISTORY_PAGE_SIZE,
     })
     if (gen !== historyReqGen) return
+    // If the active site filter no longer has any records, fall back to "全部站点" so the user is never trapped.
+    if (historySiteId.value > 0 && (res.total || 0) === 0 && !(res.sites || []).some(s => s.site_id === historySiteId.value)) {
+      historySiteId.value = 0
+      return await loadHistory(true)
+    }
+    const maxPage = Math.max(1, Math.ceil((res.total || 0) / HISTORY_PAGE_SIZE))
+    if (historyPage.value > maxPage) {
+      historyPage.value = maxPage
+      return await loadHistory(false)
+    }
     historyData.value = res
     if (historyStatus.value === 'all' && !historySiteId.value && !historyQuery.value.trim() && historyPage.value === 1) {
       historyPreview.value = (res.items || []).filter(i => !i.played).slice(0, 3)
@@ -151,6 +161,15 @@ async function loadFavorites(resetPage = false) {
       offset: (favoritesPage.value - 1) * HISTORY_PAGE_SIZE,
     })
     if (gen !== favoritesReqGen) return
+    if (favoritesSiteId.value > 0 && (res.total || 0) === 0 && !(res.sites || []).some(s => s.site_id === favoritesSiteId.value)) {
+      favoritesSiteId.value = 0
+      return await loadFavorites(true)
+    }
+    const maxPage = Math.max(1, Math.ceil((res.total || 0) / HISTORY_PAGE_SIZE))
+    if (favoritesPage.value > maxPage) {
+      favoritesPage.value = maxPage
+      return await loadFavorites(false)
+    }
     favoritesData.value = res
   } catch {
     /* ignore transient favorites fetch errors */
@@ -242,6 +261,7 @@ async function clearAllFavorites() {
   try {
     await meApi.clearFavorites(favoritesSiteId.value || undefined)
     toast.success('已清空想看收藏')
+    if (favoritesSiteId.value > 0) favoritesSiteId.value = 0
     await loadFavorites(true)
   } catch (error) {
     toast.error(errorMessage(error, '清空失败'))
@@ -275,6 +295,15 @@ function formatHistoryTitle(item: WatchHistoryItem): string {
   return item.title || item.item_id
 }
 
+async function refreshHistoryPreview() {
+  try {
+    const res = await meApi.history({ status: 'all', limit: HISTORY_PAGE_SIZE, offset: 0 })
+    historyPreview.value = (res.items || []).filter(i => !i.played).slice(0, 3)
+  } catch {
+    /* ignore */
+  }
+}
+
 async function toggleHistoryPlayed(item: WatchHistoryItem) {
   if (historyBusy.value) return
   historyBusy.value = true
@@ -282,6 +311,9 @@ async function toggleHistoryPlayed(item: WatchHistoryItem) {
     await meApi.toggleHistoryPlayed(item.id, !item.played)
     toast.success(!item.played ? '已标记为已看' : '已标记为未看')
     await loadHistory(false)
+    if (historyStatus.value !== 'all' || historySiteId.value || historyQuery.value.trim() || historyPage.value !== 1) {
+      void refreshHistoryPreview()
+    }
   } catch (error) {
     toast.error(errorMessage(error, '操作失败'))
   } finally {
@@ -294,7 +326,11 @@ async function deleteHistoryItem(item: WatchHistoryItem) {
   historyBusy.value = true
   try {
     await meApi.deleteHistory(item.id)
+    historyPreview.value = historyPreview.value.filter(i => i.id !== item.id)
     await loadHistory(false)
+    if (historyStatus.value !== 'all' || historySiteId.value || historyQuery.value.trim() || historyPage.value !== 1) {
+      void refreshHistoryPreview()
+    }
   } catch (error) {
     toast.error(errorMessage(error, '删除失败'))
   } finally {
@@ -316,9 +352,15 @@ async function clearAllHistory() {
     return
   historyBusy.value = true
   try {
-    await meApi.clearHistory(historySiteId.value || undefined)
+    const clearedSiteId = historySiteId.value
+    await meApi.clearHistory(clearedSiteId || undefined)
     toast.success('已清空观影记录')
-    historyPreview.value = []
+    if (clearedSiteId > 0) {
+      historySiteId.value = 0
+      historyPreview.value = historyPreview.value.filter(i => i.site_id !== clearedSiteId)
+    } else {
+      historyPreview.value = []
+    }
     await loadHistory(true)
   } catch (error) {
     toast.error(errorMessage(error, '清空失败'))

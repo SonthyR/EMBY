@@ -119,6 +119,9 @@ func (m *requestTrafficMeter) add(bytesIn, bytesOut int64, at time.Time) {
 	}
 	if m.inst != nil && m.inst.quota != nil && m.inst.quota.pm != nil && m.inst.quota.pm.edges != nil {
 		m.inst.quota.pm.edges.recordMasterTraffic(billed, bytesOut)
+		if m.share != nil && bytesOut > 0 && m.inst.quota.pm.edges.adaptive != nil {
+			m.inst.quota.pm.edges.adaptive.recordUserNodeTraffic(m.share.id, 0, bytesOut)
+		}
 	}
 	if !m.streaming && minute == m.startedMinute {
 		m.inst.bytesIn.Add(bytesIn)

@@ -54,9 +54,97 @@ export function parseCookies(req: Request): Record<string, string> {
 
 export function buildCookie(name: string, value: string, maxAgeSec: number, req: Request): string {
   const secure = new URL(req.url).protocol === 'https:'
-  const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAgeSec}`]
+  const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly', 'SameSite=Strict', `Max-Age=${maxAgeSec}`]
   if (secure) parts.push('Secure')
   return parts.join('; ')
+}
+
+export function isStateChangingMethod(method: string): boolean {
+  const m = (method || '').toUpperCase()
+  return m === 'POST' || m === 'PUT' || m === 'PATCH' || m === 'DELETE'
+}
+
+export function isSameOriginRequest(req: Request, env: Env): boolean {
+  const fetchSite = (req.headers.get('Sec-Fetch-Site') || '').trim().toLowerCase()
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    return false
+  }
+  const reqUrl = new URL(req.url)
+  const allowedOrigins = new Set<string>([reqUrl.origin.toLowerCase()])
+  if (env.PUBLIC_URL && env.PUBLIC_URL.trim()) {
+    try {
+      allowedOrigins.add(new URL(env.PUBLIC_URL.trim()).origin.toLowerCase())
+    } catch {
+      /* ignore invalid PUBLIC_URL */
+    }
+  }
+  const origin = (req.headers.get('Origin') || '').trim()
+  if (origin) {
+    try {
+      const parsed = new URL(origin)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+      if (reqUrl.protocol === 'https:' && parsed.protocol !== 'https:') return false
+      return allowedOrigins.has(parsed.origin.toLowerCase())
+    } catch {
+      return false
+    }
+  }
+  const referer = (req.headers.get('Referer') || '').trim()
+  if (referer) {
+    try {
+      const parsed = new URL(referer)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+      if (reqUrl.protocol === 'https:' && parsed.protocol !== 'https:') return false
+      return allowedOrigins.has(parsed.origin.toLowerCase())
+    } catch {
+      return false
+    }
+  }
+  // If browser cookies are attached with neither Origin nor Referer, reject CSRF unless non-browser Bearer auth is used.
+  const hasCookie = Boolean(req.headers.get('Cookie'))
+  const hasBearer = Boolean(req.headers.get('Authorization')?.match(/^Bearer\s+/i))
+  if (hasCookie && !hasBearer) {
+    return false
+  }
+  return true
+}
+
+export function withSecurityHeaders(resp: Response, req: Request): Response {
+  const headers = new Headers(resp.headers)
+  if (!headers.has('X-Content-Type-Options')) headers.set('X-Content-Type-Options', 'nosniff')
+  if (!headers.has('X-Frame-Options')) headers.set('X-Frame-Options', 'DENY')
+  if (!headers.has('Referrer-Policy')) headers.set('Referrer-Policy', 'no-referrer')
+  if (!headers.has('Permissions-Policy')) headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()')
+  if (!headers.has('Cross-Origin-Opener-Policy')) headers.set('Cross-Origin-Opener-Policy', 'same-origin')
+  try {
+    if (new URL(req.url).protocol === 'https:' && !headers.has('Strict-Transport-Security')) {
+      headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+    }
+  } catch {
+    /* ignore */
+  }
+  return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers })
+}
+
+export function isBlockedInternalHostname(host: string): boolean {
+  const h = (host || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+  if (!h) return true
+  if (h === 'localhost' || h.endsWith('.localhost') || h === '0.0.0.0' || h === '::' || h === '::1') return true
+  if (h.startsWith('127.') || h.startsWith('169.254.') || h.startsWith('fe80:') || h.startsWith('0.')) return true
+  if (h === 'metadata.google.internal' || h === 'metadata.goog') return true
+  return false
+}
+
+export function normalizeEdgeHost(raw: string): string {
+  const trimmed = (raw || '').trim().toLowerCase()
+  if (!trimmed) return ''
+  if (/[\s/\\?#]/.test(trimmed) || trimmed.includes('://')) {
+    throw new Error('从机地址只能填写主机名或 IP，不能包含协议或路径')
+  }
+  if (isBlockedInternalHostname(trimmed)) {
+    throw new Error('从机地址不能使用本地回环或元数据地址')
+  }
+  return trimmed
 }
 
 export function normalizePathPrefix(raw: string): string {
@@ -87,6 +175,9 @@ export function normalizeTargetUrl(raw: string): string {
   }
   if (!parsed.hostname) {
     throw new Error('目标地址缺少主机名')
+  }
+  if (isBlockedInternalHostname(parsed.hostname)) {
+    throw new Error('目标地址不能使用本地回环或云元数据地址')
   }
   return parsed.toString().replace(/\/+$/, '')
 }

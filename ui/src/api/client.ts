@@ -18,6 +18,9 @@ let onUnauthorized: UnauthorizedHandler | null = null
 export function setUnauthorizedHandler(handler: UnauthorizedHandler) {
   onUnauthorized = handler
 }
+export function notifyUnauthorized() {
+  onUnauthorized?.()
+}
 
 const AUTH_PATHS = ['/api/auth/login', '/api/auth/setup', '/api/auth/check', '/api/me/login']
 

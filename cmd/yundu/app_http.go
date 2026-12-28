@@ -147,7 +147,7 @@ func decodeJSONBodyLimit(w http.ResponseWriter, r *http.Request, dst interface{}
 	return nil
 }
 
-func originMatchesRequestHost(origin string, r *http.Request) bool {
+func originMatchesRequestFor(origin string, r *http.Request, trustedProxies []*net.IPNet) bool {
 	parsed, err := url.Parse(origin)
 	if err != nil || parsed.User != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return false
@@ -155,22 +155,40 @@ func originMatchesRequestHost(origin string, r *http.Request) bool {
 	if parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return false
 	}
-	return strings.EqualFold(parsed.Host, r.Host)
-}
-
-func refererMatchesRequestHost(referer string, r *http.Request) bool {
-	parsed, err := url.Parse(referer)
-	if err != nil || parsed.User != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	if requestIsHTTPS(r, trustedProxies) && !strings.EqualFold(parsed.Scheme, "https") {
 		return false
 	}
 	return strings.EqualFold(parsed.Host, r.Host)
 }
 
-func requestHasSameOrigin(r *http.Request) bool {
-	if origin := r.Header.Get("Origin"); origin != "" {
-		return originMatchesRequestHost(origin, r)
+func refererMatchesRequestFor(referer string, r *http.Request, trustedProxies []*net.IPNet) bool {
+	parsed, err := url.Parse(referer)
+	if err != nil || parsed.User != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return false
 	}
-	return refererMatchesRequestHost(r.Referer(), r)
+	if requestIsHTTPS(r, trustedProxies) && !strings.EqualFold(parsed.Scheme, "https") {
+		return false
+	}
+	return strings.EqualFold(parsed.Host, r.Host)
+}
+
+func originMatchesRequestHost(origin string, r *http.Request) bool {
+	return originMatchesRequestFor(origin, r, nil)
+}
+
+func refererMatchesRequestHost(referer string, r *http.Request) bool {
+	return refererMatchesRequestFor(referer, r, nil)
+}
+
+func requestHasSameOriginFor(r *http.Request, trustedProxies []*net.IPNet) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		return originMatchesRequestFor(origin, r, trustedProxies)
+	}
+	return refererMatchesRequestFor(r.Referer(), r, trustedProxies)
+}
+
+func requestHasSameOrigin(r *http.Request) bool {
+	return requestHasSameOriginFor(r, nil)
 }
 
 func stateChangingMethod(method string) bool {
@@ -393,7 +411,7 @@ func (a *App) authenticatedSession(r *http.Request) (int64, string, error) {
 
 func (a *App) csrfMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if stateChangingMethod(r.Method) && !requestHasSameOrigin(r) {
+		if stateChangingMethod(r.Method) && !requestHasSameOriginFor(r, a.trustedProxies) {
 			a.jsonErr(w, http.StatusForbidden, "same-origin request required")
 			return
 		}
@@ -407,7 +425,7 @@ func (a *App) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			a.jsonErr(w, http.StatusUnauthorized, "session expired or invalid")
 			return
 		}
-		if stateChangingMethod(r.Method) && !requestHasSameOrigin(r) {
+		if stateChangingMethod(r.Method) && !requestHasSameOriginFor(r, a.trustedProxies) {
 			a.jsonErr(w, http.StatusForbidden, "same-origin request required")
 			return
 		}

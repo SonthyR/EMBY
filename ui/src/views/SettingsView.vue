@@ -11,7 +11,7 @@ import TelegramSettings from '@/components/settings/TelegramSettings.vue'
 import UpdateSettings from '@/components/settings/UpdateSettings.vue'
 import ClientFilterSettings from '@/components/settings/ClientFilterSettings.vue'
 import ClientBrandingSettings from '@/components/settings/ClientBrandingSettings.vue'
-import { api, sitesApi } from '@/api'
+import { api, notifyUnauthorized, sitesApi } from '@/api'
 import { confirm } from '@/stores/confirm'
 import { errorMessage, toast } from '@/stores/toast'
 
@@ -102,6 +102,10 @@ async function exportBackup() {
   b.busy = true
   try {
     const response = await fetch('/api/backup/export', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: b.password, include_tls: b.includeTLS }) })
+    if (response.status === 401) {
+      notifyUnauthorized()
+      throw new Error('登录已过期，请重新登录')
+    }
     if (!response.ok) {
       let message = '创建备份失败'
       try {
@@ -139,6 +143,10 @@ async function doRestore() {
     body.append('password', r.password)
     body.append('confirm', '恢复')
     const response = await fetch('/api/backup/restore', { method: 'POST', credentials: 'same-origin', body })
+    if (response.status === 401) {
+      notifyUnauthorized()
+      throw new Error('登录已过期，请重新登录')
+    }
     const data = await response.json().catch(() => ({}))
     if (!response.ok) throw new Error(data.error || '恢复失败')
     toast.success(data.message || '恢复成功，服务正在重启')

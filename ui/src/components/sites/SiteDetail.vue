@@ -144,7 +144,7 @@ async function promoteFailoverLine(index: number) {
       public_host: s.public_host || '',
       path_prefix: s.path_prefix || '',
       playback_target_url: s.playback_target_url || '',
-      playback_mode: s.playback_mode || 'proxy',
+      playback_mode: s.playback_mode === 'redirect' ? 'redirect' : 'direct',
       main_video_stream_mode: s.main_video_stream_mode || 'proxy',
       edge_routing_mode: s.edge_routing_mode || 'global',
       edge_pinned_node_id: Number(s.edge_pinned_node_id) || 0,
@@ -154,11 +154,11 @@ async function promoteFailoverLine(index: number) {
       custom_client: s.custom_client || '',
       custom_version: s.custom_version || '',
       client_ip_mode: s.client_ip_mode || 'none',
-      upstream_headers: rawHeaders.map((h: any) => ({ name: h.name, keep_existing: true })),
+      upstream_headers: rawHeaders.map((h: any) => ({ name: h.name })),
       dynamic_discovery_enabled: !!s.dynamic_discovery_enabled,
       dynamic_profile: s.dynamic_profile || 'compatible',
-      dynamic_discovery_sources: s.dynamic_discovery_sources ?? null,
-      dynamic_domain_rules: s.dynamic_domain_rules ?? [],
+      ...(Array.isArray(s.dynamic_discovery_sources) ? { dynamic_discovery_sources: s.dynamic_discovery_sources } : {}),
+      dynamic_domain_rules: Array.isArray(s.dynamic_domain_rules) ? s.dynamic_domain_rules : [],
       dynamic_allow_https_downgrade: !!s.dynamic_allow_https_downgrade,
       ping_cache_enabled: !!s.ping_cache_enabled,
       image_cache_enabled: !!s.image_cache_enabled,
@@ -279,6 +279,7 @@ watch(
     accountsReqGen++
     stopKaPoll()
     iconBroken.value = false
+    diagRunning.value = false
     diagResult.value = null
     if (open && sid) {
       loadKeepAlive(true)

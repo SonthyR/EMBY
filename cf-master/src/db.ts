@@ -237,6 +237,44 @@ const SCHEMA_STATEMENTS: string[] = [
     created_at INTEGER NOT NULL,
     PRIMARY KEY(node_id, batch_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS auth_rate_limits (
+    key TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL DEFAULT 0,
+    first_failure_ms INTEGER NOT NULL DEFAULT 0,
+    blocked_until_ms INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS share_favorites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    share_user_id INTEGER NOT NULL,
+    media_key TEXT NOT NULL,
+    site_id INTEGER NOT NULL DEFAULT 0,
+    site_name TEXT NOT NULL DEFAULT '',
+    item_id TEXT NOT NULL DEFAULT '',
+    item_type TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    series_name TEXT NOT NULL DEFAULT '',
+    season_number INTEGER NOT NULL DEFAULT 0,
+    episode_number INTEGER NOT NULL DEFAULT 0,
+    production_year INTEGER NOT NULL DEFAULT 0,
+    favorited_at_ms INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(share_user_id, media_key)
+  )`,
+  `CREATE TABLE IF NOT EXISTS user_node_quality (
+    share_user_id INTEGER NOT NULL,
+    isp_group TEXT NOT NULL,
+    node_id INTEGER NOT NULL,
+    time_bucket TEXT NOT NULL,
+    score REAL NOT NULL DEFAULT 100,
+    avg_rtt_ms INTEGER NOT NULL DEFAULT -1,
+    retrans_rate REAL NOT NULL DEFAULT 0,
+    avg_bps INTEGER NOT NULL DEFAULT 0,
+    good_samples INTEGER NOT NULL DEFAULT 0,
+    bad_samples INTEGER NOT NULL DEFAULT 0,
+    last_reason TEXT NOT NULL DEFAULT '',
+    last_event_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(share_user_id, isp_group, node_id, time_bucket)
+  )`,
 ]
 
 const OPTIONAL_ALTER_STATEMENTS: string[] = [

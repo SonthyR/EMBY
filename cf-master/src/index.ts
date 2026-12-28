@@ -1,6 +1,7 @@
 import { getAdminClaims, handleAccount, handleAuthCheck, handleLogin, handleLogout, handleSetup } from './auth.ts'
 import { handleClientBranding } from './branding.ts'
 import {
+  handleAdaptiveRouteScores,
   handleDashboard,
   handleDashboardAnalytics,
   handleIngressCapabilities,
@@ -8,10 +9,10 @@ import {
   handleMasterNodeStub,
   handleSystemSettings,
 } from './compat.ts'
-import { handleDanmakuProxy, handleDanmakuSourceByID, handleDanmakuSources } from './danmaku.ts'
+import { handleDanmakuProxy, handleDanmakuSourceByID, handleDanmakuSources, handleDanmakuTest } from './danmaku.ts'
 import { ensureSchema, getKvConfig, setKvConfig } from './db.ts'
 import { handleAgentHeartbeat, handleEdgeNodeByID, handleEdgeNodes } from './edges.ts'
-import { appVersion, jsonErr, jsonOK, readJsonBody } from './http.ts'
+import { appVersion, isSameOriginRequest, isStateChangingMethod, jsonErr, jsonOK, readJsonBody, withSecurityHeaders } from './http.ts'
 import { handleAgentKeepAliveReport, handleKeepAliveList, handleKeepAliveRunAll, runScheduledKeepAlive } from './keepalive.ts'
 import { tryHandleEmbyProxy } from './proxy.ts'
 import {
@@ -30,6 +31,11 @@ import { handleTelegramSettings, handleTelegramWebhook } from './telegram.ts'
 import type { Env, ExecutionContextLike, WorkerRequest } from './types.ts'
 
 export async function handleRequest(req: WorkerRequest, env: Env, ctx?: ExecutionContextLike): Promise<Response> {
+  const resp = await routeRequest(req, env, ctx)
+  return withSecurityHeaders(resp, req)
+}
+
+async function routeRequest(req: WorkerRequest, env: Env, ctx?: ExecutionContextLike): Promise<Response> {
   await ensureSchema(env.DB)
 
   const url = new URL(req.url)
@@ -38,6 +44,18 @@ export async function handleRequest(req: WorkerRequest, env: Env, ctx?: Executio
   // 1. Account-linked Danmaku proxy (forced edge egress)
   if (pathname.startsWith('/dm/')) {
     return handleDanmakuProxy(req, env)
+  }
+
+  // Enforce same-origin CSRF protection on all browser state-changing API calls
+  // (excluding signed machine-to-machine agent & Telegram webhook endpoints).
+  if (
+    pathname.startsWith('/api/') &&
+    isStateChangingMethod(req.method) &&
+    !pathname.startsWith('/api/agent/') &&
+    pathname !== '/api/telegram/webhook' &&
+    !isSameOriginRequest(req, env)
+  ) {
+    return jsonErr(403, 'same-origin request required')
   }
 
   // 2. Public API & Agent endpoints
@@ -70,6 +88,7 @@ export async function handleRequest(req: WorkerRequest, env: Env, ctx?: Executio
     if (pathname === '/api/ingress-capabilities') return handleIngressCapabilities(env)
     if (pathname === '/api/master-node') return handleMasterNodeStub(env)
     if (pathname === '/api/isp-routes') return handleISPRoutes(req, env)
+    if (pathname === '/api/isp-routes/adaptive-scores') return handleAdaptiveRouteScores(req, env)
     if (pathname === '/api/ip2region') {
       return jsonOK({
         v4: { version: 'v4', downloaded: true, size_bytes: 0 },
@@ -167,6 +186,7 @@ export async function handleRequest(req: WorkerRequest, env: Env, ctx?: Executio
     }
 
     if (pathname === '/api/danmaku-sources') return handleDanmakuSources(req, env)
+    if (pathname === '/api/danmaku-sources/test') return handleDanmakuTest(req, env)
     if (pathname.startsWith('/api/danmaku-sources/')) {
       const rest = pathname.slice('/api/danmaku-sources/'.length)
       const slash = rest.indexOf('/')
@@ -198,7 +218,8 @@ export default {
     try {
       return await handleRequest(req, env, ctx)
     } catch (err) {
-      return jsonErr(500, err instanceof Error ? err.message : 'internal error')
+      console.error('[cf-master] unhandled error:', err)
+      return withSecurityHeaders(jsonErr(500, '服务器内部错误'), req)
     }
   },
   async scheduled(_event: unknown, env: Env, ctx: ExecutionContextLike): Promise<void> {

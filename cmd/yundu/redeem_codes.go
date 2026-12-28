@@ -546,7 +546,13 @@ func (a *App) handleShareSelfRedeem(w http.ResponseWriter, r *http.Request, user
 			nextResetDay = c.ResetDay
 			nextResetPeriod, _ = shareResetPeriod(now.In(loc), nextResetDay)
 		}
-		if curQuota > 0 && curUsed >= curQuota {
+		liveUsed := curUsed
+		if a.pm != nil && a.pm.shares != nil {
+			if u, _ := a.pm.shares.usage(user.ID); u > liveUsed {
+				liveUsed = u
+			}
+		}
+		if curQuota > 0 && liveUsed >= curQuota {
 			nextUsed = 0
 		}
 		summaryParts = append(summaryParts, fmt.Sprintf("流量额度更新为 %s", formatBytesForAlert(nextQuota)))
@@ -597,6 +603,13 @@ func (a *App) handleShareSelfRedeem(w http.ResponseWriter, r *http.Request, user
 		_ = tx.Rollback()
 		a.jsonErr(w, http.StatusInternalServerError, "兑换提交失败")
 		return
+	}
+	if nextUsed == 0 && a.pm != nil && a.pm.shares != nil {
+		a.pm.shares.mu.RLock()
+		if st := a.pm.shares.users[user.ID]; st != nil {
+			st.pending.Store(0)
+		}
+		a.pm.shares.mu.RUnlock()
 	}
 	a.limiter().reset(client)
 	a.reloadShareUsers()
@@ -654,6 +667,7 @@ func (a *App) handleRedeemRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	code := normalizeRedeemCodeText(req.Code)
 	if code == "" || len(code) > 64 {
+		a.limiter().recordFailure(client, now)
 		a.jsonErr(w, http.StatusBadRequest, "请输入有效的开号兑换码")
 		return
 	}
@@ -665,6 +679,51 @@ func (a *App) handleRedeemRegister(w http.ResponseWriter, r *http.Request) {
 	if len([]rune(req.Password)) < 4 || len(req.Password) > 72 {
 		a.jsonErr(w, http.StatusBadRequest, "密码需要 4–72 个字符")
 		return
+	}
+	// Verify the redeem code BEFORE checking username collisions or running bcrypt
+	// so unauthenticated callers cannot enumerate admin usernames or amplify CPU load.
+	var preStatus, preKind, preExpires string
+	err = a.db.db.QueryRow(
+		`SELECT status, kind, expires_at FROM share_redeem_codes WHERE code=?`,
+		code,
+	).Scan(&preStatus, &preKind, &preExpires)
+	if errors.Is(err, sql.ErrNoRows) {
+		if blocked, retryAfter := a.limiter().recordFailure(client, now); blocked {
+			a.authRateLimitErr(w, "尝试次数过多，请稍后再试", retryAfter)
+			return
+		}
+		a.jsonErr(w, http.StatusBadRequest, "兑换码无效或不存在")
+		return
+	}
+	if err != nil {
+		a.jsonErr(w, http.StatusInternalServerError, "注册暂时不可用")
+		return
+	}
+	if preStatus != redeemCodeStatusUnused {
+		if blocked, retryAfter := a.limiter().recordFailure(client, now); blocked {
+			a.authRateLimitErr(w, "尝试次数过多，请稍后再试", retryAfter)
+			return
+		}
+		a.jsonErr(w, http.StatusBadRequest, "该兑换码已被使用或已作废")
+		return
+	}
+	if preKind != redeemCodeKindRegister {
+		if blocked, retryAfter := a.limiter().recordFailure(client, now); blocked {
+			a.authRateLimitErr(w, "尝试次数过多，请稍后再试", retryAfter)
+			return
+		}
+		a.jsonErr(w, http.StatusBadRequest, "这是续期码，请先登录后在个人页兑换续期")
+		return
+	}
+	if strings.TrimSpace(preExpires) != "" {
+		if exp := a.db.shareExpiryTime(preExpires); !exp.IsZero() && !now.Before(exp) {
+			if blocked, retryAfter := a.limiter().recordFailure(client, now); blocked {
+				a.authRateLimitErr(w, "尝试次数过多，请稍后再试", retryAfter)
+				return
+			}
+			a.jsonErr(w, http.StatusBadRequest, "该兑换码已过使用期限")
+			return
+		}
 	}
 	// Do not allow registering a username that collides with an administrator username.
 	var adminCount int

@@ -275,6 +275,9 @@ func (a *edgeAgent) performSelfUpgrade(ctx context.Context, targetVersion string
 	if !validEdgeReleaseVersion(targetVersion) {
 		return fmt.Errorf("invalid target version %q", targetVersion)
 	}
+	if !versionNewer(targetVersion, appVersion) {
+		return fmt.Errorf("refusing downgrade or same-version upgrade from %s to %s", appVersion, targetVersion)
+	}
 	asset, err := edgeAgentAssetName()
 	if err != nil {
 		return err
@@ -295,7 +298,18 @@ func (a *edgeAgent) performSelfUpgrade(ctx context.Context, targetVersion string
 	}
 	client := a.cfg.ReleaseClient
 	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Minute}
+		client = &http.Client{
+			Timeout: 2 * time.Minute,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return errors.New("too many redirects")
+				}
+				if req.URL.Scheme != "https" {
+					return errors.New("refusing non-HTTPS upgrade redirect")
+				}
+				return nil
+			},
+		}
 	}
 
 	checksumURL := fmt.Sprintf("%s/%s/SHA256SUMS", baseURL, targetVersion)

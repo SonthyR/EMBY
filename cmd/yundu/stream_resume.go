@@ -206,6 +206,7 @@ type streamResumeRefetchFunc func(ctx context.Context, startOffset, endOffset in
 
 type resumableStreamBody struct {
 	ctx                   context.Context
+	cancel                context.CancelFunc
 	spec                  streamResumeSpec
 	refetch               streamResumeRefetchFunc
 	onResumed             func(offset int64, attempt int, cause error)
@@ -234,8 +235,10 @@ func newResumableStreamBody(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	childCtx, cancel := context.WithCancel(ctx)
 	return &resumableStreamBody{
-		ctx:            ctx,
+		ctx:            childCtx,
+		cancel:         cancel,
 		body:           initial,
 		spec:           spec,
 		refetch:        refetch,
@@ -273,7 +276,12 @@ func (r *resumableStreamBody) swapBody(next io.ReadCloser) bool {
 
 func (r *resumableStreamBody) Close() error {
 	r.closed.Store(true)
-	r.closeOnce.Do(func() { close(r.closeCh) })
+	r.closeOnce.Do(func() {
+		if r.cancel != nil {
+			r.cancel()
+		}
+		close(r.closeCh)
+	})
 	r.mu.Lock()
 	b := r.body
 	r.body = nil
@@ -325,6 +333,9 @@ func (r *resumableStreamBody) validateResumedResponse(resp *http.Response, wantS
 	if resp == nil || resp.Body == nil || resp.StatusCode != http.StatusPartialContent {
 		return false
 	}
+	if resp.ContentLength == 0 {
+		return false
+	}
 	if ce := strings.TrimSpace(resp.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
 		return false
 	}
@@ -343,10 +354,34 @@ func (r *resumableStreamBody) validateResumedResponse(resp *http.Response, wantS
 	return true
 }
 
+func isTransientStreamResumeStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *resumableStreamBody) tryResume(origErr error) error {
+	// Never return raw io.EOF when resuming a truncated stream; normalize to ErrUnexpectedEOF
+	// so ReverseProxy and Edge quality telemetry always recognize the premature abort.
+	if origErr == io.EOF {
+		origErr = io.ErrUnexpectedEOF
+	}
 	if r.refetch == nil {
 		return origErr
 	}
+	// Release the dead upstream connection BEFORE opening the resumed request so
+	// origin servers with tight per-account stream caps (e.g., MaxStreams=1) free the slot.
+	r.mu.Lock()
+	deadBody := r.body
+	r.body = nil
+	r.mu.Unlock()
+	if deadBody != nil {
+		_ = deadBody.Close()
+	}
+
 	nextOffset := r.spec.rangeStart + r.delivered
 	for r.consecutiveNoProgress < r.maxConsecutive && r.totalResumes < r.maxTotal {
 		if !r.waitBackoff(r.consecutiveNoProgress) {
@@ -369,9 +404,18 @@ func (r *resumableStreamBody) tryResume(origErr error) error {
 			}
 			continue
 		}
+		if newResp == nil {
+			continue
+		}
 		if !r.validateResumedResponse(newResp, nextOffset) {
-			_, _ = io.Copy(io.Discard, io.LimitReader(newResp.Body, 4096))
-			_ = newResp.Body.Close()
+			statusCode := newResp.StatusCode
+			if newResp.Body != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(newResp.Body, 4096))
+				_ = newResp.Body.Close()
+			}
+			if isTransientStreamResumeStatus(statusCode) {
+				continue
+			}
 			// Origin returned non-206 or mismatched entity/range; do not splice or hammer.
 			return origErr
 		}
@@ -382,9 +426,6 @@ func (r *resumableStreamBody) tryResume(origErr error) error {
 			r.onResumed(nextOffset, attempt, origErr)
 		}
 		return nil
-	}
-	if origErr == io.EOF {
-		return io.ErrUnexpectedEOF
 	}
 	return origErr
 }

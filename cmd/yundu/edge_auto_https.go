@@ -763,6 +763,21 @@ func runEdgeAutoHTTPSMonitor(ctx context.Context, m *edgeAutoHTTPSManager) {
 	if m == nil {
 		return
 	}
+	checkOnce := func() {
+		s, err := m.loadSettings()
+		if err != nil || !s.Enabled || s.BaseDomain == "" || s.CFTokenCiphertext == "" || (!meridianSecretKeyConfigured && jwtSecretEphemeral) {
+			return
+		}
+		configured, valid, matches, _, days, _ := m.inspectCert(s.BaseDomain)
+		if !configured || !valid || !matches || days <= int(panelCertificateRenewalWindow.Hours()/24) {
+			renewCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+			if _, err := m.issueWildcardCert(renewCtx, true); err != nil {
+				log.Printf("[edge-auto-https] auto-renewal failed: %v", err)
+			}
+			cancel()
+		}
+	}
+	checkOnce()
 	ticker := time.NewTicker(edgeAutoHTTPSRenewInterval)
 	defer ticker.Stop()
 	for {
@@ -770,18 +785,7 @@ func runEdgeAutoHTTPSMonitor(ctx context.Context, m *edgeAutoHTTPSManager) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s, err := m.loadSettings()
-			if err != nil || !s.Enabled || s.BaseDomain == "" || s.CFTokenCiphertext == "" || jwtSecretEphemeral {
-				continue
-			}
-			configured, valid, matches, _, days, _ := m.inspectCert(s.BaseDomain)
-			if !configured || !valid || !matches || days <= int(panelCertificateRenewalWindow.Hours()/24) {
-				renewCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
-				if _, err := m.issueWildcardCert(renewCtx, true); err != nil {
-					log.Printf("[edge-auto-https] auto-renewal failed: %v", err)
-				}
-				cancel()
-			}
+			checkOnce()
 		}
 	}
 }

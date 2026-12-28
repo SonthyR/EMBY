@@ -1,7 +1,7 @@
 import { requireJwtSecret } from './auth.ts'
 import { decryptSecret, encryptSecret, randomHex, sha256Hex, timingSafeEqualString } from './crypto.ts'
 import { edgeNodeOnlineWindowSec, pushEdgeCtrl } from './edges.ts'
-import { appVersion, formatBytes, formatRate, isIsoOnline, jsonErr, jsonOK, readJsonBody, requestOrigin } from './http.ts'
+import { appVersion, formatBytes, formatRate, isIsoOnline, jsonErr, jsonOK, normalizeTargetUrl, readJsonBody, requestOrigin } from './http.ts'
 import { buildSiteKeepAliveStatus, dispatchKeepAliveToEdge } from './keepalive.ts'
 import { buildShareLoginCard } from './shares.ts'
 import type { EdgeNodeRow, Env, ShareUserRow, SiteRow, WorkerRequest } from './types.ts'
@@ -178,7 +178,14 @@ export async function handleTelegramSettings(req: WorkerRequest, env: Env): Prom
   const reportEnabled = body.enabled ? 1 : 0
   const botEnabled = body.bot?.enabled ? 1 : 0
   const adminIds = Array.isArray(body.bot?.admin_ids) ? body.bot!.admin_ids.map(Number).filter(n => n > 0) : JSON.parse(cur.admin_ids_json || '[]')
-  const publicUrl = (body.bot?.public_url || cur.public_url || origin).replace(/\/+$/, '')
+  let publicUrl = (body.bot?.public_url || cur.public_url || origin).replace(/\/+$/, '')
+  if (publicUrl) {
+    try {
+      publicUrl = normalizeTargetUrl(publicUrl)
+    } catch (err) {
+      return jsonErr(400, err instanceof Error ? err.message : 'Telegram 回调公网地址无效')
+    }
+  }
 
   await env.DB.prepare(
     `UPDATE telegram_settings SET report_enabled=?, bot_enabled=?, bot_token_ciphertext=?, chat_id=?, admin_ids_json=?, public_url=?, schedule_time=?, frequency=?, weekday=?, updated_at=CURRENT_TIMESTAMP WHERE id=1`,

@@ -1,10 +1,56 @@
-import { hashPassword, signJwt, timingSafeEqualString, verifyJwt, verifyPassword, type JwtClaims } from './crypto.ts'
-import { appVersion, buildCookie, jsonErr, jsonOK, parseCookies, readJsonBody } from './http.ts'
-import type { Env } from './types.ts'
+import { hashPassword, passwordHashFingerprint, signJwt, timingSafeEqualString, verifyJwt, verifyPassword, type JwtClaims } from './crypto.ts'
+import { appVersion, buildCookie, clientIPFromRequest, jsonErr, jsonOK, parseCookies, readJsonBody } from './http.ts'
+import type { Env, WorkerRequest } from './types.ts'
 
 export const ADMIN_COOKIE_NAME = 'meridian_token'
 export const SHARE_COOKIE_NAME = 'yundu_share_token'
 const SESSION_TTL_SEC = 7 * 24 * 3600
+const RATE_LIMIT_MAX_FAILURES = 5
+const RATE_LIMIT_WINDOW_MS = 60_000
+const RATE_LIMIT_LOCKOUT_MS = 60_000
+
+export async function checkAuthRateLimit(env: Env, key: string): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const now = Date.now()
+  const row = await env.DB.prepare('SELECT failures, first_failure_ms, blocked_until_ms FROM auth_rate_limits WHERE key=?')
+    .bind(key)
+    .first<{ failures: number; first_failure_ms: number; blocked_until_ms: number }>()
+    .catch(() => null)
+  if (!row) return { allowed: true, retryAfterSec: 0 }
+  if (row.blocked_until_ms > now) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((row.blocked_until_ms - now) / 1000)) }
+  }
+  return { allowed: true, retryAfterSec: 0 }
+}
+
+export async function recordAuthFailure(env: Env, key: string): Promise<{ blocked: boolean; retryAfterSec: number }> {
+  const now = Date.now()
+  const row = await env.DB.prepare('SELECT failures, first_failure_ms FROM auth_rate_limits WHERE key=?')
+    .bind(key)
+    .first<{ failures: number; first_failure_ms: number }>()
+    .catch(() => null)
+  let failures = 1
+  let firstMs = now
+  if (row && now - Number(row.first_failure_ms) < RATE_LIMIT_WINDOW_MS) {
+    failures = Number(row.failures || 0) + 1
+    firstMs = Number(row.first_failure_ms)
+  }
+  const blockedUntil = failures >= RATE_LIMIT_MAX_FAILURES ? now + RATE_LIMIT_LOCKOUT_MS : 0
+  await env.DB.prepare(
+    `INSERT INTO auth_rate_limits(key, failures, first_failure_ms, blocked_until_ms) VALUES(?, ?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET failures=excluded.failures, first_failure_ms=excluded.first_failure_ms, blocked_until_ms=excluded.blocked_until_ms`,
+  )
+    .bind(key, failures, firstMs, blockedUntil)
+    .run()
+    .catch(() => {})
+  if (blockedUntil > now) {
+    return { blocked: true, retryAfterSec: Math.ceil(RATE_LIMIT_LOCKOUT_MS / 1000) }
+  }
+  return { blocked: false, retryAfterSec: 0 }
+}
+
+export async function resetAuthRateLimit(env: Env, key: string): Promise<void> {
+  await env.DB.prepare('DELETE FROM auth_rate_limits WHERE key=?').bind(key).run().catch(() => {})
+}
 
 export function requireJwtSecret(env: Env): string {
   const secret = (env.JWT_SECRET || '').trim()
@@ -23,6 +69,14 @@ export async function getAdminClaims(req: Request, env: Env): Promise<JwtClaims 
   if (!token) return null
   const claims = await verifyJwt(token, secret)
   if (!claims || claims.role !== 'admin') return null
+  const user = await env.DB.prepare('SELECT username, password_hash FROM users WHERE username=?')
+    .bind(claims.sub)
+    .first<{ username: string; password_hash: string }>()
+  if (!user) return null
+  if (claims.fp) {
+    const expectedFp = await passwordHashFingerprint(user.password_hash)
+    if (!timingSafeEqualString(claims.fp, expectedFp)) return null
+  }
   return claims
 }
 
@@ -34,6 +88,14 @@ export async function getShareClaims(req: Request, env: Env): Promise<JwtClaims 
   if (!token) return null
   const claims = await verifyJwt(token, secret)
   if (!claims || claims.role !== 'share' || !claims.uid) return null
+  const user = await env.DB.prepare('SELECT password_hash FROM share_users WHERE id=?')
+    .bind(claims.uid)
+    .first<{ password_hash: string }>()
+  if (!user) return null
+  if (claims.fp) {
+    const expectedFp = await passwordHashFingerprint(user.password_hash)
+    if (!timingSafeEqualString(claims.fp, expectedFp)) return null
+  }
   return claims
 }
 
@@ -43,6 +105,7 @@ export async function handleAuthCheck(req: Request, env: Env): Promise<Response>
   const claims = needsSetup ? null : await getAdminClaims(req, env)
   return jsonOK({
     needs_setup: needsSetup,
+    setup_token_required: Boolean(env.SETUP_TOKEN && env.SETUP_TOKEN.trim() !== ''),
     authenticated: Boolean(claims),
     username: claims?.sub || '',
     jwt_secret_ephemeral: !(env.JWT_SECRET && env.JWT_SECRET.trim().length >= 16),
@@ -51,8 +114,12 @@ export async function handleAuthCheck(req: Request, env: Env): Promise<Response>
   })
 }
 
-export async function handleSetup(req: Request, env: Env): Promise<Response> {
+export async function handleSetup(req: WorkerRequest, env: Env): Promise<Response> {
   if (req.method !== 'POST') return jsonErr(405, 'method not allowed')
+  const rlKey = `setup|${clientIPFromRequest(req)}`
+  const rl = await checkAuthRateLimit(env, rlKey)
+  if (!rl.allowed) return jsonOK({ error: '尝试次数过多，请稍后再试', retry_after_seconds: rl.retryAfterSec }, 429)
+
   const secret = requireJwtSecret(env)
   const existing = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM users').first<{ cnt: number }>()
   if (existing && Number(existing.cnt) > 0) {
@@ -61,6 +128,7 @@ export async function handleSetup(req: Request, env: Env): Promise<Response> {
   const body = await readJsonBody<{ username?: string; password?: string; setup_token?: string }>(req)
   if (env.SETUP_TOKEN && env.SETUP_TOKEN.trim() !== '') {
     if (!timingSafeEqualString((body.setup_token || '').trim(), env.SETUP_TOKEN.trim())) {
+      await recordAuthFailure(env, rlKey)
       return jsonErr(403, '初始化令牌无效')
     }
   }
@@ -70,15 +138,26 @@ export async function handleSetup(req: Request, env: Env): Promise<Response> {
   if (password.length < 6 || password.length > 128) return jsonErr(400, '密码至少需要 6 位')
 
   const pwHash = await hashPassword(password)
-  await env.DB.prepare('INSERT INTO users(username, password_hash) VALUES(?, ?)').bind(username, pwHash).run()
-  const token = await signJwt({ sub: username, role: 'admin', exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC }, secret)
+  const ins = await env.DB.prepare('INSERT INTO users(username, password_hash) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM users)')
+    .bind(username, pwHash)
+    .run()
+  if (Number(ins.meta?.changes ?? 0) !== 1) {
+    return jsonErr(409, '管理员已完成初始化')
+  }
+  await resetAuthRateLimit(env, rlKey)
+  const fp = await passwordHashFingerprint(pwHash)
+  const token = await signJwt({ sub: username, role: 'admin', fp, exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC }, secret)
   return jsonOK({ username }, 200, {
     'Set-Cookie': buildCookie(ADMIN_COOKIE_NAME, token, SESSION_TTL_SEC, req),
   })
 }
 
-export async function handleLogin(req: Request, env: Env): Promise<Response> {
+export async function handleLogin(req: WorkerRequest, env: Env): Promise<Response> {
   if (req.method !== 'POST') return jsonErr(405, 'method not allowed')
+  const rlKey = `admin|${clientIPFromRequest(req)}`
+  const rl = await checkAuthRateLimit(env, rlKey)
+  if (!rl.allowed) return jsonOK({ error: '登录失败次数过多，请稍后再试', retry_after_seconds: rl.retryAfterSec }, 429)
+
   const secret = requireJwtSecret(env)
   const body = await readJsonBody<{ username?: string; password?: string }>(req)
   const username = (body.username || '').trim()
@@ -90,9 +169,13 @@ export async function handleLogin(req: Request, env: Env): Promise<Response> {
     password_hash: string
   }>()
   if (!user || !(await verifyPassword(password, user.password_hash))) {
+    const fail = await recordAuthFailure(env, rlKey)
+    if (fail.blocked) return jsonOK({ error: '登录失败次数过多，请稍后再试', retry_after_seconds: fail.retryAfterSec }, 429)
     return jsonErr(401, '用户名或密码错误')
   }
-  const token = await signJwt({ sub: user.username, role: 'admin', exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC }, secret)
+  await resetAuthRateLimit(env, rlKey)
+  const fp = await passwordHashFingerprint(user.password_hash)
+  const token = await signJwt({ sub: user.username, role: 'admin', fp, exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC }, secret)
   return jsonOK({ username: user.username }, 200, {
     'Set-Cookie': buildCookie(ADMIN_COOKIE_NAME, token, SESSION_TTL_SEC, req),
   })
@@ -119,13 +202,14 @@ export async function handleAccount(req: Request, env: Env, claims: JwtClaims): 
     return jsonErr(401, '当前密码不正确')
   }
   const nextUser = (body.username || '').trim() || user.username
-  const nextHash = body.new_password ? await hashPassword(body.new_password) : user.password_hash
-  if (body.new_password && body.new_password.length < 6) {
-    return jsonErr(400, '新密码至少 6 位')
+  if (body.new_password && (body.new_password.length < 6 || body.new_password.length > 128)) {
+    return jsonErr(400, '新密码长度应为 6–128 位')
   }
+  const nextHash = body.new_password ? await hashPassword(body.new_password) : user.password_hash
   await env.DB.prepare('UPDATE users SET username=?, password_hash=? WHERE id=?').bind(nextUser, nextHash, user.id).run()
   const secret = requireJwtSecret(env)
-  const token = await signJwt({ sub: nextUser, role: 'admin', exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC }, secret)
+  const fp = await passwordHashFingerprint(nextHash)
+  const token = await signJwt({ sub: nextUser, role: 'admin', fp, exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC }, secret)
   return jsonOK({ username: nextUser }, 200, {
     'Set-Cookie': buildCookie(ADMIN_COOKIE_NAME, token, SESSION_TTL_SEC, req),
   })

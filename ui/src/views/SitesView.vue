@@ -40,7 +40,10 @@ const historyOpen = ref(false)
 const danmakuOpen = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 
+let loadGen = 0
+
 async function load(silent = false) {
+  const gen = ++loadGen
   if (!silent) loading.value = true
   try {
     const [list, caps, edges] = await Promise.all([
@@ -48,20 +51,22 @@ async function load(silent = false) {
       sitesApi.capabilities().catch(() => ({})),
       edgeApi.list().catch(() => [] as EdgeNode[]),
     ])
+    if (gen !== loadGen) return
     sites.value = list
     capabilities.value = caps
     edgeNodes.value = edges
     loadError.value = ''
   } catch (error) {
-    loadError.value = errorMessage(error, '读取失败')
+    if (gen === loadGen) loadError.value = errorMessage(error, '读取失败')
   } finally {
-    loading.value = false
+    if (gen === loadGen) loading.value = false
   }
   try {
     const rows = await sitesApi.reminders()
+    if (gen !== loadGen) return
     reminders.value = rows.filter(r => r.status === 'expired' || r.status === 'expiring').sort((a, b) => a.days_left - b.days_left)
   } catch {
-    reminders.value = []
+    if (gen === loadGen) reminders.value = []
   }
 }
 onMounted(() => load())

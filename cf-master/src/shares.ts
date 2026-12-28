@@ -1,7 +1,7 @@
-import { getShareClaims, requireJwtSecret, SHARE_COOKIE_NAME } from './auth.ts'
-import { decryptSecret, encryptSecret, hashPassword, randomHex, signJwt, verifyPassword } from './crypto.ts'
+import { checkAuthRateLimit, getShareClaims, recordAuthFailure, requireJwtSecret, resetAuthRateLimit, SHARE_COOKIE_NAME } from './auth.ts'
+import { decryptSecret, encryptSecret, hashPassword, passwordHashFingerprint, randomHex, signJwt, verifyPassword } from './crypto.ts'
 import { pushEdgeCtrl } from './edges.ts'
-import { buildCookie, formatBytes, jsonErr, jsonOK, normalizePathPrefix, readJsonBody, requestOrigin } from './http.ts'
+import { buildCookie, clientIPFromRequest, formatBytes, jsonErr, jsonOK, normalizePathPrefix, readJsonBody, requestOrigin } from './http.ts'
 import type { Env, ShareUserRow, SiteRow, WorkerRequest } from './types.ts'
 
 const REDEEM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -328,15 +328,20 @@ export async function handleShareUserByID(req: WorkerRequest, env: Env, id: numb
           ),
         ])
       }
-      if (enabled === 0 && user.enabled === 1) {
+      if ((enabled === 0 && user.enabled === 1) || (body.password !== undefined && String(body.password) !== '')) {
         await revokeAllShareSessions(env, id)
       }
       const updated = (await env.DB.prepare('SELECT * FROM share_users WHERE id=?').bind(id).first<ShareUserRow>())!
       return jsonOK(await buildShareUserView(env, updated, origin, true))
     }
     if (req.method === 'DELETE') {
+      if (user.is_admin === 1) {
+        return jsonErr(400, '管理员自用账号受保护，不能直接删除；如需删除请先取消管理员自用标记')
+      }
       await revokeAllShareSessions(env, id)
       await env.DB.batch([
+        env.DB.prepare('DELETE FROM share_favorites WHERE share_user_id=?').bind(id),
+        env.DB.prepare('DELETE FROM user_node_quality WHERE share_user_id=?').bind(id),
         env.DB.prepare('DELETE FROM share_user_danmaku WHERE share_user_id=?').bind(id),
         env.DB.prepare('DELETE FROM share_user_sites WHERE share_user_id=?').bind(id),
         env.DB.prepare('DELETE FROM share_users WHERE id=?').bind(id),
@@ -360,6 +365,9 @@ export async function handleShareUserByID(req: WorkerRequest, env: Env, id: numb
   }
   if ((tail === 'history' || tail.startsWith('history/')) && (req.method === 'DELETE' || req.method === 'POST')) {
     return jsonOK({ deleted: 0, updated: true, played: false })
+  }
+  if (tail === 'favorites' || tail.startsWith('favorites/')) {
+    return handleShareFavoritesAction(req, env, user, tail.slice('favorites'.length).replace(/^\/+/, ''))
   }
   if (tail === 'kick' && req.method === 'POST') {
     const revoked = await revokeAllShareSessions(env, id)
@@ -511,23 +519,36 @@ export async function handleRedeemCodeByID(req: Request, env: Env, id: number, a
 
 export async function handleRedeemRegister(req: WorkerRequest, env: Env): Promise<Response> {
   if (req.method !== 'POST') return jsonErr(405, 'method not allowed')
+  const rlKey = `redeem|${clientIPFromRequest(req)}`
+  const rl = await checkAuthRateLimit(env, rlKey)
+  if (!rl.allowed) return jsonOK({ error: '尝试次数过多，请稍后再试', retry_after_seconds: rl.retryAfterSec }, 429)
+
   const body = await readJsonBody<{ code?: string; username?: string; password?: string }>(req)
   const code = String(body.code || '').trim().toUpperCase()
   const username = String(body.username || '').trim()
   const password = String(body.password || '')
   if (!code || !username || /\s/.test(username) || username.length > 64 || password.length < 4 || password.length > 128) {
+    await recordAuthFailure(env, rlKey)
     return jsonErr(400, '请完整填写卡密、有效用户名和密码（4–128 位）')
+  }
+
+  // Validate redeem code BEFORE checking username collisions so attackers cannot enumerate admin/share usernames.
+  const item = await env.DB.prepare(`SELECT * FROM share_redeem_codes WHERE code=? AND status='unused' AND kind='register'`)
+    .bind(code)
+    .first<Record<string, unknown>>()
+  if (!item) {
+    const fail = await recordAuthFailure(env, rlKey)
+    if (fail.blocked) return jsonOK({ error: '尝试次数过多，请稍后再试', retry_after_seconds: fail.retryAfterSec }, 429)
+    return jsonErr(400, '开号兑换码无效或已使用')
+  }
+  if (isDateExpired(String(item.expires_at || ''))) {
+    await recordAuthFailure(env, rlKey)
+    return jsonErr(400, '该兑换码已过使用期限')
   }
 
   const dupAdmin = await env.DB.prepare('SELECT id FROM users WHERE LOWER(username)=LOWER(?)').bind(username).first()
   const dupShare = await env.DB.prepare('SELECT id FROM share_users WHERE LOWER(username)=LOWER(?)').bind(username).first()
   if (dupAdmin || dupShare) return jsonErr(409, '该用户名已被占用，请更换')
-
-  const item = await env.DB.prepare(`SELECT * FROM share_redeem_codes WHERE code=? AND status='unused' AND kind='register'`)
-    .bind(code)
-    .first<Record<string, unknown>>()
-  if (!item) return jsonErr(400, '开号兑换码无效或已使用')
-  if (isDateExpired(String(item.expires_at || ''))) return jsonErr(400, '该兑换码已过使用期限')
 
   // Atomically claim the redeem code before creating the account to eliminate TOCTOU races.
   const nowIso = new Date().toISOString()
@@ -587,8 +608,10 @@ export async function handleRedeemRegister(req: WorkerRequest, env: Env): Promis
     ),
   ]
   await env.DB.batch(stmts)
+  await resetAuthRateLimit(env, rlKey)
   const secret = requireJwtSecret(env)
-  const jwt = await signJwt({ sub: username, role: 'share', uid, exp: Math.floor(Date.now() / 1000) + 7 * 86400 }, secret)
+  const fp = await passwordHashFingerprint(pwHash)
+  const jwt = await signJwt({ sub: username, role: 'share', uid, fp, exp: Math.floor(Date.now() / 1000) + 7 * 86400 }, secret)
   const origin = requestOrigin(req, env)
   return jsonOK(
     { username, route_prefix: routePrefix, route_url: `${origin}${routePrefix}/`, share_account: true },
@@ -597,21 +620,174 @@ export async function handleRedeemRegister(req: WorkerRequest, env: Env): Promis
   )
 }
 
+async function listOrderedUserSites(env: Env, user: ShareUserRow): Promise<SiteRow[]> {
+  if (user.all_sites === 1) {
+    return (
+      await env.DB.prepare(
+        `SELECT s.* FROM sites s
+         LEFT JOIN share_user_sites sus ON sus.site_id=s.id AND sus.share_user_id=?
+         WHERE s.enabled=1
+         ORDER BY COALESCE(sus.sort_order, 1000000 + s.sort_order) ASC, s.sort_order ASC, s.id ASC`,
+      )
+        .bind(user.id)
+        .all<SiteRow>()
+    ).results
+  }
+  return (
+    await env.DB.prepare(
+      `SELECT s.* FROM share_user_sites sus JOIN sites s ON s.id=sus.site_id
+       WHERE sus.share_user_id=? ORDER BY sus.sort_order ASC, s.sort_order ASC, s.id ASC`,
+    )
+      .bind(user.id)
+      .all<SiteRow>()
+  ).results
+}
+
+async function buildShareSelfPayload(env: Env, user: ShareUserRow, origin: string) {
+  const view = await buildShareUserView(env, user, origin, false)
+  const orderedSites = await listOrderedUserSites(env, user)
+  return {
+    ...view,
+    note: '',
+    servers: orderedSites.map((s, idx) => ({
+      site_id: s.id,
+      name: s.name,
+      enabled: s.enabled === 1,
+      active: idx === 0,
+      direct_stream: s.main_video_stream_mode === 'direct',
+      addresses: [user.route_prefix ? `${origin}${user.route_prefix}/` : `${origin}${s.path_prefix}/`],
+    })),
+  }
+}
+
+async function handleShareFavoritesAction(req: Request, env: Env, user: ShareUserRow, subPath: string): Promise<Response> {
+  if (!subPath) {
+    if (req.method === 'GET') {
+      const url = new URL(req.url)
+      const siteId = Math.max(0, Number(url.searchParams.get('site_id') || 0) || 0)
+      const typeFilter = (url.searchParams.get('type') || '').trim().toLowerCase()
+      const q = (url.searchParams.get('q') || '').trim().toLowerCase()
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 50) || 50))
+      const offset = Math.max(0, Number(url.searchParams.get('offset') || 0) || 0)
+      const allRows = (
+        await env.DB.prepare('SELECT * FROM share_favorites WHERE share_user_id=? ORDER BY favorited_at_ms DESC, id DESC')
+          .bind(user.id)
+          .all<Record<string, unknown>>()
+      ).results
+      let movieCount = 0
+      let seriesCount = 0
+      let episodeCount = 0
+      let otherCount = 0
+      const siteCounts = new Map<number, { site_id: number; site_name: string; count: number }>()
+      for (const r of allRows) {
+        const t = String(r.item_type || '').toLowerCase()
+        if (t === 'movie') movieCount++
+        else if (t === 'series') seriesCount++
+        else if (t === 'episode') episodeCount++
+        else otherCount++
+        const sid = Number(r.site_id || 0)
+        if (sid > 0) {
+          const prev = siteCounts.get(sid)
+          if (prev) prev.count++
+          else siteCounts.set(sid, { site_id: sid, site_name: String(r.site_name || `站点 #${sid}`), count: 1 })
+        }
+      }
+      const filtered = allRows.filter(r => {
+        if (siteId > 0 && Number(r.site_id || 0) !== siteId) return false
+        const t = String(r.item_type || '').toLowerCase()
+        if (typeFilter === 'movie' || typeFilter === 'series' || typeFilter === 'episode') {
+          if (t !== typeFilter) return false
+        } else if (typeFilter === 'other') {
+          if (t === 'movie' || t === 'series' || t === 'episode') return false
+        }
+        if (q) {
+          const title = String(r.title || '').toLowerCase()
+          const series = String(r.series_name || '').toLowerCase()
+          if (!title.includes(q) && !series.includes(q)) return false
+        }
+        return true
+      })
+      const items = filtered.slice(offset, offset + limit).map(r => ({
+        id: Number(r.id),
+        media_key: String(r.media_key || ''),
+        site_id: Number(r.site_id || 0),
+        site_name: String(r.site_name || ''),
+        item_id: String(r.item_id || ''),
+        item_type: String(r.item_type || ''),
+        title: String(r.title || ''),
+        series_name: String(r.series_name || ''),
+        season_number: Number(r.season_number || 0),
+        episode_number: Number(r.episode_number || 0),
+        production_year: Number(r.production_year || 0),
+        favorited_at_ms: Number(r.favorited_at_ms || 0),
+        favorited_at: Number(r.favorited_at_ms || 0) > 0 ? new Date(Number(r.favorited_at_ms)).toISOString() : '',
+      }))
+      return jsonOK({
+        items,
+        total: filtered.length,
+        summary: {
+          total_items: allRows.length,
+          movie_count: movieCount,
+          series_count: seriesCount,
+          episode_count: episodeCount,
+          other_count: otherCount,
+        },
+        sites: Array.from(siteCounts.values()).sort((a, b) => b.count - a.count || a.site_id - b.site_id),
+        isolate_watch_history: Number(user.isolate_watch_history || 0) === 1,
+      })
+    }
+    if (req.method === 'DELETE') {
+      const url = new URL(req.url)
+      const rawSite = (url.searchParams.get('site_id') || '').trim()
+      let siteId = 0
+      if (rawSite !== '') {
+        siteId = Number(rawSite)
+        if (!Number.isInteger(siteId) || siteId <= 0) return jsonErr(400, '无效的 site_id 参数')
+      }
+      const res =
+        siteId > 0
+          ? await env.DB.prepare('DELETE FROM share_favorites WHERE share_user_id=? AND site_id=?').bind(user.id, siteId).run()
+          : await env.DB.prepare('DELETE FROM share_favorites WHERE share_user_id=?').bind(user.id).run()
+      return jsonOK({ deleted: Number(res.meta?.changes ?? 0) })
+    }
+    return jsonErr(405, 'method not allowed')
+  }
+  const recordId = Number(subPath)
+  if (!Number.isInteger(recordId) || recordId <= 0) return jsonErr(404, 'not found')
+  if (req.method !== 'DELETE') return jsonErr(405, 'method not allowed')
+  const res = await env.DB.prepare('DELETE FROM share_favorites WHERE id=? AND share_user_id=?').bind(recordId, user.id).run()
+  if (Number(res.meta?.changes ?? 0) === 0) return jsonErr(404, '收藏记录不存在')
+  return jsonOK({ deleted: true })
+}
+
 export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string): Promise<Response> {
   const origin = requestOrigin(req, env)
   if (sub === 'login' && req.method === 'POST') {
+    const rlKey = `share|${clientIPFromRequest(req)}`
+    const rl = await checkAuthRateLimit(env, rlKey)
+    if (!rl.allowed) return jsonOK({ error: '登录失败次数过多，请稍后再试', retry_after_seconds: rl.retryAfterSec }, 429)
+
     const body = await readJsonBody<{ username?: string; password?: string }>(req)
     const u = await env.DB.prepare('SELECT * FROM share_users WHERE LOWER(username)=LOWER(?)')
       .bind(String(body.username || '').trim())
       .first<ShareUserRow>()
     if (!u) {
+      const fail = await recordAuthFailure(env, rlKey)
+      if (fail.blocked) return jsonOK({ error: '登录失败次数过多，请稍后再试', retry_after_seconds: fail.retryAfterSec }, 429)
       return jsonOK({ error: 'not a share account', share_account: false }, 404)
     }
     if (!(await verifyPassword(String(body.password || ''), u.password_hash))) {
+      const fail = await recordAuthFailure(env, rlKey)
+      if (fail.blocked) return jsonOK({ error: '登录失败次数过多，请稍后再试', retry_after_seconds: fail.retryAfterSec }, 429)
       return jsonErr(401, '用户名或密码错误')
     }
+    if (u.enabled === 0) {
+      return jsonErr(403, '该分享账号已被停用，请联系管理员')
+    }
+    await resetAuthRateLimit(env, rlKey)
     const secret = requireJwtSecret(env)
-    const jwt = await signJwt({ sub: u.username, role: 'share', uid: u.id, exp: Math.floor(Date.now() / 1000) + 7 * 86400 }, secret)
+    const fp = await passwordHashFingerprint(u.password_hash)
+    const jwt = await signJwt({ sub: u.username, role: 'share', uid: u.id, fp, exp: Math.floor(Date.now() / 1000) + 7 * 86400 }, secret)
     return jsonOK({ username: u.username, share_account: true }, 200, {
       'Set-Cookie': buildCookie(SHARE_COOKIE_NAME, jwt, 7 * 86400, req),
     })
@@ -624,36 +800,41 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
   if (!claims || !claims.uid) return jsonErr(401, 'unauthorized')
   const user = await env.DB.prepare('SELECT * FROM share_users WHERE id=?').bind(claims.uid).first<ShareUserRow>()
   if (!user) return jsonErr(401, 'unauthorized')
+  if (user.enabled === 0 && (req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE' || req.method === 'PATCH')) {
+    return jsonErr(403, '该分享账号已被停用，无法修改设置')
+  }
 
   if (!sub && req.method === 'GET') {
-    const view = await buildShareUserView(env, user, origin, false)
-    const allSites = user.all_sites === 1
-      ? (await env.DB.prepare('SELECT * FROM sites WHERE enabled=1 ORDER BY sort_order ASC, id ASC').all<SiteRow>()).results
-      : (await env.DB.prepare('SELECT s.* FROM share_user_sites sus JOIN sites s ON s.id=sus.site_id WHERE sus.share_user_id=? ORDER BY sus.sort_order ASC').bind(user.id).all<SiteRow>()).results
-    return jsonOK({
-      ...view,
-      servers: allSites.map((s, idx) => ({
-        site_id: s.id,
-        name: s.name,
-        enabled: s.enabled === 1,
-        active: idx === 0,
-        direct_stream: s.main_video_stream_mode === 'direct',
-        addresses: [user.route_prefix ? `${origin}${user.route_prefix}/` : `${origin}${s.path_prefix}/`],
-      })),
-    })
+    return jsonOK(await buildShareSelfPayload(env, user, origin))
   }
   if (sub === 'sites/order' && req.method === 'PUT') {
     const body = await readJsonBody<{ site_ids?: number[] }>(req)
-    const ids = Array.isArray(body.site_ids) ? body.site_ids.map(Number).filter(n => n > 0) : []
+    const allowedSites = await listOrderedUserSites(env, user)
+    const allowedSet = new Set(allowedSites.map(s => s.id))
+    const ids = Array.isArray(body.site_ids) ? Array.from(new Set(body.site_ids.map(Number).filter(n => allowedSet.has(n)))) : []
     if (ids.length > 0) {
       await env.DB.batch(
         ids.map((sid, idx) =>
-          env.DB.prepare('UPDATE share_user_sites SET sort_order=? WHERE share_user_id=? AND site_id=?').bind(idx, user.id, sid),
+          env.DB.prepare(
+            `INSERT INTO share_user_sites(share_user_id, site_id, sort_order) VALUES(?, ?, ?)
+             ON CONFLICT(share_user_id, site_id) DO UPDATE SET sort_order=excluded.sort_order`,
+          ).bind(user.id, sid, idx),
         ),
       )
+      // Revoke stale Emby sessions pinned to other sites when switching primary site.
+      const primarySiteId = ids[0]
+      const stale = await env.DB.prepare('SELECT token_hash, egress_node_id FROM share_user_sessions WHERE share_user_id=? AND site_id<>?')
+        .bind(user.id, primarySiteId)
+        .all<{ token_hash: string; egress_node_id: number }>()
+      if (stale.results.length > 0) {
+        await env.DB.prepare('DELETE FROM share_user_sessions WHERE share_user_id=? AND site_id<>?').bind(user.id, primarySiteId).run()
+        for (const s of stale.results) {
+          if (s.egress_node_id > 0) await pushEdgeCtrl(env, s.egress_node_id, 'revoke_session', { rv: s.token_hash })
+        }
+      }
     }
-    const view = await buildShareUserView(env, user, origin, false)
-    return jsonOK({ ...view, revoked: 0, draining: 0, seamless: 1 })
+    const payload = await buildShareSelfPayload(env, user, origin)
+    return jsonOK({ ...payload, revoked: 0, draining: 0, seamless: 1 })
   }
   if (sub === 'kick' && req.method === 'POST') {
     const revoked = await revokeAllShareSessions(env, user.id)
@@ -681,8 +862,10 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
     await env.DB.prepare('UPDATE share_users SET password_hash=?, password_ciphertext=?, updated_at=CURRENT_TIMESTAMP WHERE id=?')
       .bind(pwHash, pwCipher, user.id)
       .run()
+    await revokeAllShareSessions(env, user.id)
     const secret = requireJwtSecret(env)
-    const jwt = await signJwt({ sub: user.username, role: 'share', uid: user.id, exp: Math.floor(Date.now() / 1000) + 7 * 86400 }, secret)
+    const fp = await passwordHashFingerprint(pwHash)
+    const jwt = await signJwt({ sub: user.username, role: 'share', uid: user.id, fp, exp: Math.floor(Date.now() / 1000) + 7 * 86400 }, secret)
     return jsonOK({ changed: true }, 200, {
       'Set-Cookie': buildCookie(SHARE_COOKIE_NAME, jwt, 7 * 86400, req),
     })
@@ -731,7 +914,7 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
     ])
     const updated = (await env.DB.prepare('SELECT * FROM share_users WHERE id=?').bind(user.id).first<ShareUserRow>())!
     return jsonOK({
-      ...(await buildShareUserView(env, updated, origin, false)),
+      ...(await buildShareSelfPayload(env, updated, origin)),
       redeem_summary: `已兑换：${days > 0 ? `+${days}天` : ''}${Number(item.traffic_quota || 0) > 0 ? ` / 额度 ${formatBytes(nextQuota)}` : ''}`.replace(/^已兑换：\s*\/\s*/, '已兑换：'),
     })
   }
@@ -746,6 +929,9 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
   }
   if ((sub === 'history' || sub.startsWith('history/')) && (req.method === 'DELETE' || req.method === 'POST')) {
     return jsonOK({ deleted: 0, updated: true, played: false })
+  }
+  if (sub === 'favorites' || sub.startsWith('favorites/')) {
+    return handleShareFavoritesAction(req, env, user, sub.slice('favorites'.length).replace(/^\/+/, ''))
   }
   return jsonErr(404, 'not found')
 }

@@ -100,8 +100,13 @@ export interface JwtClaims {
   sub: string
   role: 'admin' | 'share'
   uid?: number
+  fp?: string
   exp: number
   iat: number
+}
+
+export async function passwordHashFingerprint(passwordHash: string): Promise<string> {
+  return (await sha256Hex(`yundu-pw-fp:v1:${passwordHash}`)).slice(0, 16)
 }
 
 export async function signJwt(claims: Omit<JwtClaims, 'iat'>, secret: string): Promise<string> {

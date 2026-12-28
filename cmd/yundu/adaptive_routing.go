@@ -30,9 +30,10 @@ const (
 	adaptiveTierDegradedMin  = 45.0
 	adaptiveDecayHalfLifeHrs = 72.0 // ~3 days natural recovery across evenings
 
-	adaptiveRetryMinDelay     = 4 * time.Second
+	adaptiveRetryMinDelay     = 8 * time.Second
 	adaptiveRetryMaxDelay     = 45 * time.Second
 	adaptiveRetryMaxBytes     = 256 << 10 // < 256 KiB delivered => treated as failed start / blackhole
+	adaptiveRetryMinRangeEnd  = 1 << 20   // bounded small header probes (< 1 MiB) are not playback starts
 	adaptiveMaxQualityEntries = 4096
 	adaptiveMaxPendingTrack   = 2048
 )
@@ -77,6 +78,7 @@ type agentQualityEvent struct {
 	ShareUserID int64   `json:"share_user_id"`
 	SiteID      int64   `json:"site_id,omitempty"`
 	ClientIP    string  `json:"client_ip,omitempty"`
+	ISPGroup    string  `json:"isp_group,omitempty"`
 	Status      string  `json:"status"` // "good", "bad", "stalled"
 	Reason      string  `json:"reason,omitempty"`
 	RTTMs       int     `json:"rtt_ms"`
@@ -136,7 +138,8 @@ func normalizeAdaptivePeakWindowInputs(startRaw, endRaw string) (string, string,
 }
 
 func classifyAdaptiveTimeBucket(now time.Time, peakStartMin, peakEndMin int) string {
-	cur := now.Hour()*60 + now.Minute()
+	local := now.In(routeScheduleBeijingLoc)
+	cur := local.Hour()*60 + local.Minute()
 	if peakStartMin < peakEndMin {
 		if cur >= peakStartMin && cur < peakEndMin {
 			return adaptiveBucketPeak
@@ -254,6 +257,8 @@ type adaptiveUserNodeKey struct {
 
 type userAdaptiveRoutingRuntime struct {
 	db *DB
+
+	persistMu sync.Mutex
 
 	mu           sync.RWMutex
 	enabled      bool
@@ -409,6 +414,8 @@ func (a *userAdaptiveRoutingRuntime) recordUserNodeTraffic(userID, nodeID, bytes
 	a.mu.Lock()
 	if len(a.userBytes) > adaptiveMaxQualityEntries {
 		a.userBytes = make(map[adaptiveUserNodeKey]int64)
+		// Reset pending dispatches alongside userBytes so no dispatch can see a negative delta.
+		a.dispatches = make(map[adaptiveDispatchKey]adaptiveDispatchRecord)
 	}
 	a.userBytes[adaptiveUserNodeKey{userID: userID, nodeID: nodeID}] += bytesOut
 	a.mu.Unlock()
@@ -545,11 +552,15 @@ func (a *userAdaptiveRoutingRuntime) checkAndPenalizeRapidZeroByteRetry(
 		curBytes = a.userBytes[adaptiveUserNodeKey{userID: userID, nodeID: prev.nodeID}]
 	}
 	a.mu.RUnlock()
-	if !ok || prev.ispGroup != ispGroup {
+	if !ok || prev.ispGroup != ispGroup || prev.nodeID <= 0 {
 		return 0, false
 	}
 	elapsed := now.Sub(prev.dispatchedAt)
 	if elapsed < adaptiveRetryMinDelay || elapsed > adaptiveRetryMaxDelay {
+		return 0, false
+	}
+	if curBytes < prev.bytesAtDispatch {
+		// Counter was reset between dispatch and retry; do not treat as zero-byte blackhole.
 		return 0, false
 	}
 	delivered := curBytes - prev.bytesAtDispatch
@@ -561,7 +572,9 @@ func (a *userAdaptiveRoutingRuntime) checkAndPenalizeRapidZeroByteRetry(
 }
 
 func (a *userAdaptiveRoutingRuntime) recordDispatch(userID, siteID int64, ispGroup, mediaKey string, nodeID int64, isStartOfStream bool, now time.Time) {
-	if a == nil || userID <= 0 || siteID <= 0 || ispGroup == "" || mediaKey == "" || !isStartOfStream {
+	// Only track remote edge nodes (nodeID > 0); Master direct playback emits no
+	// edge quality samples and must not be auto-trapped in blackhole state.
+	if a == nil || userID <= 0 || siteID <= 0 || nodeID <= 0 || ispGroup == "" || mediaKey == "" || !isStartOfStream {
 		return
 	}
 	key := adaptiveDispatchKey{userID: userID, siteID: siteID, mediaKey: mediaKey}
@@ -607,6 +620,23 @@ func (a *userAdaptiveRoutingRuntime) recordQualityEvent(
 	if status != "good" && status != "bad" && status != "stalled" && status != "blackhole" {
 		return
 	}
+	if !validISPGroup(ispGroup) {
+		ispGroup = ispGroupOther
+	}
+	if math.IsNaN(retransRate) || math.IsInf(retransRate, 0) {
+		retransRate = -1
+	} else if retransRate > 1.0 {
+		retransRate = 1.0
+	}
+	if rttMs > 60000 {
+		rttMs = 60000
+	}
+	if avgBps < 0 {
+		avgBps = 0
+	} else if avgBps > 100_000_000_000 {
+		avgBps = 100_000_000_000
+	}
+	reason = sanitizeAdaptiveReason(reason)
 	if now.IsZero() {
 		now = routeScheduleNow()
 	}
@@ -703,27 +733,54 @@ func (a *userAdaptiveRoutingRuntime) recordQualityEvent(
 	}
 
 	if a.db != nil && a.db.db != nil {
-		_, _ = a.db.db.Exec(
-			`INSERT INTO user_node_quality(
-				share_user_id, isp_group, node_id, time_bucket,
-				score, avg_rtt_ms, retrans_rate, avg_bps,
-				good_samples, bad_samples, last_reason, last_event_ms, updated_at
-			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
-			ON CONFLICT(share_user_id, isp_group, node_id, time_bucket) DO UPDATE SET
-				score=excluded.score,
-				avg_rtt_ms=excluded.avg_rtt_ms,
-				retrans_rate=excluded.retrans_rate,
-				avg_bps=excluded.avg_bps,
-				good_samples=excluded.good_samples,
-				bad_samples=excluded.bad_samples,
-				last_reason=excluded.last_reason,
-				last_event_ms=excluded.last_event_ms,
-				updated_at=CURRENT_TIMESTAMP`,
-			key.userID, key.ispGroup, key.nodeID, key.bucket,
-			cur.score, cur.avgRTTMs, cur.retransRate, cur.avgBps,
-			cur.goodSamples, cur.badSamples, cur.lastReason, cur.lastEventMS,
-		)
+		a.persistMu.Lock()
+		a.mu.RLock()
+		latest, stillExists := a.scores[key]
+		a.mu.RUnlock()
+		if stillExists {
+			_, _ = a.db.db.Exec(
+				`INSERT INTO user_node_quality(
+					share_user_id, isp_group, node_id, time_bucket,
+					score, avg_rtt_ms, retrans_rate, avg_bps,
+					good_samples, bad_samples, last_reason, last_event_ms, updated_at
+				) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+				ON CONFLICT(share_user_id, isp_group, node_id, time_bucket) DO UPDATE SET
+					score=excluded.score,
+					avg_rtt_ms=excluded.avg_rtt_ms,
+					retrans_rate=excluded.retrans_rate,
+					avg_bps=excluded.avg_bps,
+					good_samples=excluded.good_samples,
+					bad_samples=excluded.bad_samples,
+					last_reason=excluded.last_reason,
+					last_event_ms=excluded.last_event_ms,
+					updated_at=CURRENT_TIMESTAMP`,
+				key.userID, key.ispGroup, key.nodeID, key.bucket,
+				latest.score, latest.avgRTTMs, latest.retransRate, latest.avgBps,
+				latest.goodSamples, latest.badSamples, latest.lastReason, latest.lastEventMS,
+			)
+		}
+		a.persistMu.Unlock()
 	}
+}
+
+func sanitizeAdaptiveReason(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		count++
+		if count >= 128 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func (a *userAdaptiveRoutingRuntime) clearScores(userID, nodeID int64) (int64, error) {
@@ -817,8 +874,10 @@ func evaluateStreamQualitySample(
 		}
 	}
 
-	// If the user/site intentionally caps speed <= 4 Mbps, don't flag low throughput as stall.
-	tightRateCap := speedLimitMbps > 0 && speedLimitMbps <= 4
+	// If the user/site intentionally caps speed, multi-connection players split
+	// the cap across parallel Range streams. Never blame the node for throughput
+	// when a speed cap is active (still honor genuine TCP high retransmissions).
+	rateCapped := speedLimitMbps > 0
 	// If client's receive window is full (>= 55% rwnd_limited), playback buffer is saturated => silky smooth!
 	playerBufferFull := hasTCPInfo && rwndRatio >= 0.55
 
@@ -831,12 +890,12 @@ func evaluateStreamQualitySample(
 			out.Reason = fmt.Sprintf("起播高重传 %.1f%%", out.RetransRate*100)
 			return out
 		}
-		if !tightRateCap && hasTCPInfo && retransDelta >= 10 && out.RetransRate >= 0.04 && out.AvgBps < 2_500_000 {
+		if !rateCapped && hasTCPInfo && retransDelta >= 10 && out.RetransRate >= 0.04 && out.AvgBps < 2_500_000 {
 			out.Status = "stalled"
 			out.Reason = fmt.Sprintf("起播丢包限速 %.1f Mbps", float64(out.AvgBps)/1_000_000)
 			return out
 		}
-		if !tightRateCap && out.AvgBps < 1_200_000 && (!hasTCPInfo || (deliveryBps > 0 && deliveryBps < 2_000_000 && rwndRatio < 0.35)) {
+		if !rateCapped && out.AvgBps < 1_200_000 && (!hasTCPInfo || (deliveryBps > 0 && deliveryBps < 2_000_000 && rwndRatio < 0.35)) {
 			out.Status = "stalled"
 			out.Reason = fmt.Sprintf("起播拉流极慢 %.1f Mbps", float64(out.AvgBps)/1_000_000)
 			return out
@@ -853,19 +912,19 @@ func evaluateStreamQualitySample(
 		out.Reason = fmt.Sprintf("TCP 高重传 %.1f%%", out.RetransRate*100)
 		return out
 	}
-	if !tightRateCap && !playerBufferFull && elapsed >= 5*time.Second && out.AvgBps < 2_000_000 && (!hasTCPInfo || (deliveryBps > 0 && deliveryBps < 3_000_000 && rwndRatio < 0.40)) {
+	if !rateCapped && !playerBufferFull && elapsed >= 5*time.Second && out.AvgBps < 2_000_000 && (!hasTCPInfo || (deliveryBps > 0 && deliveryBps < 3_000_000 && rwndRatio < 0.40)) {
 		out.Status = "bad"
 		out.Reason = fmt.Sprintf("回程吞吐不足 %.1f Mbps", float64(out.AvgBps)/1_000_000)
 		return out
 	}
-	if !tightRateCap && !playerBufferFull && elapsed >= 4*time.Second && bytesSent < (512<<10) {
+	if !rateCapped && !playerBufferFull && elapsed >= 4*time.Second && bytesSent < (512<<10) {
 		out.Status = "stalled"
 		out.Reason = "起播缓冲不足中断"
 		return out
 	}
 	// Good sample: meaningful volume delivered cleanly with low retrans.
 	lowRetrans := !hasTCPInfo || retransDelta < 10 || out.RetransRate < 0.025
-	goodSpeed := out.AvgBps >= 8_000_000 || playerBufferFull || deliveryBps >= 12_000_000 || tightRateCap
+	goodSpeed := out.AvgBps >= 8_000_000 || playerBufferFull || deliveryBps >= 12_000_000 || rateCapped
 	if bytesSent >= (4<<20) && lowRetrans && goodSpeed {
 		out.Status = "good"
 		out.Reason = "播放流畅"
@@ -887,7 +946,15 @@ func adaptiveDispatchMediaKey(r *http.Request) (mediaKey string, isStart bool) {
 	} else {
 		low := strings.ToLower(rangeHdr)
 		if strings.HasPrefix(low, "bytes=0-") {
-			isStart = true
+			rest := strings.TrimSpace(strings.TrimPrefix(low, "bytes=0-"))
+			if comma := strings.IndexByte(rest, ','); comma >= 0 {
+				rest = strings.TrimSpace(rest[:comma])
+			}
+			if rest == "" {
+				isStart = true
+			} else if endVal, err := strconv.ParseInt(rest, 10, 64); err == nil && endVal >= adaptiveRetryMinRangeEnd {
+				isStart = true
+			}
 		}
 	}
 	if !isStart {
@@ -985,6 +1052,14 @@ func (a *App) handleAdaptiveRouteScores(w http.ResponseWriter, r *http.Request) 
 			if e.lastEventMS > 0 {
 				lastAt = time.UnixMilli(e.lastEventMS).UTC().Format(time.RFC3339)
 			}
+			retransPct := 0.0
+			if !math.IsNaN(e.retransRate) && !math.IsInf(e.retransRate, 0) && e.retransRate >= 0 {
+				rr := e.retransRate
+				if rr > 1.0 {
+					rr = 1.0
+				}
+				retransPct = math.Round(rr*1000) / 10
+			}
 			items = append(items, adaptiveScoreRowView{
 				ShareUserID:    k.userID,
 				Username:       uname,
@@ -997,7 +1072,7 @@ func (a *App) handleAdaptiveRouteScores(w http.ResponseWriter, r *http.Request) 
 				EffectiveScore: eff,
 				HealthTier:     adaptiveHealthTierName(tier),
 				AvgRTTMs:       e.avgRTTMs,
-				RetransPercent: math.Round(e.retransRate*1000) / 10,
+				RetransPercent: retransPct,
 				AvgMbps:        roundMbps(e.avgBps),
 				GoodSamples:    e.goodSamples,
 				BadSamples:     e.badSamples,
@@ -1029,12 +1104,23 @@ func (a *App) handleAdaptiveRouteScores(w http.ResponseWriter, r *http.Request) 
 		})
 	case http.MethodDelete:
 		q := r.URL.Query()
-		userID, _ := strconv.ParseInt(strings.TrimSpace(q.Get("user_id")), 10, 64)
+		var userID int64
+		if rawUser := strings.TrimSpace(q.Get("user_id")); rawUser != "" {
+			parsed, err := strconv.ParseInt(rawUser, 10, 64)
+			if err != nil || parsed <= 0 {
+				a.jsonErr(w, http.StatusBadRequest, "无效的 user_id 参数")
+				return
+			}
+			userID = parsed
+		}
 		nodeID := int64(-1)
 		if rawNode := strings.TrimSpace(q.Get("node_id")); rawNode != "" {
-			if parsed, err := strconv.ParseInt(rawNode, 10, 64); err == nil && parsed >= 0 {
-				nodeID = parsed
+			parsed, err := strconv.ParseInt(rawNode, 10, 64)
+			if err != nil || parsed < 0 {
+				a.jsonErr(w, http.StatusBadRequest, "无效的 node_id 参数")
+				return
 			}
+			nodeID = parsed
 		}
 		deleted, err := art.clearScores(userID, nodeID)
 		if err != nil {

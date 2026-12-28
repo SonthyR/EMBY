@@ -317,6 +317,9 @@ func (rt *shareUserRuntime) promoteShareUserSite(userID, targetSiteID int64) err
 	if err := rt.reload(); err != nil {
 		log.Printf("[share-switch] reload after in-player switch failed: %v", err)
 	}
+	if rt.pm != nil && rt.pm.homeMetadataCache != nil {
+		rt.pm.homeMetadataCache.clear()
+	}
 	rt.reconcileSiteSwitch(userID, false)
 	return nil
 }

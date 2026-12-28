@@ -422,6 +422,11 @@ func (d *DB) deleteShareFavoriteByMetadata(userID, siteID int64, itemID string, 
 				matchedID, matchedKey = id, mk
 				break
 			}
+		} else if strings.EqualFold(meta.itemType, "Season") {
+			if normSeries != "" && normalizeWatchKeyText(rSeries) == normSeries && meta.seasonNumber > 0 && rSeason == meta.seasonNumber {
+				matchedID, matchedKey = id, mk
+				break
+			}
 		} else if normTitle != "" && normalizeWatchKeyText(rTitle) == normTitle {
 			if meta.productionYear <= 1800 || rYear <= 1800 || meta.productionYear == rYear {
 				matchedID, matchedKey = id, mk
@@ -709,6 +714,7 @@ type userFavoritesIndex struct {
 	bySeriesTMDB    map[string]ShareFavoriteItem
 	bySeriesIMDB    map[string]ShareFavoriteItem
 	bySeriesName    map[string]ShareFavoriteItem
+	bySeasonKey     map[string]ShareFavoriteItem
 	byMovieTMDB     map[string]ShareFavoriteItem
 	byMovieIMDB     map[string]ShareFavoriteItem
 	byMovieNameYear map[string]ShareFavoriteItem
@@ -728,6 +734,7 @@ func (d *DB) loadUserFavoritesIndexForSite(userID, siteID int64) (*userFavorites
 		bySeriesTMDB:    make(map[string]ShareFavoriteItem),
 		bySeriesIMDB:    make(map[string]ShareFavoriteItem),
 		bySeriesName:    make(map[string]ShareFavoriteItem),
+		bySeasonKey:     make(map[string]ShareFavoriteItem),
 		byMovieTMDB:     make(map[string]ShareFavoriteItem),
 		byMovieIMDB:     make(map[string]ShareFavoriteItem),
 		byMovieNameYear: make(map[string]ShareFavoriteItem),
@@ -796,6 +803,22 @@ func (d *DB) loadUserFavoritesIndexForSite(userID, siteID int64) (*userFavorites
 				epNameKey := fmt.Sprintf("%s:s%de%d", normSeries, max(0, item.SeasonNumber), item.EpisodeNumber)
 				if _, exists := idx.byEpSeriesName[epNameKey]; !exists {
 					idx.byEpSeriesName[epNameKey] = item
+				}
+			}
+		case "season":
+			sNum := item.SeasonNumber
+			if sNum > 0 {
+				if item.SeriesTMDBID != "" {
+					idx.bySeasonKey[fmt.Sprintf("tmdb:%s:s%d", item.SeriesTMDBID, sNum)] = item
+				}
+				if item.SeriesIMDBID != "" {
+					idx.bySeasonKey[fmt.Sprintf("imdb:%s:s%d", strings.ToLower(item.SeriesIMDBID), sNum)] = item
+				}
+				if normSeries := normalizeWatchKeyText(item.SeriesName); normSeries != "" {
+					k := fmt.Sprintf("name:%s:s%d", normSeries, sNum)
+					if _, exists := idx.bySeasonKey[k]; !exists {
+						idx.bySeasonKey[k] = item
+					}
 				}
 			}
 		case "", "movie":
@@ -908,6 +931,19 @@ func (idx *userFavoritesIndex) matchEmbyItem(item map[string]any) (ShareFavorite
 		if normSeries := normalizeWatchKeyText(seriesName); normSeries != "" && epNum > 0 {
 			epNameKey := fmt.Sprintf("%s:s%de%d", normSeries, max(0, seasonNum), epNum)
 			if rec, ok := idx.byEpSeriesName[epNameKey]; ok {
+				return rec, true, true
+			}
+		}
+		return ShareFavoriteItem{}, false, false
+
+	case "season":
+		seasonNum := jsonIntField(item["IndexNumber"])
+		if seasonNum <= 0 {
+			return ShareFavoriteItem{}, false, false
+		}
+		seriesName, _ := item["SeriesName"].(string)
+		if normSeries := normalizeWatchKeyText(seriesName); normSeries != "" {
+			if rec, ok := idx.bySeasonKey[fmt.Sprintf("name:%s:s%d", normSeries, seasonNum)]; ok {
 				return rec, true, true
 			}
 		}
@@ -1105,12 +1141,12 @@ func (rt *shareUserRuntime) handleIsolatedFavoriteWrite(w http.ResponseWriter, r
 		}
 	}
 
-	if !isolated {
-		return false
-	}
-
 	if rt.pm != nil && rt.pm.homeMetadataCache != nil {
 		rt.pm.homeMetadataCache.clear()
+	}
+
+	if !isolated {
+		return false
 	}
 
 	ud := map[string]any{
@@ -1213,7 +1249,11 @@ func (rt *shareUserRuntime) resolveFavoriteOnSite(ctx context.Context, inst *Pro
 	}
 
 	if fav.MediaKey != "" && !isTempWatchMediaKey(fav.MediaKey) {
-		rt.db.upsertShareWatchSiteMap(siteID, fav.MediaKey, foundID, nowMS)
+		// Only persist a negative miss when the context completed cleanly without timeout/cancel;
+		// transient upstream timeouts/cancels must never poison the 15m negative cache.
+		if foundID != "" || ctx.Err() == nil {
+			rt.db.upsertShareWatchSiteMap(siteID, fav.MediaKey, foundID, nowMS)
+		}
 	}
 	return foundID
 }
@@ -1398,8 +1438,8 @@ func (rt *shareUserRuntime) handleIsolatedFavoritesList(w http.ResponseWriter, r
 		if len(includeTypes) > 0 {
 			tLow := strings.ToLower(strings.TrimSpace(fav.ItemType))
 			if tLow == "" {
-				// Still-enriching favorites match standard video queries, not Person/Audio queries.
-				if !includeTypes["movie"] && !includeTypes["series"] && !includeTypes["episode"] && !includeTypes["video"] {
+				// Still-enriching favorites match multi-type video queries, not single-type or Person/Audio tabs.
+				if len(includeTypes) == 1 || (!includeTypes["movie"] && !includeTypes["series"] && !includeTypes["episode"] && !includeTypes["video"]) {
 					continue
 				}
 			} else if !includeTypes[tLow] {
@@ -1517,7 +1557,7 @@ func (rt *shareUserRuntime) handleIsolatedFavoritesList(w http.ResponseWriter, r
 	endpoint.RawPath = ""
 	q := url.Values{}
 	q.Set("Ids", strings.Join(pageIDs, ","))
-	for _, passKey := range []string{"Fields", "ImageTypeLimit", "EnableImageTypes", "EnableImages", "EnableUserData", "MediaTypes"} {
+	for _, passKey := range []string{"ParentId", "Fields", "ImageTypeLimit", "EnableImageTypes", "EnableImages", "EnableUserData", "MediaTypes"} {
 		if val := queryParamCaseInsensitive(r, passKey); val != "" {
 			q.Set(passKey, val)
 		}
@@ -1606,8 +1646,13 @@ func (rt *shareUserRuntime) handleIsolatedFavoritesList(w http.ResponseWriter, r
 		rt.db.batchUpsertShareWatchSiteMap(inst.Site.ID, newlyMapped, time.Now().UnixMilli())
 	}
 
+	dropped := len(pageIDs) - len(sorted)
+	effectiveTotal := totalCount
+	if dropped > 0 {
+		effectiveTotal = max(len(sorted), totalCount-dropped)
+	}
 	envelope["Items"] = sorted
-	envelope["TotalRecordCount"] = totalCount
+	envelope["TotalRecordCount"] = effectiveTotal
 	envelope["StartIndex"] = startIndex
 	encoded, err := json.Marshal(envelope)
 	if err != nil {
@@ -1651,7 +1696,15 @@ func (a *App) handleShareFavoritesAction(w http.ResponseWriter, r *http.Request,
 			}
 			a.jsonOK(w, resp)
 		case http.MethodDelete:
-			siteID, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("site_id")), 10, 64)
+			var siteID int64
+			if rawSiteID := strings.TrimSpace(r.URL.Query().Get("site_id")); rawSiteID != "" {
+				parsed, err := strconv.ParseInt(rawSiteID, 10, 64)
+				if err != nil || parsed <= 0 {
+					a.jsonErr(w, http.StatusBadRequest, "无效的 site_id 参数")
+					return
+				}
+				siteID = parsed
+			}
 			deleted, err := a.db.clearShareFavorites(user.ID, siteID)
 			if err != nil {
 				a.jsonErr(w, http.StatusInternalServerError, "清空收藏清单失败")

@@ -294,7 +294,8 @@ func buildEpisodeMediaKey(seriesKey string, seasonNum, episodeNum int) string {
 }
 
 func buildCanonicalMediaKey(itemType, title string, year int, tmdbID, imdbID, seriesTMDB, seriesIMDB, seriesName string, seasonNum, episodeNum int, siteID int64, itemID string) string {
-	switch strings.ToLower(strings.TrimSpace(itemType)) {
+	typeLow := strings.ToLower(strings.TrimSpace(itemType))
+	switch typeLow {
 	case "episode":
 		sKey := buildCanonicalSeriesKey(seriesTMDB, seriesIMDB, seriesName)
 		if epKey := buildEpisodeMediaKey(sKey, seasonNum, episodeNum); epKey != "" {
@@ -334,17 +335,21 @@ func buildCanonicalMediaKey(itemType, title string, year int, tmdbID, imdbID, se
 		}
 		return tempWatchMediaKey(siteID, itemID)
 	}
+	ns := "movie"
+	if typeLow != "" && typeLow != "movie" {
+		ns = typeLow
+	}
 	if id := normalizeProviderID(tmdbID); id != "" {
-		return "movie:tmdb:" + id
+		return ns + ":tmdb:" + id
 	}
 	if id := strings.ToLower(normalizeProviderID(imdbID)); id != "" {
-		return "movie:imdb:" + id
+		return ns + ":imdb:" + id
 	}
 	if norm := normalizeWatchKeyText(title); norm != "" {
-		if year > 1800 && year < 2200 {
+		if ns == "movie" && year > 1800 && year < 2200 {
 			return fmt.Sprintf("movie:name:%s:%d", norm, year)
 		}
-		return "movie:name:" + norm
+		return ns + ":name:" + norm
 	}
 	return tempWatchMediaKey(siteID, itemID)
 }

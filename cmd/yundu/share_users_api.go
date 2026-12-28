@@ -864,6 +864,9 @@ func (a *App) handleShareUserByID(w http.ResponseWriter, r *http.Request) {
 				a.jsonErr(w, http.StatusInternalServerError, "分享账号删除失败")
 				return
 			}
+			if a.pm != nil && a.pm.edges != nil && a.pm.edges.adaptive != nil {
+				_, _ = a.pm.edges.adaptive.clearScores(id, -1)
+			}
 			a.reloadShareUsers()
 			a.jsonOK(w, map[string]bool{"deleted": true})
 		default:

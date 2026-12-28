@@ -99,6 +99,7 @@ let historyReqGen = 0
 let historySearchTimer: ReturnType<typeof setTimeout> | undefined
 let favoritesReqGen = 0
 let favoritesSearchTimer: ReturnType<typeof setTimeout> | undefined
+let suppressFilterSearchWatch = false
 
 onBeforeUnmount(() => {
   clearTimeout(historySearchTimer)
@@ -118,11 +119,16 @@ async function loadWatchHistory(userId: number, resetPage = false) {
       offset: (historyPage.value - 1) * HISTORY_PAGE_SIZE,
     })
     if (gen !== historyReqGen || !props.open || detail.value?.id !== userId) return
-    watchHistory.value = res
+    if (historySiteId.value > 0 && (res.total || 0) === 0 && !(res.sites || []).some(s => s.site_id === historySiteId.value)) {
+      historySiteId.value = 0
+      return await loadWatchHistory(userId, true)
+    }
     const maxPage = Math.max(1, Math.ceil((res.total || 0) / HISTORY_PAGE_SIZE))
     if (historyPage.value > maxPage) {
       historyPage.value = maxPage
+      return await loadWatchHistory(userId, false)
     }
+    watchHistory.value = res
   } catch {
     if (gen === historyReqGen) watchHistory.value = null
   } finally {
@@ -131,6 +137,7 @@ async function loadWatchHistory(userId: number, resetPage = false) {
 }
 
 watch(historyQuery, () => {
+  if (suppressFilterSearchWatch) return
   clearTimeout(historySearchTimer)
   historySearchTimer = setTimeout(() => {
     if (detail.value) loadWatchHistory(detail.value.id, true)
@@ -171,11 +178,16 @@ async function loadUserFavorites(userId: number, resetPage = false) {
       offset: (favoritesPage.value - 1) * HISTORY_PAGE_SIZE,
     })
     if (gen !== favoritesReqGen || !props.open || detail.value?.id !== userId) return
-    userFavorites.value = res
+    if (favoritesSiteId.value > 0 && (res.total || 0) === 0 && !(res.sites || []).some(s => s.site_id === favoritesSiteId.value)) {
+      favoritesSiteId.value = 0
+      return await loadUserFavorites(userId, true)
+    }
     const maxPage = Math.max(1, Math.ceil((res.total || 0) / HISTORY_PAGE_SIZE))
     if (favoritesPage.value > maxPage) {
       favoritesPage.value = maxPage
+      return await loadUserFavorites(userId, false)
     }
+    userFavorites.value = res
   } catch {
     if (gen === favoritesReqGen) userFavorites.value = null
   } finally {
@@ -184,6 +196,7 @@ async function loadUserFavorites(userId: number, resetPage = false) {
 }
 
 watch(favoritesQuery, () => {
+  if (suppressFilterSearchWatch) return
   clearTimeout(favoritesSearchTimer)
   favoritesSearchTimer = setTimeout(() => {
     if (detail.value) loadUserFavorites(detail.value.id, true)
@@ -426,6 +439,9 @@ watch(
     if (!open || !user) return
     const userChanged = !prev?.[0] || detail.value?.id !== user.id
     if (detail.value?.id !== user.id) {
+      clearTimeout(historySearchTimer)
+      clearTimeout(favoritesSearchTimer)
+      suppressFilterSearchWatch = true
       reveal.value = false
       historySubTab.value = 'history'
       watchHistory.value = null
@@ -438,6 +454,9 @@ watch(
       favoritesType.value = 'all'
       favoritesSiteId.value = 0
       favoritesPage.value = 1
+      queueMicrotask(() => {
+        suppressFilterSearchWatch = false
+      })
       if (!props.inline) activeTab.value = 'sites'
     }
     const prevDetail = detail.value?.id === user.id ? detail.value : null

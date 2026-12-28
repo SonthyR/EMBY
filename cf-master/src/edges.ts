@@ -1,5 +1,5 @@
 import { decryptSecret, encryptSecret, randomHex, sealEdgeCtrlEnvelope, sha256Hex, timingSafeEqualString, type EdgeCtrlEnvelope } from './crypto.ts'
-import { appVersion, clientIPFromRequest, heartbeatIntervals, isIsoOnline, jsonErr, jsonOK, readJsonBody, requestOrigin } from './http.ts'
+import { appVersion, clientIPFromRequest, heartbeatIntervals, isIsoOnline, jsonErr, jsonOK, normalizeEdgeHost, readJsonBody, requestOrigin } from './http.ts'
 import type { EdgeNodeRow, Env, WorkerRequest } from './types.ts'
 import { EDGE_CTRL_PATH, EDGE_CTRL_TICKET_HEADER } from './types.ts'
 
@@ -194,7 +194,8 @@ export async function handleEdgeNodes(req: WorkerRequest, env: Env): Promise<Res
   const origin = requestOrigin(req, env)
   if (req.method === 'GET') {
     const rows = await env.DB.prepare('SELECT * FROM edge_nodes ORDER BY sort_order ASC, id ASC').all<EdgeNodeRow>()
-    const views = await Promise.all(rows.results.map(n => formatEdgeNodeView(env, n, origin, true)))
+    // Never include plaintext agent install tokens on list polling (only returned on create/detail/reset-token).
+    const views = await Promise.all(rows.results.map(n => formatEdgeNodeView(env, n, origin, false)))
     return jsonOK(views)
   }
   if (req.method === 'POST') {
@@ -202,21 +203,28 @@ export async function handleEdgeNodes(req: WorkerRequest, env: Env): Promise<Res
     const name = String(body.name || '').trim()
     if (!name) return jsonErr(400, '请填写从机名称')
     const publicPort = Math.min(65535, Math.max(1, Number(body.public_port) || 19090))
-    const publicHost = String(body.public_host || '').trim()
-    const publicIp = String(body.public_ip || '').trim()
+    let publicHost = ''
+    let publicIp = ''
+    try {
+      publicHost = normalizeEdgeHost(String(body.public_host || ''))
+      publicIp = normalizeEdgeHost(String(body.public_ip || ''))
+    } catch (err) {
+      return jsonErr(400, err instanceof Error ? err.message : '从机地址无效')
+    }
     const tlsMode = ['auto', 'external', 'http'].includes(String(body.tls_mode || '')) ? String(body.tls_mode) : 'auto'
     const quota = Math.max(0, Number(body.traffic_quota) || 0)
     const resetDay = Math.min(28, Math.max(0, Number(body.traffic_reset_day) || 0))
+    const maxBalance = Math.min(99, Math.max(1, Number(body.max_balance_streams) || 2))
     const note = String(body.note || '').trim()
 
     const token = randomHex(32)
     const tokenHash = await sha256Hex(token)
     const tokenCipher = await encryptSecret(token, env.JWT_SECRET)
     const res = await env.DB.prepare(
-      `INSERT INTO edge_nodes(name, public_port, public_host, public_ip, tls_mode, token_hash, token_ciphertext, enabled, traffic_quota, traffic_reset_day, note)
-       VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      `INSERT INTO edge_nodes(name, public_port, public_host, public_ip, tls_mode, token_hash, token_ciphertext, enabled, traffic_quota, traffic_reset_day, max_balance_streams, note)
+       VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
     )
-      .bind(name, publicPort, publicHost, publicIp, tlsMode, tokenHash, tokenCipher, quota, resetDay, note)
+      .bind(name, publicPort, publicHost, publicIp, tlsMode, tokenHash, tokenCipher, quota, resetDay, maxBalance, note)
       .run()
     const id = Number(res.meta?.last_row_id || 0)
     const row = await env.DB.prepare('SELECT * FROM edge_nodes WHERE id=?').bind(id).first<EdgeNodeRow>()
@@ -239,17 +247,26 @@ export async function handleEdgeNodeByID(req: WorkerRequest, env: Env, id: numbe
       const body = await readJsonBody<Record<string, unknown>>(req)
       const name = String(body.name ?? existing.name).trim() || existing.name
       const publicPort = Math.min(65535, Math.max(1, Number(body.public_port ?? existing.public_port) || 19090))
-      const publicHost = String(body.public_host ?? existing.public_host).trim()
-      const publicIp = String(body.public_ip ?? existing.public_ip).trim()
-      const tlsMode = String(body.tls_mode ?? existing.tls_mode) || 'auto'
+      let publicHost = existing.public_host
+      let publicIp = existing.public_ip
+      try {
+        if (body.public_host !== undefined) publicHost = normalizeEdgeHost(String(body.public_host || ''))
+        if (body.public_ip !== undefined) publicIp = normalizeEdgeHost(String(body.public_ip || ''))
+      } catch (err) {
+        return jsonErr(400, err instanceof Error ? err.message : '从机地址无效')
+      }
+      const tlsMode = ['auto', 'external', 'http'].includes(String(body.tls_mode ?? existing.tls_mode))
+        ? String(body.tls_mode ?? existing.tls_mode)
+        : existing.tls_mode
       const enabled = body.enabled === undefined ? existing.enabled : body.enabled ? 1 : 0
       const quota = Math.max(0, Number(body.traffic_quota ?? existing.traffic_quota) || 0)
       const resetDay = Math.min(28, Math.max(0, Number(body.traffic_reset_day ?? existing.traffic_reset_day) || 0))
+      const maxBalance = Math.min(99, Math.max(1, Number(body.max_balance_streams ?? existing.max_balance_streams) || 2))
       const note = String(body.note ?? existing.note).trim()
       await env.DB.prepare(
-        `UPDATE edge_nodes SET name=?, public_port=?, public_host=?, public_ip=?, tls_mode=?, enabled=?, traffic_quota=?, traffic_reset_day=?, note=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+        `UPDATE edge_nodes SET name=?, public_port=?, public_host=?, public_ip=?, tls_mode=?, enabled=?, traffic_quota=?, traffic_reset_day=?, max_balance_streams=?, note=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
       )
-        .bind(name, publicPort, publicHost, publicIp, tlsMode, enabled, quota, resetDay, note, id)
+        .bind(name, publicPort, publicHost, publicIp, tlsMode, enabled, quota, resetDay, maxBalance, note, id)
         .run()
       if (enabled !== existing.enabled) {
         await pushEdgeCtrl(env, id, 'set_enabled', { en: enabled === 1 })
@@ -341,6 +358,24 @@ export async function handleAgentHeartbeat(req: WorkerRequest, env: Env): Promis
 
   const detectedIP = clientIPFromRequest(req)
   const nowIso = new Date().toISOString()
+  const { idleSec, activeSec } = heartbeatIntervals(env)
+
+  if (node.enabled !== 1) {
+    // Disabled edge nodes cannot mutate traffic billing, ISP probes, or adaptive quality scores.
+    await env.DB.prepare('UPDATE edge_nodes SET last_seen_at=?, updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(nowIso, nodeId).run()
+    return jsonOK({
+      ok: true,
+      node_enabled: false,
+      blocked_users: [],
+      revoked_hashes: [],
+      user_speed_limits: {},
+      traffic_batch_ack_supported: true,
+      ack_traffic_batch_id: '',
+      heartbeat_idle_sec: idleSec,
+      heartbeat_active_sec: activeSec,
+    })
+  }
+
   let totalEdgeDelta = 0
   const batchId = (body.traffic_batch_id || '').trim()
   let ackBatchId = ''
@@ -430,7 +465,6 @@ export async function handleAgentHeartbeat(req: WorkerRequest, env: Env): Promis
   const speedMap: Record<number, number> = {}
   for (const r of limits.results) speedMap[r.id] = r.speed_limit
 
-  const { idleSec, activeSec } = heartbeatIntervals(env)
   return jsonOK(
     {
       ok: true,

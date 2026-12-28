@@ -1,6 +1,7 @@
 import { loadClientBranding, rewriteBrandingJsonText, shouldRewriteBrandingMetadata, tryServeBrandingIcon } from './branding.ts'
 import { decryptSecret, encryptSecret, randomHex, sealEdgeEgressTicket, sealEdgePlaybackTicket, sha256Hex } from './crypto.ts'
-import { getEdgeNodeWithToken, resolveForcedEdgeNode } from './edges.ts'
+import { getKvConfig } from './db.ts'
+import { classifyRequestISP, getEdgeNodeWithToken, resolveForcedEdgeNode } from './edges.ts'
 import { clientIPFromRequest, clientRegionFromRequest, joinOriginPath, jsonErr } from './http.ts'
 import { shareUserStatus } from './shares.ts'
 import type { Env, ExecutionContextLike, ShareUserRow, SiteRow, WorkerRequest } from './types.ts'
@@ -59,7 +60,13 @@ function extractEmbyToken(req: Request, url: URL): string {
   const auth = req.headers.get('X-Emby-Authorization') || req.headers.get('Authorization') || ''
   const m = auth.match(/Token="?([^",\s]+)"?/i)
   if (m) return m[1]
-  return (url.searchParams.get('api_key') || url.searchParams.get('X-Emby-Token') || '').trim()
+  for (const [k, v] of url.searchParams.entries()) {
+    const kl = k.toLowerCase()
+    if ((kl === 'api_key' || kl === 'apikey' || kl === 'x-emby-token' || kl === 'x-mediabrowser-token') && v.trim()) {
+      return v.trim()
+    }
+  }
+  return ''
 }
 
 function rewriteTokenHeaders(headers: Headers, targetUrl: URL, oldToken: string, newToken: string): void {
@@ -73,11 +80,53 @@ function rewriteTokenHeaders(headers: Headers, targetUrl: URL, oldToken: string,
       headers.set(name, val.replaceAll(oldToken, newToken))
     }
   }
-  for (const key of ['api_key', 'ApiKey', 'X-Emby-Token', 'X-MediaBrowser-Token']) {
-    if (targetUrl.searchParams.get(key) === oldToken) {
-      targetUrl.searchParams.set(key, newToken)
+  const updates: Array<[string, string]> = []
+  for (const [k, v] of targetUrl.searchParams.entries()) {
+    const kl = k.toLowerCase()
+    if ((kl === 'api_key' || kl === 'apikey' || kl === 'x-emby-token' || kl === 'x-mediabrowser-token') && v === oldToken) {
+      updates.push([k, newToken])
     }
   }
+  for (const [k, v] of updates) {
+    targetUrl.searchParams.set(k, v)
+  }
+}
+
+function isDownloadRequest(strippedPath: string, url: URL): boolean {
+  let decoded = strippedPath
+  for (let i = 0; i < 3; i++) {
+    try {
+      const next = decodeURIComponent(decoded)
+      if (next === decoded) break
+      decoded = next
+    } catch {
+      break
+    }
+  }
+  const lower = decoded.toLowerCase()
+  if (/(^|\/)(download|file)(\/|$)/.test(lower) || lower.includes('/items/') && lower.endsWith('/file')) {
+    return true
+  }
+  for (const [k, v] of url.searchParams.entries()) {
+    if (k.toLowerCase() === 'download' && (v.toLowerCase() === 'true' || v === '1')) {
+      return true
+    }
+  }
+  return false
+}
+
+function matchesClientFilter(req: Request, cfg: { mode?: string; rules?: string[] }): boolean {
+  const mode = (cfg?.mode || 'off').toLowerCase()
+  const rules = Array.isArray(cfg?.rules) ? cfg.rules.map(r => String(r || '').trim().toLowerCase()).filter(Boolean) : []
+  if (mode !== 'whitelist' && mode !== 'blacklist') return true
+  if (rules.length === 0) return mode !== 'whitelist'
+  const ua = (req.headers.get('User-Agent') || '').toLowerCase()
+  const auth = (req.headers.get('X-Emby-Authorization') || req.headers.get('Authorization') || '').toLowerCase()
+  const client = auth.match(/client="?([^",]+)"?/i)?.[1] || ''
+  const device = auth.match(/device="?([^",]+)"?/i)?.[1] || ''
+  const haystack = `${ua} ${client} ${device}`
+  const matched = rules.some(rule => haystack.includes(rule))
+  return mode === 'whitelist' ? matched : !matched
 }
 
 export async function tryHandleEmbyProxy(
@@ -105,12 +154,19 @@ export async function tryHandleEmbyProxy(
     }
     strippedPath = pathname.slice(seg.length) || '/'
     if (shareUser.all_sites === 1) {
-      site = await env.DB.prepare('SELECT * FROM sites WHERE enabled=1 ORDER BY sort_order ASC, id ASC LIMIT 1').first<SiteRow>()
-      if (site) {
-        const pref = await env.DB.prepare('SELECT site_account_id FROM share_user_sites WHERE share_user_id=? AND site_id=?')
-          .bind(shareUser.id, site.id)
-          .first<{ site_account_id: number }>()
-        sharePreferredAccountId = Number(pref?.site_account_id || 0)
+      const assigned = await env.DB.prepare(
+        `SELECT s.*, COALESCE(sus.site_account_id, 0) AS preferred_account_id
+         FROM sites s
+         LEFT JOIN share_user_sites sus ON sus.site_id=s.id AND sus.share_user_id=?
+         WHERE s.enabled=1
+         ORDER BY COALESCE(sus.sort_order, 1000000 + s.sort_order) ASC, s.sort_order ASC, s.id ASC
+         LIMIT 1`,
+      )
+        .bind(shareUser.id)
+        .first<SiteRow & { preferred_account_id?: number }>()
+      if (assigned) {
+        site = assigned
+        sharePreferredAccountId = Number(assigned.preferred_account_id || 0)
       }
     } else {
       const assigned = await env.DB.prepare(
@@ -140,8 +196,32 @@ export async function tryHandleEmbyProxy(
     return jsonErr(503, '站点已停用')
   }
 
-  // Block offline downloads when enabled
-  if (site.block_download === 1 && strippedPath.toLowerCase().includes('/download')) {
+  if (site.traffic_quota > 0 && site.traffic_used >= site.traffic_quota) {
+    return jsonErr(403, '该站点本期流量额度已耗尽')
+  }
+
+  // Enforce global non-mainland & per-ISP access blocks
+  const ispInfo = classifyRequestISP(req)
+  const ispBlocks = await env.DB.prepare(`SELECT isp_group, block_connect FROM isp_group_settings WHERE isp_group IN ('non_mainland', ?)`)
+    .bind(ispInfo.group)
+    .all<{ isp_group: string; block_connect: number }>()
+  for (const row of ispBlocks.results) {
+    if (row.isp_group === 'non_mainland' && row.block_connect === 1 && ispInfo.nonMainland) {
+      return jsonErr(403, '管理员已禁止非中国大陆线路连接')
+    }
+    if (row.isp_group === ispInfo.group && row.block_connect === 1) {
+      return jsonErr(403, '当前运营商线路已被管理员禁止访问')
+    }
+  }
+
+  // Enforce global client User-Agent / Emby client filter
+  const clientFilterCfg = await getKvConfig<{ mode?: string; rules?: string[] }>(env.DB, 'client_filter', { mode: 'off', rules: [] })
+  if (!matchesClientFilter(req, clientFilterCfg)) {
+    return jsonErr(403, '当前客户端不在允许访问列表中')
+  }
+
+  // Block offline downloads when enabled (handles /Download, /File, ?download=true, and percent-encoding)
+  if (site.block_download === 1 && isDownloadRequest(strippedPath, url)) {
     return jsonErr(403, '该站点已禁止离线下载')
   }
 
@@ -159,14 +239,16 @@ export async function tryHandleEmbyProxy(
   const isLoginRequest = req.method === 'POST' && strippedPath.toLowerCase().endsWith('/users/authenticatebyname')
 
   if (shareUser && clientTokenHash && !isLoginRequest) {
+    // Bind session strictly to the active site_id so switching sites can NEVER leak
+    // Site A's upstream Emby AccessToken to Site B!
     const sess = await env.DB.prepare(
-      'SELECT upstream_token_ciphertext, egress_node_id, last_seen_at FROM share_user_sessions WHERE token_hash=? AND share_user_id=?',
+      'SELECT upstream_token_ciphertext, egress_node_id, last_seen_at FROM share_user_sessions WHERE token_hash=? AND share_user_id=? AND site_id=?',
     )
-      .bind(clientTokenHash, shareUser.id)
+      .bind(clientTokenHash, shareUser.id, site.id)
       .first<{ upstream_token_ciphertext: string; egress_node_id: number; last_seen_at: string }>()
     if (!sess) {
-      // Fail closed: revoked/kicked or unknown tokens must never reach the origin.
-      return jsonErr(401, '会话已失效或已被下线，请重新登录')
+      // Fail closed: revoked/kicked, cross-site, or unknown tokens must never reach the origin.
+      return jsonErr(401, '会话已失效、已切服或已被下线，请重新登录')
     }
     if (sess.egress_node_id > 0 && lockedNodeId <= 0) lockedNodeId = sess.egress_node_id
     if (sess.upstream_token_ciphertext) {
@@ -206,6 +288,30 @@ export async function tryHandleEmbyProxy(
   // 3. VIDEO PLAYBACK OFFLOAD: 307 Redirect with signed Go-compatible ticket directly to Edge VPS!
   // Zero video bytes ever pass through Cloudflare Workers!
   if ((req.method === 'GET' || req.method === 'HEAD') && isVideoPlaybackPath(strippedPath)) {
+    // Enforce concurrent stream limits (per-site and per-share-user)
+    if (req.method === 'GET' && (site.max_concurrent_streams > 0 || (shareUser && shareUser.max_concurrent_streams > 0))) {
+      const cutoffIso = new Date(Date.now() - 5 * 60 * 1000).toISOString()
+      if (shareUser && shareUser.max_concurrent_streams > 0) {
+        const uActive = await env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM share_user_sessions WHERE share_user_id=? AND playing=1 AND token_hash<>? AND last_seen_at>=?`,
+        )
+          .bind(shareUser.id, clientTokenHash, cutoffIso)
+          .first<{ cnt: number }>()
+        if (Number(uActive?.cnt || 0) >= shareUser.max_concurrent_streams) {
+          return jsonErr(429, `已达到同时播放路数上限（${shareUser.max_concurrent_streams} 路）`)
+        }
+      }
+      if (site.max_concurrent_streams > 0) {
+        const sActive = await env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM share_user_sessions WHERE site_id=? AND playing=1 AND token_hash<>? AND last_seen_at>=?`,
+        )
+          .bind(site.id, clientTokenHash, cutoffIso)
+          .first<{ cnt: number }>()
+        if (Number(sActive?.cnt || 0) >= site.max_concurrent_streams) {
+          return jsonErr(429, `该站点已达到并发播放路数上限（${site.max_concurrent_streams} 路）`)
+        }
+      }
+    }
     const outHeaders: Record<string, string> = {}
     if (req.headers.get('User-Agent')) outHeaders['User-Agent'] = req.headers.get('User-Agent')!
     if (upstreamToken) outHeaders['X-Emby-Token'] = upstreamToken

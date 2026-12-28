@@ -126,6 +126,8 @@ func (a *App) setShareSessionCookie(w http.ResponseWriter, r *http.Request, valu
 	})
 }
 
+var dummyShareBcryptHash, _ = bcrypt.GenerateFromPassword([]byte("yundu-dummy-share-login-timing-pad"), bcrypt.DefaultCost)
+
 // POST /api/me/login
 func (a *App) handleShareSelfLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -150,8 +152,14 @@ func (a *App) handleShareSelfLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	var id int64
 	var hash string
-	err := a.db.db.QueryRow(`SELECT id, password_hash FROM share_users WHERE username=? COLLATE NOCASE`, username).Scan(&id, &hash)
+	var enabled int
+	err := a.db.db.QueryRow(`SELECT id, password_hash, enabled FROM share_users WHERE username=? COLLATE NOCASE`, username).Scan(&id, &hash, &enabled)
 	if errors.Is(err, sql.ErrNoRows) {
+		_ = bcrypt.CompareHashAndPassword(dummyShareBcryptHash, []byte(req.Password))
+		if blocked, retryAfter := a.limiter().recordFailure(client, now); blocked {
+			a.authRateLimitErr(w, "登录失败次数过多，请稍后再试", retryAfter)
+			return
+		}
 		// Not a share account: the login page then tries the administrator login.
 		a.jsonResponse(w, http.StatusNotFound, map[string]any{"error": "not a share account", "share_account": false})
 		return
@@ -166,6 +174,10 @@ func (a *App) handleShareSelfLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.jsonErr(w, http.StatusUnauthorized, "用户名或密码错误")
+		return
+	}
+	if enabled == 0 {
+		a.jsonErr(w, http.StatusForbidden, "该分享账号已被停用，请联系管理员")
 		return
 	}
 	a.limiter().reset(client)
@@ -337,8 +349,12 @@ func (a *App) handleShareSelf(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusUnauthorized, "请先登录")
 		return
 	}
-	if stateChangingMethod(r.Method) && !requestHasSameOrigin(r) {
+	if stateChangingMethod(r.Method) && !requestHasSameOriginFor(r, a.trustedProxies) {
 		a.jsonErr(w, http.StatusForbidden, "same-origin request required")
+		return
+	}
+	if stateChangingMethod(r.Method) && !user.Enabled {
+		a.jsonErr(w, http.StatusForbidden, "该分享账号已被停用，无法修改设置")
 		return
 	}
 	action := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/me"), "/")
@@ -394,6 +410,9 @@ func (a *App) handleShareSelf(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.reloadShareUsers()
+		if a.pm != nil && a.pm.homeMetadataCache != nil {
+			a.pm.homeMetadataCache.clear()
+		}
 		revoked, draining, seamless := 0, 0, 0
 		if a.pm != nil && a.pm.shares != nil {
 			revoked, draining, seamless = a.pm.shares.reconcileSiteSwitch(user.ID, false)

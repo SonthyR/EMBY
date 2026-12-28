@@ -127,8 +127,8 @@ async function generate() {
   const speed = Number(form.speed || 0)
   if (!Number.isInteger(speed) || speed < 0) return toast.error('限速值无效')
   if (form.kind === 'register' && form.siteIds.length === 0) return toast.error('开号兑换码至少需要选择一个站点')
-  if (form.kind === 'renew' && days === 0 && quotaGB <= 0 && form.siteIds.length === 0) {
-    return toast.error('续期码至少需要设置天数、流量额度或站点之一')
+  if (form.kind === 'renew' && days === 0 && quotaGB <= 0) {
+    return toast.error('续期码至少需要设置有效天数或流量额度之一')
   }
 
   saving.value = true

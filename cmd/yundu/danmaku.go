@@ -876,11 +876,16 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 	setDanmakuSecurityHeaders(w)
 	setDanmakuCORSHeaders(w)
 	w.WriteHeader(resp.StatusCode)
+	var written int64
 	if r.Method != http.MethodHead && !noBodyStatus {
 		if streamDirect {
-			_, _ = io.Copy(w, io.LimitReader(resp.Body, resp.ContentLength))
+			written, _ = io.Copy(w, io.LimitReader(resp.Body, resp.ContentLength))
 		} else if len(bodyBytes) > 0 {
-			_, _ = w.Write(bodyBytes) // #nosec G705 -- validated non-active danmaku payload served with CSP sandbox and nosniff.
+			n, _ := w.Write(bodyBytes) // #nosec G705 -- validated non-active danmaku payload served with CSP sandbox and nosniff.
+			written = int64(n)
 		}
+	}
+	if written > 0 && a.pm != nil && a.pm.shares != nil {
+		a.pm.shares.recordExternalTraffic(userID, "", written, false, 0, "", time.Now())
 	}
 }

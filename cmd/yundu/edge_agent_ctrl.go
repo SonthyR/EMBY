@@ -632,8 +632,10 @@ func (a *edgeAgent) runEdgeAccountKeepAlive(
 	}()
 
 	// 5. Open stream following external 302s while stripping Emby auth headers across hosts
+	streamCtx, streamCancel := context.WithTimeout(ctx, targetDur+3*time.Minute)
+	defer streamCancel()
 	bundle := &keepAliveTransportBundle{target: target, policy: policy}
-	resp, streamErr := dummyMgr.openKeepAliveStream(ctx, streamClient, bundle, streamURL, token, authHeader, identity, 0)
+	resp, streamErr := dummyMgr.openKeepAliveStream(streamCtx, streamClient, bundle, streamURL, token, authHeader, identity, 0)
 	if streamErr != nil {
 		if run.preempted.Load() {
 			return keepAliveAccountResult{status: "preempted", message: "被真人播放抢占", itemName: item.Name}
@@ -662,11 +664,14 @@ func (a *edgeAgent) runEdgeAccountKeepAlive(
 		if run.stoppedManual.Load() {
 			return keepAliveAccountResult{status: "stopped", message: "已手动停止", itemName: item.Name, durationSec: int64(elapsed.Seconds()), bytesRead: totalBytes}
 		}
-		if ctx.Err() != nil {
-			return keepAliveAccountResult{status: "stopped", message: "任务已取消", itemName: item.Name, durationSec: int64(elapsed.Seconds()), bytesRead: totalBytes}
+		if streamCtx.Err() != nil {
+			if ctx.Err() != nil {
+				return keepAliveAccountResult{status: "stopped", message: "任务已取消", itemName: item.Name, durationSec: int64(elapsed.Seconds()), bytesRead: totalBytes}
+			}
+			return keepAliveAccountResult{status: "failed", message: "拉流超时", itemName: item.Name, durationSec: int64(elapsed.Seconds()), bytesRead: totalBytes}
 		}
 		if !time.Now().Before(nextProgressAt) {
-			_, _ = doOriginJSON(ctx, http.MethodPost, "/Sessions/Playing/Progress", "", token, map[string]any{
+			_, _ = doOriginJSON(streamCtx, http.MethodPost, "/Sessions/Playing/Progress", "", token, map[string]any{
 				"ItemId":        item.ID,
 				"MediaSourceId": mediaSourceID,
 				"PlaySessionId": playSessionID,
@@ -679,11 +684,20 @@ func (a *edgeAgent) runEdgeAccountKeepAlive(
 			nextProgressAt = time.Now().Add(progressStep)
 		}
 		if !streamEOF {
+			idleTimedOut := atomic.Bool{}
+			idleTimer := time.AfterFunc(keepAliveStreamReadIdleTimeout, func() {
+				idleTimedOut.Store(true)
+				_ = resp.Body.Close()
+			})
 			n, rerr := resp.Body.Read(buf)
+			idleTimer.Stop()
 			if n > 0 {
 				totalBytes += int64(n)
 			}
 			if rerr != nil {
+				if idleTimedOut.Load() {
+					return keepAliveAccountResult{status: "failed", message: "拉流空闲超时", itemName: item.Name, durationSec: int64(time.Since(startedAt).Seconds()), bytesRead: totalBytes}
+				}
 				if errors.Is(rerr, io.EOF) || totalBytes > 0 {
 					streamEOF = true
 				} else if run.preempted.Load() {
@@ -701,13 +715,13 @@ func (a *edgeAgent) runEdgeAccountKeepAlive(
 				if sleepFor > progressStep {
 					sleepFor = progressStep
 				}
-				_ = keepAliveSleep(ctx, sleepFor)
+				_ = keepAliveSleep(streamCtx, sleepFor)
 			}
 		} else {
 			rem := targetDur - time.Since(startedAt)
 			step := min(rem, progressStep)
 			if step > 0 {
-				_ = keepAliveSleep(ctx, step)
+				_ = keepAliveSleep(streamCtx, step)
 			}
 		}
 	}

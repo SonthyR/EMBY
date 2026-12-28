@@ -3048,6 +3048,7 @@ func serveSpeedtestByteStream(w http.ResponseWriter, r *http.Request, maxAllowed
 	ctx, cancel := context.WithDeadline(r.Context(), deadline)
 	defer cancel()
 	rc := http.NewResponseController(w)
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 
 	var written int64
 	for written < total {

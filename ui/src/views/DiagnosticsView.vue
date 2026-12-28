@@ -30,14 +30,20 @@ const scanDone = ref(0)
 const diagMap = ref<Record<number, SiteDiagState>>({})
 const expanded = ref<Record<number, boolean>>({})
 
+let sitesLoadGen = 0
+const diagRunGen: Record<number, number> = {}
+
 async function loadSites() {
+  const gen = ++sitesLoadGen
   loadingSites.value = true
   try {
-    sites.value = await sitesApi.list()
+    const res = await sitesApi.list()
+    if (gen !== sitesLoadGen) return
+    sites.value = res
   } catch (error) {
-    toast.error(errorMessage(error, '读取站点列表失败'))
+    if (gen === sitesLoadGen) toast.error(errorMessage(error, '读取站点列表失败'))
   } finally {
-    loadingSites.value = false
+    if (gen === sitesLoadGen) loadingSites.value = false
   }
 }
 onMounted(loadSites)
@@ -103,6 +109,7 @@ function classifyDiag(entry: SiteDiagState): { severity: Severity; summary: stri
 }
 
 async function runSingle(site: Site) {
+  const gen = (diagRunGen[site.id] = (diagRunGen[site.id] || 0) + 1)
   diagMap.value[site.id] = {
     site,
     busy: true,
@@ -112,11 +119,13 @@ async function runSingle(site: Site) {
   }
   try {
     const res = await sitesApi.diag(site.id)
+    if (diagRunGen[site.id] !== gen) return
     const entry: SiteDiagState = { site, busy: false, error: '', result: res, checkedAt: Date.now() }
     diagMap.value[site.id] = entry
     const sev = classifyDiag(entry).severity
     if (sev === 'error' || sev === 'warn') expanded.value[site.id] = true
   } catch (error) {
+    if (diagRunGen[site.id] !== gen) return
     diagMap.value[site.id] = { site, busy: false, error: errorMessage(error, '诊断失败'), result: null, checkedAt: Date.now() }
     expanded.value[site.id] = true
   }
