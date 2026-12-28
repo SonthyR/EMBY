@@ -472,6 +472,11 @@ func (a *App) handleShareSelf(w http.ResponseWriter, r *http.Request) {
 			a.handleShareWatchHistoryAction(w, r, user, sub)
 			return
 		}
+		if action == "favorites" || strings.HasPrefix(action, "favorites/") {
+			sub := strings.TrimPrefix(action, "favorites")
+			a.handleShareFavoritesAction(w, r, user, sub)
+			return
+		}
 		if strings.HasPrefix(action, "sessions/") && strings.HasSuffix(action, "/kick") {
 			if r.Method != http.MethodPost {
 				a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")

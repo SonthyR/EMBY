@@ -994,6 +994,12 @@ func (a *App) handleShareUserByID(w http.ResponseWriter, r *http.Request) {
 			sub = strings.Join(parts[2:], "/")
 		}
 		a.handleShareWatchHistoryAction(w, r, item, sub)
+	case "favorites":
+		sub := ""
+		if len(parts) > 2 {
+			sub = strings.Join(parts[2:], "/")
+		}
+		a.handleShareFavoritesAction(w, r, item, sub)
 	case "renew":
 		if r.Method != http.MethodPost {
 			a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")

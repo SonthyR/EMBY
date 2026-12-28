@@ -244,6 +244,41 @@ export interface WatchHistoryResponse {
   isolate_watch_history: boolean
 }
 
+export interface ShareFavoriteItem {
+  id: number
+  media_key?: string
+  site_id: number
+  site_name: string
+  item_id: string
+  item_type: string
+  title: string
+  series_id?: string
+  series_name?: string
+  season_number?: number
+  episode_number?: number
+  production_year?: number
+  tmdb_id?: string
+  imdb_id?: string
+  favorited_at_ms: number
+  favorited_at?: string
+}
+
+export interface ShareFavoritesSummary {
+  total_items: number
+  movie_count: number
+  series_count: number
+  episode_count: number
+  other_count: number
+}
+
+export interface ShareFavoritesResponse {
+  items: ShareFavoriteItem[]
+  total: number
+  summary: ShareFavoritesSummary
+  sites: WatchHistorySiteOption[]
+  isolate_watch_history: boolean
+}
+
 export type EdgeNodeStatus = 'online' | 'offline' | 'disabled' | 'quota' | 'waiting'
 export type EdgeNodeTLSMode = 'auto' | 'external' | 'http'
 
@@ -444,7 +479,42 @@ export interface ISPRoutesResponse {
   edge_bind_client_ip?: boolean
   edge_bind_client_ip_mode?: EdgeClientIPCheckMode
   legacy_ip_check_nodes?: number
+  user_adaptive_routing?: boolean
+  adaptive_peak_start?: string
+  adaptive_peak_end?: string
+  adaptive_current_bucket?: 'peak' | 'offpeak' | string
+  adaptive_bucket_label?: string
+  adaptive_degraded_count?: number
   groups: ISPRouteGroup[]
+}
+
+export interface AdaptiveRouteScoreRow {
+  share_user_id: number
+  username: string
+  isp_group: string
+  isp_label: string
+  node_id: number
+  node_name: string
+  time_bucket: 'peak' | 'offpeak' | string
+  bucket_label: string
+  effective_score: number
+  health_tier: 'healthy' | 'degraded' | 'severe' | string
+  avg_rtt_ms: number
+  retrans_percent: number
+  avg_mbps: number
+  good_samples: number
+  bad_samples: number
+  last_reason: string
+  last_event_at: string
+}
+
+export interface AdaptiveRouteScoresResponse {
+  enabled: boolean
+  peak_start: string
+  peak_end: string
+  current_bucket: 'peak' | 'offpeak' | string
+  bucket_label?: string
+  items: AdaptiveRouteScoreRow[]
 }
 
 export interface IP2RegionDBStatus {

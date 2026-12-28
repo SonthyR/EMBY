@@ -524,7 +524,7 @@ func (rt *shareUserRuntime) maybeHandoffEdgeFull(
 	}
 
 	// The caller holds the session handoff lock through request admission.
-	eval := rt.pm.edges.evaluateEdgeFullHandoff(clientIP, entry.egressNodeID, entry.ispGroup, entry.balanceOrderRevision, tokenHash)
+	eval := rt.pm.edges.evaluateEdgeFullHandoffForUser(clientIP, entry.userID, entry.egressNodeID, entry.ispGroup, entry.balanceOrderRevision, tokenHash)
 	if !eval.shouldHandoff && entry.edgeOrderRecovery == 0 && eval.targetLockedID == entry.egressNodeID && eval.clientISPGroup != entry.ispGroup {
 		// The same egress won in the new ISP. Consume that ISP's current order
 		// so a later manual reorder uses the protected same-ISP handoff path.

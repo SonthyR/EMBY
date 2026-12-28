@@ -189,6 +189,9 @@ func runEdgeAgentCommand(args []string) error {
 		WriteTimeout:      0,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    64 << 10,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			return context.WithValue(ctx, edgeClientConnContextKey{}, c)
+		},
 		// Serve media streams over HTTP/1.1 so multi-range players and WebSocket
 		// egress avoid HTTP/2 per-connection flow-control stalls.
 		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
@@ -238,9 +241,15 @@ func runEdgeAgentCommand(args []string) error {
 // ---------------------------------------------------------------------------
 // Auto-TLS dual-protocol listener (peeks first byte for TLS ClientHello 0x16)
 
+type edgeClientConnContextKey struct{}
+
 type peekedConn struct {
 	net.Conn
 	reader *bufio.Reader
+}
+
+func (c *peekedConn) NetConn() net.Conn {
+	return c.Conn
 }
 
 func (c *peekedConn) Read(p []byte) (int, error) {
@@ -410,6 +419,10 @@ type edgeAgent struct {
 	ipMismatches []agentIPMismatchEvent
 	peerIPFunc   func(*http.Request) string
 
+	qualityMu       sync.Mutex
+	qualityEvents   []agentQualityEvent
+	qualityNotifyCh chan struct{}
+
 	probeMu      sync.RWMutex
 	probeTargets []agentProbeTarget
 	latencies    map[int64]int
@@ -543,6 +556,7 @@ func newEdgeAgent(cfg edgeAgentConfig) *edgeAgent {
 		ispProbeIntervalSec: defaultISPProbeIntervalSec,
 		ispProbeTriggerCh:   make(chan bool, 1),
 		speedtestNotifyCh:   make(chan struct{}, 1),
+		qualityNotifyCh:     make(chan struct{}, 1),
 		directBudgets:     make(map[string]directStreamBudget),
 		restartCh:         make(chan struct{}),
 		heartbeatIdle:     cfg.HeartbeatIdle,
@@ -740,6 +754,14 @@ func (a *edgeAgent) heartbeatLoop(ctx context.Context) {
 				resetTimer(a.nextHeartbeatInterval())
 			}
 		case <-a.speedtestNotifyCh:
+			if err := a.sendHeartbeat(ctx); err == nil {
+				lastFlush = time.Now()
+				resetTimer(a.nextHeartbeatInterval())
+			}
+		case <-a.qualityNotifyCh:
+			if time.Since(lastFlush) < 3*time.Second {
+				continue
+			}
 			if err := a.sendHeartbeat(ctx); err == nil {
 				lastFlush = time.Now()
 				resetTimer(a.nextHeartbeatInterval())
@@ -977,6 +999,51 @@ func (a *edgeAgent) restoreIPMismatchEvents(events []agentIPMismatchEvent) {
 	a.ipMismatches = combined
 }
 
+func (a *edgeAgent) recordQualityEvent(ev agentQualityEvent, urgent bool) {
+	if ev.ShareUserID <= 0 || ev.Status == "" {
+		return
+	}
+	if ev.AtUnix <= 0 {
+		ev.AtUnix = time.Now().Unix()
+	}
+	a.qualityMu.Lock()
+	if len(a.qualityEvents) >= 64 {
+		a.qualityEvents = a.qualityEvents[1:]
+	}
+	a.qualityEvents = append(a.qualityEvents, ev)
+	a.qualityMu.Unlock()
+	if urgent && a.qualityNotifyCh != nil {
+		select {
+		case a.qualityNotifyCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (a *edgeAgent) drainQualityEvents() []agentQualityEvent {
+	a.qualityMu.Lock()
+	defer a.qualityMu.Unlock()
+	if len(a.qualityEvents) == 0 {
+		return nil
+	}
+	out := a.qualityEvents
+	a.qualityEvents = nil
+	return out
+}
+
+func (a *edgeAgent) restoreQualityEvents(events []agentQualityEvent) {
+	if len(events) == 0 {
+		return
+	}
+	a.qualityMu.Lock()
+	defer a.qualityMu.Unlock()
+	combined := append(events, a.qualityEvents...)
+	if len(combined) > 64 {
+		combined = combined[len(combined)-64:]
+	}
+	a.qualityEvents = combined
+}
+
 func (a *edgeAgent) sendHeartbeat(ctx context.Context) error {
 	batchID, reports := a.prepareTrafficBatch()
 	sendBatchID := ""
@@ -984,6 +1051,7 @@ func (a *edgeAgent) sendHeartbeat(ctx context.Context) error {
 		sendBatchID = batchID
 	}
 	ipMismatches := a.drainIPMismatchEvents()
+	qualityEvents := a.drainQualityEvents()
 	bytesInWindow := a.windowBytes.Swap(0)
 	nowNano := time.Now().UnixNano()
 	prevNano := a.lastWindowAt.Swap(nowNano)
@@ -1020,16 +1088,19 @@ func (a *edgeAgent) sendHeartbeat(ctx context.Context) error {
 		TrafficBatchID:    sendBatchID,
 		TrafficReports:    reports,
 		IPMismatchEvents:  ipMismatches,
+		QualityEvents:     qualityEvents,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		a.restoreIPMismatchEvents(ipMismatches)
+		a.restoreQualityEvents(qualityEvents)
 		return err
 	}
 	endpoint := a.cfg.MasterURL + "/api/agent/heartbeat"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		a.restoreIPMismatchEvents(ipMismatches)
+		a.restoreQualityEvents(qualityEvents)
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -1048,11 +1119,13 @@ func (a *edgeAgent) sendHeartbeat(ctx context.Context) error {
 	resp, err := a.masterClient.Do(req)
 	if err != nil {
 		a.restoreIPMismatchEvents(ipMismatches)
+		a.restoreQualityEvents(qualityEvents)
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		a.restoreIPMismatchEvents(ipMismatches)
+		a.restoreQualityEvents(qualityEvents)
 		if resp.StatusCode == http.StatusBadRequest && sendBatchID != "" {
 			// Master was downgraded to a version that rejects unknown JSON fields.
 			a.masterSupportsTrafficBatch.Store(false)
@@ -1638,12 +1711,67 @@ func (a *edgeAgent) handler() http.Handler {
 			return
 		}
 
+		var streamReader io.ReadCloser = resp.Body
+		if spec, resumable := extractStreamResumeSpec(r, resp); resumable {
+			resumed := newResumableStreamBody(
+				r.Context(),
+				resp.Body,
+				spec,
+				func(ctx context.Context, startOffset, endOffset int64) (*http.Response, error) {
+					if blocked, _ := a.isRequestBlocked(ticket); blocked {
+						return nil, errStreamResumeAbort
+					}
+					resumeInbound := r.Clone(ctx)
+					resumeInbound.Header.Del("If-None-Match")
+					resumeInbound.Header.Del("If-Modified-Since")
+					resumeInbound.Header.Del("If-Range")
+					resumeInbound.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOffset, endOffset))
+					nextResp, fetchErr := a.fetchUpstream(ctx, resumeInbound, targetURL, ticket)
+					if fetchErr != nil {
+						if errors.Is(fetchErr, errEdgeDynamicTargetDenied) {
+							return nil, errStreamResumeAbort
+						}
+						return nil, fetchErr
+					}
+					if ticket.DynamicGuard != nil && nextResp.StatusCode < http.StatusBadRequest &&
+						(dynamicResponseHasPositiveStructuredContentType(nextResp) || dynamicResponseIsActiveContent(nextResp)) {
+						_, _ = io.Copy(io.Discard, io.LimitReader(nextResp.Body, 4096))
+						_ = nextResp.Body.Close()
+						return nil, errStreamResumeAbort
+					}
+					return nextResp, nil
+				},
+				func(offset int64, attempt int, cause error) {
+					log.Printf("edge agent upstream stream auto-resumed (site #%d, offset=%d, attempt=%d): %v", ticket.SiteID, offset, attempt, cause)
+				},
+			)
+			streamReader = resumed
+			defer resumed.Close()
+		}
+
 		limiter := a.limiterForTicket(ticket)
+		clientConn, _ := r.Context().Value(edgeClientConnContextKey{}).(net.Conn)
+		startTCP, hasStartTCP := readTCPStreamMetrics(clientConn)
+		streamStart := time.Now()
+		streamClientIP := firstNonEmptyString(ticket.ClientIP, a.clientPeerIP(r))
+		effectiveLimitMbps := ticket.SpeedMbps
+		if ticket.ShareUserID > 0 {
+			a.policyMu.RLock()
+			if uLim := a.speedLimits[ticket.ShareUserID]; uLim > 0 && (effectiveLimitMbps <= 0 || uLim < effectiveLimitMbps) {
+				effectiveLimitMbps = uLim
+			}
+			a.policyMu.RUnlock()
+		}
+
 		buf := make([]byte, edgeAgentCopyBufSize)
 		var unreported int64
+		var totalWritten int64
+		var earlyStallChecked bool
+		var earlyStallReported bool
+		var upstreamFailed bool
 		first := true
 		for {
-			n, readErr := resp.Body.Read(buf)
+			n, readErr := streamReader.Read(buf)
 			if n > 0 {
 				if limiter != nil {
 					if waitErr := limiter.wait(r.Context(), n); waitErr != nil {
@@ -1652,6 +1780,7 @@ func (a *edgeAgent) handler() http.Handler {
 				}
 				written, writeErr := w.Write(buf[:n])
 				unreported += int64(written)
+				totalWritten += int64(written)
 				if unreported >= 1<<20 {
 					reqs := int64(0)
 					if first {
@@ -1665,12 +1794,33 @@ func (a *edgeAgent) handler() http.Handler {
 						break
 					}
 				}
+				if !earlyStallChecked && ticket.ShareUserID > 0 && time.Since(streamStart) >= 6*time.Second {
+					earlyStallChecked = true
+					curTCP, hasCurTCP := readTCPStreamMetrics(clientConn)
+					eval := evaluateStreamQualitySample(startTCP, curTCP, hasStartTCP && hasCurTCP, totalWritten, time.Since(streamStart), effectiveLimitMbps, true)
+					if eval.Status == "stalled" {
+						earlyStallReported = true
+						a.recordQualityEvent(agentQualityEvent{
+							ShareUserID: ticket.ShareUserID,
+							SiteID:      ticket.SiteID,
+							ClientIP:    streamClientIP,
+							Status:      eval.Status,
+							Reason:      eval.Reason,
+							RTTMs:       eval.RTTMs,
+							RetransRate: eval.RetransRate,
+							AvgBps:      eval.AvgBps,
+							BytesSent:   totalWritten,
+							DurationMs:  time.Since(streamStart).Milliseconds(),
+						}, true)
+					}
+				}
 				if writeErr != nil {
 					break
 				}
 			}
 			if readErr != nil {
 				if readErr != io.EOF && r.Context().Err() == nil && !errors.Is(readErr, context.Canceled) {
+					upstreamFailed = true
 					log.Printf("edge agent upstream stream interrupted (site #%d): %v", ticket.SiteID, readErr)
 				}
 				break
@@ -1682,6 +1832,25 @@ func (a *edgeAgent) handler() http.Handler {
 		}
 		if unreported > 0 || reqs > 0 {
 			a.recordTraffic(ticket.SiteID, ticket.ShareUserID, ticket.TokenHash, 0, unreported, reqs, false)
+		}
+		if ticket.ShareUserID > 0 && !upstreamFailed && !earlyStallReported {
+			endTCP, hasEndTCP := readTCPStreamMetrics(clientConn)
+			elapsed := time.Since(streamStart)
+			eval := evaluateStreamQualitySample(startTCP, endTCP, hasStartTCP && hasEndTCP, totalWritten, elapsed, effectiveLimitMbps, false)
+			if eval.Status != "" {
+				a.recordQualityEvent(agentQualityEvent{
+					ShareUserID: ticket.ShareUserID,
+					SiteID:      ticket.SiteID,
+					ClientIP:    streamClientIP,
+					Status:      eval.Status,
+					Reason:      eval.Reason,
+					RTTMs:       eval.RTTMs,
+					RetransRate: eval.RetransRate,
+					AvgBps:      eval.AvgBps,
+					BytesSent:   totalWritten,
+					DurationMs:  elapsed.Milliseconds(),
+				}, eval.Status != "good")
+			}
 		}
 	})
 }

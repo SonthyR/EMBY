@@ -1,5 +1,6 @@
 import { api } from './client'
 import type {
+  AdaptiveRouteScoresResponse,
   AuthCheck,
   ClientBrandingConfig,
   ClientBrandingScope,
@@ -23,6 +24,7 @@ import type {
   ISPRoutesResponse,
   LiveShareSession,
   ShareAlertSettings,
+  ShareFavoritesResponse,
   ShareRedeemCode,
   ShareRedeemCodeCreateInput,
   ShareSelfEdgeIPAlert,
@@ -239,6 +241,18 @@ export const meApi = {
   deleteHistory: (recordId: number) => api.del<{ deleted: boolean }>(`/api/me/history/${id(recordId)}`),
   clearHistory: (siteId?: number) => api.del<{ deleted: number }>('/api/me/history' + (siteId ? `?site_id=${id(siteId)}` : '')),
   toggleHistoryPlayed: (recordId: number, played: boolean) => api.post<{ updated: boolean; played: boolean }>(`/api/me/history/${id(recordId)}/played`, { played }),
+  favorites: (params: { site_id?: number; type?: string; q?: string; limit?: number; offset?: number } = {}) => {
+    const query = new URLSearchParams()
+    if (params.site_id) query.set('site_id', String(params.site_id))
+    if (params.type && params.type !== 'all') query.set('type', params.type)
+    if (params.q) query.set('q', params.q)
+    if (params.limit) query.set('limit', String(params.limit))
+    if (params.offset) query.set('offset', String(params.offset))
+    const qs = query.toString()
+    return api.get<ShareFavoritesResponse>('/api/me/favorites' + (qs ? `?${qs}` : ''))
+  },
+  deleteFavorite: (recordId: number) => api.del<{ deleted: boolean }>(`/api/me/favorites/${id(recordId)}`),
+  clearFavorites: (siteId?: number) => api.del<{ deleted: number }>('/api/me/favorites' + (siteId ? `?site_id=${id(siteId)}` : '')),
 }
 
 export const sitesApi = {
@@ -344,6 +358,18 @@ export const shareApi = {
   clearHistory: (userId: number, siteId?: number) => api.del<{ deleted: number }>(`/api/share-users/${id(userId)}/history` + (siteId ? `?site_id=${id(siteId)}` : '')),
   toggleHistoryPlayed: (userId: number, recordId: number, played: boolean) =>
     api.post<{ updated: boolean; played: boolean }>(`/api/share-users/${id(userId)}/history/${id(recordId)}/played`, { played }),
+  favorites: (userId: number, params: { site_id?: number; type?: string; q?: string; limit?: number; offset?: number } = {}) => {
+    const query = new URLSearchParams()
+    if (params.site_id) query.set('site_id', String(params.site_id))
+    if (params.type && params.type !== 'all') query.set('type', params.type)
+    if (params.q) query.set('q', params.q)
+    if (params.limit) query.set('limit', String(params.limit))
+    if (params.offset) query.set('offset', String(params.offset))
+    const qs = query.toString()
+    return api.get<ShareFavoritesResponse>(`/api/share-users/${id(userId)}/favorites` + (qs ? `?${qs}` : ''))
+  },
+  deleteFavorite: (userId: number, recordId: number) => api.del<{ deleted: boolean }>(`/api/share-users/${id(userId)}/favorites/${id(recordId)}`),
+  clearFavorites: (userId: number, siteId?: number) => api.del<{ deleted: number }>(`/api/share-users/${id(userId)}/favorites` + (siteId ? `?site_id=${id(siteId)}` : '')),
 }
 
 export const danmakuApi = {
@@ -428,6 +454,16 @@ export const ispRoutesApi = {
     api.put<ISPRoutesResponse>('/api/isp-routes', { edge_bind_client_ip_mode: mode }),
   setSchedule: (patch: ISPRouteSchedulePatch) =>
     api.put<ISPRoutesResponse>('/api/isp-routes', { schedule_patch: patch }),
+  setAdaptiveRouting: (payload: { user_adaptive_routing?: boolean; adaptive_peak_start?: string; adaptive_peak_end?: string }) =>
+    api.put<ISPRoutesResponse>('/api/isp-routes', payload),
+  adaptiveScores: () => api.get<AdaptiveRouteScoresResponse>('/api/isp-routes/adaptive-scores'),
+  resetAdaptiveScores: (params: { user_id?: number; node_id?: number } = {}) => {
+    const query = new URLSearchParams()
+    if (params.user_id) query.set('user_id', String(params.user_id))
+    if (params.node_id !== undefined) query.set('node_id', String(params.node_id))
+    const qs = query.toString()
+    return api.del<{ deleted: number }>('/api/isp-routes/adaptive-scores' + (qs ? `?${qs}` : ''))
+  },
 }
 
 export const speedtestApi = {

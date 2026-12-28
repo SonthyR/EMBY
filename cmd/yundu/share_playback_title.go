@@ -465,7 +465,7 @@ func newDynamicPlaybackTitleFetchFunc(transport http.RoundTripper, targetFn func
 			seriesID = ""
 		}
 		var seriesTmdbID, seriesImdbID string
-		if strings.EqualFold(item.Type, "Episode") && seriesID != "" {
+		if (strings.EqualFold(item.Type, "Episode") || strings.EqualFold(item.Type, "Season")) && seriesID != "" {
 			now := time.Now()
 			cacheKey := target.String() + "|" + seriesID
 			if entry, ok := getCachedSeriesProvider(cacheKey, now); ok {
@@ -504,6 +504,8 @@ func newDynamicPlaybackTitleFetchFunc(transport http.RoundTripper, targetFn func
 		seasonNum := 0
 		if item.ParentIndexNumber != nil && *item.ParentIndexNumber >= 0 {
 			seasonNum = *item.ParentIndexNumber
+		} else if strings.EqualFold(item.Type, "Season") && item.IndexNumber != nil && *item.IndexNumber > 0 {
+			seasonNum = *item.IndexNumber
 		}
 		episodeNum := 0
 		if item.IndexNumber != nil && *item.IndexNumber > 0 {

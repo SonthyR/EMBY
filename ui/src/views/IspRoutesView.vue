@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Activity, ArrowDownWideNarrow, ArrowUpToLine, Clock3, Database, Download, GripVertical, RefreshCw, ShieldAlert, ShieldBan, Trash2 } from '@lucide/vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Activity, ArrowDownWideNarrow, ArrowUpToLine, Clock3, Database, Download, GripVertical, RefreshCw, ShieldAlert, ShieldBan, Sparkles, Trash2 } from '@lucide/vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import SpeedtestDrawer from '@/components/edge/SpeedtestDrawer.vue'
 import IspProbeDrawer from '@/components/edge/IspProbeDrawer.vue'
@@ -10,6 +10,7 @@ import UiSwitch from '@/components/ui/UiSwitch.vue'
 import {
   ip2regionApi,
   ispRoutesApi,
+  type AdaptiveRouteScoreRow,
   type EdgeClientIPCheckMode,
   type IP2RegionLookupResult,
   type IP2RegionStatus,
@@ -40,6 +41,15 @@ const edgeClientIPModes = [
 ] as const
 const savingNonMainland = ref(false)
 const savingEdgeBindIP = ref(false)
+const adaptiveRouting = ref(true)
+const adaptivePeakStart = ref('19:30')
+const adaptivePeakEnd = ref('00:30')
+const adaptiveBucketLabel = ref('平峰')
+const adaptiveDegradedCount = ref(0)
+const savingAdaptive = ref(false)
+const adaptiveScores = ref<AdaptiveRouteScoreRow[]>([])
+const adaptiveScoresLoading = ref(false)
+const resettingAdaptiveScores = ref(false)
 const dbStatus = ref<IP2RegionStatus>({
   v4: { version: 'v4', downloaded: false, size_bytes: 0 },
   v6: { version: 'v6', downloaded: false, size_bytes: 0 },
@@ -107,6 +117,95 @@ function applyRouteSettings(response: ISPRoutesResponse) {
   edgeBindClientIP.value = response.edge_bind_client_ip !== false
   edgeClientIPCheckMode.value = response.edge_bind_client_ip_mode ?? 'compatible'
   legacyIPCheckNodes.value = response.legacy_ip_check_nodes ?? 0
+  adaptiveRouting.value = response.user_adaptive_routing !== false
+  if (response.adaptive_peak_start) adaptivePeakStart.value = response.adaptive_peak_start
+  if (response.adaptive_peak_end) adaptivePeakEnd.value = response.adaptive_peak_end
+  adaptiveBucketLabel.value = response.adaptive_bucket_label || (response.adaptive_current_bucket === 'peak' ? '晚高峰' : '平峰')
+  adaptiveDegradedCount.value = response.adaptive_degraded_count ?? 0
+}
+
+async function loadAdaptiveScores() {
+  if (typeof ispRoutesApi.adaptiveScores !== 'function') return
+  adaptiveScoresLoading.value = true
+  try {
+    const res = await ispRoutesApi.adaptiveScores()
+    adaptiveScores.value = res.items || []
+    if (res.bucket_label) adaptiveBucketLabel.value = res.bucket_label
+  } catch {
+    /* ignore transient score load failures */
+  } finally {
+    adaptiveScoresLoading.value = false
+  }
+}
+
+watch(routeTab, tab => {
+  if (tab === 'guard') loadAdaptiveScores()
+})
+
+async function toggleAdaptiveRouting(value: boolean) {
+  if (savingAdaptive.value || typeof ispRoutesApi.setAdaptiveRouting !== 'function') return
+  routesRevision++
+  savingAdaptive.value = true
+  try {
+    const res = await ispRoutesApi.setAdaptiveRouting({ user_adaptive_routing: value })
+    applyRouteSettings(res)
+    toast.success(value ? '已开启按用户网络质量自动选节点（稳健型）' : '已关闭按用户自动选节点')
+    if (routeTab.value === 'guard') loadAdaptiveScores()
+  } catch (error) {
+    toast.error(errorMessage(error, '保存配置失败'))
+    await load(true)
+  } finally {
+    savingAdaptive.value = false
+  }
+}
+
+async function saveAdaptivePeakWindow() {
+  if (savingAdaptive.value || typeof ispRoutesApi.setAdaptiveRouting !== 'function') return
+  routesRevision++
+  savingAdaptive.value = true
+  try {
+    const res = await ispRoutesApi.setAdaptiveRouting({
+      adaptive_peak_start: adaptivePeakStart.value.trim(),
+      adaptive_peak_end: adaptivePeakEnd.value.trim(),
+    })
+    applyRouteSettings(res)
+    toast.success(`晚高峰时段已更新为 ${adaptivePeakStart.value} – ${adaptivePeakEnd.value}`)
+    loadAdaptiveScores()
+  } catch (error) {
+    toast.error(errorMessage(error, '保存晚高峰时段失败'))
+  } finally {
+    savingAdaptive.value = false
+  }
+}
+
+async function clearAdaptiveScores() {
+  if (resettingAdaptiveScores.value || typeof ispRoutesApi.resetAdaptiveScores !== 'function') return
+  if (
+    !(await confirm({
+      title: '重置全部用户自适应选路记录？',
+      message: '清空后所有用户将恢复默认三网节点评分，重新按实时播放流畅度学习。',
+      confirmText: '重置',
+      danger: true,
+    }))
+  )
+    return
+  resettingAdaptiveScores.value = true
+  try {
+    await ispRoutesApi.resetAdaptiveScores()
+    adaptiveScores.value = []
+    adaptiveDegradedCount.value = 0
+    toast.success('已重置全部自适应选路记录')
+  } catch (error) {
+    toast.error(errorMessage(error, '重置失败'))
+  } finally {
+    resettingAdaptiveScores.value = false
+  }
+}
+
+function adaptiveTierLabel(tier: string): string {
+  if (tier === 'severe') return '避让'
+  if (tier === 'degraded') return '降权'
+  return '流畅'
 }
 
 async function persistGroup(groupKey: string) {
@@ -495,12 +594,15 @@ async function deleteIPDB(version: 'v4' | 'v6') {
           <section v-if="routeTab === 'matrix'" class="section">
             <div class="guard-strip" :class="{ on: blockNonMainland }">
               <div class="guard-strip-left">
+                <span class="strip-pill" :class="adaptiveRouting ? 'good' : 'muted'">
+                  {{ adaptiveRouting ? `智能防卡顿已开 · ${adaptiveBucketLabel}` : '智能防卡顿未开启' }}
+                </span>
                 <span class="strip-pill" :class="blockNonMainland ? 'good' : 'muted'">
                   {{ blockNonMainland ? '海外拦截已开启' : '未开启海外拦截' }}
                 </span>
                 <span class="faint strip-text">{{ guardSummaryText }}</span>
               </div>
-              <button type="button" class="strip-link" @click="routeTab = 'guard'">调整防护策略 →</button>
+              <button type="button" class="strip-link" @click="routeTab = 'guard'">调整策略与防卡顿 →</button>
             </div>
 
             <div class="grid">
@@ -717,6 +819,89 @@ async function deleteIPDB(version: 'v4' | 'v6') {
                 @update:model-value="toggleEdgeBindClientIP"
               />
             </div>
+          </div>
+        </div>
+
+        <div class="guard-bar adaptive-bar" :class="{ on: adaptiveRouting }">
+          <div class="guard-main">
+            <div class="guard-meta">
+              <Sparkles class="guard-icon adaptive-ico" />
+              <div>
+                <div class="guard-title">
+                  <strong>按用户网络质量自动选节点（稳健型）</strong>
+                  <span v-if="adaptiveRouting" class="active-chip">已开启 · 当前{{ adaptiveBucketLabel }}</span>
+                  <span v-if="adaptiveRouting && adaptiveDegradedCount > 0" class="strip-pill warn-pill num">{{ adaptiveDegradedCount }} 条避让中</span>
+                </div>
+                <p class="faint guard-desc">
+                  对「按优先级」与「负载均衡」同时生效、所有用户一视同仁：按「平峰 / 晚高峰」两本独立账记录真实播放流畅度；遇起播卡顿或连不上黑洞，自动帮该用户换到同运营商下一台健康节点，不打断正在播放的视频，站点锁死单从机防封不受影响。
+                </p>
+              </div>
+            </div>
+            <UiSwitch
+              aria-label="启用按用户网络质量自动选节点"
+              :model-value="adaptiveRouting"
+              :disabled="savingAdaptive"
+              @update:model-value="toggleAdaptiveRouting"
+            />
+          </div>
+
+          <div v-if="adaptiveRouting" class="guard-sub adaptive-sub">
+            <div class="guard-sub-meta">
+              <div class="guard-title">
+                <strong>晚高峰独立账时段</strong>
+              </div>
+              <p class="faint guard-desc">
+                白天节点顺滑、晚上变卡时，晚高峰扣分不会污染白天平峰记忆，第二天晚高峰开播直接绕开卡顿节点；扣分按 3 天缓慢自然回血。
+              </p>
+            </div>
+            <form class="adaptive-time-form" @submit.prevent="saveAdaptivePeakWindow">
+              <input v-model="adaptivePeakStart" type="text" class="input mono time-inp" placeholder="19:30" aria-label="晚高峰开始时间" />
+              <span class="faint">至</span>
+              <input v-model="adaptivePeakEnd" type="text" class="input mono time-inp" placeholder="00:30" aria-label="晚高峰结束时间" />
+              <UiButton size="sm" variant="secondary" type="submit" :loading="savingAdaptive">保存时段</UiButton>
+            </form>
+          </div>
+
+          <div class="adaptive-scores-wrap">
+            <div class="adaptive-scores-head">
+              <span class="faint">实时学习记录（共 {{ adaptiveScores.length }} 条）</span>
+              <div class="adaptive-scores-acts">
+                <UiButton size="sm" variant="ghost" :loading="adaptiveScoresLoading" @click="loadAdaptiveScores">刷新</UiButton>
+                <UiButton
+                  v-if="adaptiveScores.length"
+                  size="sm"
+                  variant="ghost"
+                  :loading="resettingAdaptiveScores"
+                  @click="clearAdaptiveScores"
+                >重置记录</UiButton>
+              </div>
+            </div>
+            <ul v-if="adaptiveScores.length" class="adaptive-score-list">
+              <li v-for="row in adaptiveScores" :key="`${row.share_user_id}-${row.isp_group}-${row.node_id}-${row.time_bucket}`" class="adaptive-score-row">
+                <span class="tier-pill" :class="row.health_tier">{{ adaptiveTierLabel(row.health_tier) }}</span>
+                <div class="score-main">
+                  <div class="score-top">
+                    <strong>{{ row.username }}</strong>
+                    <span class="score-sep">·</span>
+                    <span>{{ row.isp_label }}</span>
+                    <span class="score-sep">·</span>
+                    <span class="bucket-tag" :class="row.time_bucket">{{ row.bucket_label }}</span>
+                    <span class="score-sep">→</span>
+                    <span>{{ row.node_name }}</span>
+                  </div>
+                  <div class="score-meta faint num">
+                    评分 {{ row.effective_score.toFixed(0) }}
+                    <template v-if="row.avg_rtt_ms >= 0"> · {{ row.avg_rtt_ms }}ms</template>
+                    <template v-if="row.retrans_percent > 0"> · 重传 {{ row.retrans_percent }}%</template>
+                    <template v-if="row.avg_mbps > 0"> · {{ row.avg_mbps.toFixed(1) }} Mbps</template>
+                    <template v-if="row.last_reason"> · {{ row.last_reason }}</template>
+                  </div>
+                </div>
+              </li>
+            </ul>
+            <p v-else class="faint adaptive-empty">
+              暂无学习记录：用户开始通过三网从机播放后，系统会自动按真实连接质量建立平峰 / 晚高峰画像。
+            </p>
           </div>
         </div>
       </section>
@@ -963,6 +1148,28 @@ async function deleteIPDB(version: 'v4' | 'v6') {
 
 .guard-bar { display: flex; flex-direction: column; gap: 14px; padding: 18px 20px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-card); transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease); }
 .guard-bar.active { border-color: color-mix(in srgb, var(--bad) 42%, var(--border)); background: color-mix(in srgb, var(--bad) 5%, var(--surface)); }
+.adaptive-bar.on { border-color: color-mix(in srgb, var(--good) 36%, var(--border)); }
+.adaptive-ico { color: var(--accent); }
+.adaptive-sub { border-top-color: var(--border); }
+.warn-pill { background: var(--warn-soft); color: var(--warn); }
+.adaptive-time-form { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0; }
+.time-inp { width: 76px; height: 32px; text-align: center; padding: 0 8px; font-size: 13px; }
+.adaptive-scores-wrap { padding-top: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; }
+.adaptive-scores-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+.adaptive-scores-acts { display: flex; align-items: center; gap: 6px; }
+.adaptive-score-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; max-height: 260px; overflow-y: auto; }
+.adaptive-score-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface-2); font-size: 12.5px; }
+.tier-pill { flex: 0 0 auto; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+.tier-pill.healthy { background: var(--good-soft); color: var(--good); }
+.tier-pill.degraded { background: var(--warn-soft); color: var(--warn); }
+.tier-pill.severe { background: var(--bad-soft); color: var(--bad); }
+.score-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.score-top { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.score-sep { color: var(--text-3); }
+.bucket-tag { padding: 0 6px; border-radius: 6px; font-size: 11px; font-weight: 600; background: var(--surface); border: 1px solid var(--border); color: var(--text-2); }
+.bucket-tag.peak { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+.score-meta { font-size: 11.5px; }
+.adaptive-empty { margin: 0; font-size: 12.5px; padding: 8px 0; }
 .guard-main { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .guard-sub { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-top: 14px; padding-left: 30px; border-top: 1px dashed color-mix(in srgb, var(--bad) 24%, var(--border)); }
 .guard-sub-meta { flex: 1; min-width: 0; }

@@ -421,6 +421,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 	if len(failoverTargets) > 1 {
 		proxy.Transport = &failoverTransport{base: proxy.Transport, state: inst.failoverState}
 	}
+	proxy.Transport = &streamResumeTransport{base: proxy.Transport, siteName: site.Name}
 	if site.ProgressCoalescingEnabled {
 		inst.progress = newProgressCoalescer(pm.progressRuntime, defaultProgressCoalescerConfig(), func(request *http.Request) (progressResponse, error) {
 			capture := newProgressCaptureWriter()
@@ -594,9 +595,17 @@ func (pm *ProxyManager) StartSite(site Site) error {
 					return
 			}
 			}
+			var edgeFullUserID int64
+			if shareUser != nil {
+				edgeFullUserID = shareUser.id
+			} else if edgeFullSession.userID > 0 {
+				edgeFullUserID = edgeFullSession.userID
+			} else if shareLogin != nil && shareLogin.user != nil {
+				edgeFullUserID = shareLogin.user.id
+			}
 			var lockedNodeID int64
 			var edgeErr error
-			edgeFullDecision, lockedNodeID, edgeErr = resolveEdgeFullDecision(pm, site, requestLogEntry.ClientIP, edgeFullSession.egressNodeID, shareLogin != nil)
+			edgeFullDecision, lockedNodeID, edgeErr = resolveEdgeFullDecisionForUser(pm, site, requestLogEntry.ClientIP, edgeFullUserID, edgeFullSession.egressNodeID, shareLogin != nil)
 			if edgeErr != nil {
 				writeShareJSONError(w, http.StatusServiceUnavailable, "当前绑定的从机离线或不可用，为保护源站账号安全已拦截本次请求")
 				return
@@ -642,7 +651,13 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			if pm.shares.handleIsolatedWatchWrite(w, r, inst, shareUser, shareSessionHash) {
 				return
 			}
+			if pm.shares.handleIsolatedFavoriteWrite(w, r, inst, shareUser, shareSessionHash) {
+				return
+			}
 			if pm.shares.handleIsolatedResumeOrNextUp(w, r, inst, shareUser, shareSessionHash) {
+				return
+			}
+			if pm.shares.handleIsolatedFavoritesList(w, r, inst, shareUser, shareSessionHash) {
 				return
 			}
 		}

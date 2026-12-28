@@ -176,6 +176,9 @@ func ensureEdgeNodeSchema(ctx context.Context, conn *sql.Conn) error {
 	if err := ensureISPProbeSchema(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureAdaptiveRoutingSchema(ctx, conn); err != nil {
+		return err
+	}
 	return ensureEdgeAutoHTTPSSchema(ctx, conn)
 }
 
@@ -769,6 +772,7 @@ type edgeNodeRuntime struct {
 	db        *DB
 	pm        *ProxyManager
 	ip2region *ip2regionManager
+	adaptive  *userAdaptiveRoutingRuntime
 
 	mu                   sync.RWMutex
 	master               masterNodeState
@@ -800,6 +804,7 @@ func newEdgeNodeRuntime(db *DB, pm *ProxyManager, ip2 *ip2regionManager) *edgeNo
 		db:               db,
 		pm:               pm,
 		ip2region:        ip2,
+		adaptive:         newUserAdaptiveRoutingRuntime(db),
 		nodes:            make(map[int64]*edgeNodeLiveState),
 		routes:           make(map[string][]ispRouteRule),
 		blocked:          make(map[string]bool),
@@ -1090,6 +1095,9 @@ func (rt *edgeNodeRuntime) reload() error {
 	rt.edgeBindClientIP = edgeBindClientIP
 	rt.edgeBindClientIPMode = edgeBindClientIPMode
 	rt.ispProbe = ispProbeCfg
+	if rt.adaptive != nil {
+		rt.adaptive.reloadConfigOnly()
+	}
 	return nil
 }
 
@@ -1403,19 +1411,25 @@ func pickBalanceCandidateLocked(
 // client IP's ISP without mutating any session or round-robin state (safe for
 // policy checks and diagnostics).
 func (rt *edgeNodeRuntime) selectNodeForIP(clientIP string) edgeRouteDecision {
-	return rt.selectNodeForIPInternal(clientIP, "", false)
+	return rt.selectNodeForIPInternal(clientIP, "", 0, false)
 }
 
 // selectNodeForDispatch picks a node for live media playback when no share token
 // is present (e.g. direct admin playback or tests).
 func (rt *edgeNodeRuntime) selectNodeForDispatch(clientIP string) edgeRouteDecision {
-	return rt.selectNodeForIPInternal(clientIP, "", true)
+	return rt.selectNodeForIPInternal(clientIP, "", 0, true)
 }
 
 // selectNodeForSessionDispatch picks a node for a share-user playback session,
 // respecting active watching session stickiness and global per-node session caps.
 func (rt *edgeNodeRuntime) selectNodeForSessionDispatch(clientIP, shareTokenHash string) edgeRouteDecision {
-	return rt.selectNodeForIPInternal(clientIP, shareTokenHash, true)
+	return rt.selectNodeForIPInternal(clientIP, shareTokenHash, 0, true)
+}
+
+// selectNodeForUserSessionDispatch picks a node for a share-user playback session,
+// applying per-user adaptive quality tiers on top of priority/balance scheduling.
+func (rt *edgeNodeRuntime) selectNodeForUserSessionDispatch(clientIP, shareTokenHash string, shareUserID int64) edgeRouteDecision {
+	return rt.selectNodeForIPInternal(clientIP, shareTokenHash, shareUserID, true)
 }
 
 // nodeDecisionByID returns a routable edge decision for a specific node ID.
@@ -1495,46 +1509,54 @@ func (rt *edgeNodeRuntime) lookupISPGroup(clientIP string) string {
 }
 
 func (rt *edgeNodeRuntime) selectEgressTargetLocked(group string, watchingCounts map[int64]int, hasShareCounts bool, now time.Time) (edgeRouteDecision, int64) {
+	return rt.selectEgressTargetForUserLocked(group, 0, watchingCounts, hasShareCounts, now)
+}
+
+func (rt *edgeNodeRuntime) selectEgressTargetForUserLocked(group string, shareUserID int64, watchingCounts map[int64]int, hasShareCounts bool, now time.Time) (edgeRouteDecision, int64) {
 	decision := edgeRouteDecision{
-		ISPGroup: group,
-		ISPLabel: ispGroupLabel(group),
-		NodeID:   0,
-		NodeName: rt.masterDisplayNameLocked(),
+		ISPGroup:             group,
+		ISPLabel:             ispGroupLabel(group),
+		NodeID:               0,
+		NodeName:             rt.masterDisplayNameLocked(),
 		balanceOrderRevision: rt.balanceOrderRevisions[group],
 	}
 	rules := rt.routes[group]
 	strategy := rt.strategyForGroupLocked(group)
-	if strategy == ispStrategyBalance {
-		candidates := make([]balanceCandidate, 0, len(rules))
-		for _, rule := range rules {
-			if !rule.Enabled || !rule.isScheduledActiveAt(now) {
-				continue
-			}
-			if rule.NodeID == 0 {
-				if rt.masterQuotaExceededLocked() {
-					continue
-				}
-				candidates = append(candidates, balanceCandidate{
-					nodeID:            0,
-					name:              decision.NodeName,
-					maxBalanceStreams: rt.master.maxBalanceStreams,
-					fallbackStreams:   watchingCounts[0],
-				})
-				continue
-			}
-			node := rt.nodes[rule.NodeID]
-			if node != nil && node.routableForGroupAt(group, now) && node.supportsEgressControl() {
-				candidates = append(candidates, balanceCandidate{
-					nodeID:            node.id,
-					name:              node.name,
-					publicURL:         node.publicURL(),
-					token:             node.tokenPlain,
-					maxBalanceStreams: node.maxBalanceStreams,
-					fallbackStreams:   node.activeStreams,
-				})
-			}
+	candidates := make([]balanceCandidate, 0, len(rules))
+	for _, rule := range rules {
+		if !rule.Enabled || !rule.isScheduledActiveAt(now) {
+			continue
 		}
-		if chosen := pickBalanceCandidateLocked(candidates, watchingCounts, hasShareCounts, 0, false); chosen != nil {
+		if rule.NodeID == 0 {
+			if rt.masterQuotaExceededLocked() {
+				continue
+			}
+			candidates = append(candidates, balanceCandidate{
+				nodeID:            0,
+				name:              decision.NodeName,
+				maxBalanceStreams: rt.master.maxBalanceStreams,
+				fallbackStreams:   watchingCounts[0],
+			})
+			continue
+		}
+		node := rt.nodes[rule.NodeID]
+		if node != nil && node.routableForGroupAt(group, now) && node.supportsEgressControl() {
+			candidates = append(candidates, balanceCandidate{
+				nodeID:            node.id,
+				name:              node.name,
+				publicURL:         node.publicURL(),
+				token:             node.tokenPlain,
+				maxBalanceStreams: node.maxBalanceStreams,
+				fallbackStreams:   node.activeStreams,
+			})
+		}
+	}
+	if len(candidates) == 0 {
+		return decision, -1
+	}
+	if strategy == ispStrategyBalance {
+		filtered, _ := rt.adaptive.filterBalanceCandidates(candidates, shareUserID, group, 0, false, now)
+		if chosen := pickBalanceCandidateLocked(filtered, watchingCounts, hasShareCounts, 0, false); chosen != nil {
 			if chosen.nodeID == 0 {
 				return decision, -1
 			}
@@ -1547,33 +1569,26 @@ func (rt *edgeNodeRuntime) selectEgressTargetLocked(group string, watchingCounts
 		return decision, -1
 	}
 
-	for _, rule := range rules {
-		if !rule.Enabled || !rule.isScheduledActiveAt(now) {
-			continue
-		}
-		if rule.NodeID == 0 {
-			// Soft-deprioritize Master when it has exceeded its traffic quota;
-			// if no online egress-capable edge node is available, fall back to Master below.
-			if rt.masterQuotaExceededLocked() {
-				continue
-			}
+	if chosen := rt.adaptive.pickPriorityCandidate(candidates, shareUserID, group, now); chosen != nil {
+		if chosen.nodeID == 0 {
 			return decision, -1
 		}
-		node := rt.nodes[rule.NodeID]
-		if node != nil && node.routableForGroupAt(group, now) && node.supportsEgressControl() {
-			decision.NodeID = node.id
-			decision.NodeName = node.name
-			decision.PublicURL = node.publicURL()
-			decision.Token = node.tokenPlain
-			return decision, node.id
-		}
+		decision.NodeID = chosen.nodeID
+		decision.NodeName = chosen.name
+		decision.PublicURL = chosen.publicURL
+		decision.Token = chosen.token
+		return decision, chosen.nodeID
 	}
 	return decision, -1
 }
 
 // selectEgressDecision picks the best online egress-capable node (or master = -1)
 // for a client IP in edge_full mode.
-func (rt *edgeNodeRuntime) selectEgressDecision(clientIP string, _ bool) (edgeRouteDecision, int64) {
+func (rt *edgeNodeRuntime) selectEgressDecision(clientIP string, advanceRR bool) (edgeRouteDecision, int64) {
+	return rt.selectEgressDecisionForUser(clientIP, 0, advanceRR)
+}
+
+func (rt *edgeNodeRuntime) selectEgressDecisionForUser(clientIP string, shareUserID int64, _ bool) (edgeRouteDecision, int64) {
 	group := rt.lookupISPGroup(clientIP)
 	if rt == nil {
 		return edgeRouteDecision{ISPGroup: group, ISPLabel: ispGroupLabel(group), NodeID: 0, NodeName: defaultMasterNodeName}, -1
@@ -1587,7 +1602,7 @@ func (rt *edgeNodeRuntime) selectEgressDecision(clientIP string, _ bool) (edgeRo
 	}
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
-	return rt.selectEgressTargetLocked(group, watchingCounts, hasShareCounts, now)
+	return rt.selectEgressTargetForUserLocked(group, shareUserID, watchingCounts, hasShareCounts, now)
 }
 
 type edgeHandoffEval struct {
@@ -1632,6 +1647,10 @@ func (rt *edgeNodeRuntime) balanceNodeHasSpareCapacityLocked(ruleNodeID int64, w
 // seamlessly hand off from currentNodeID (-1=master, >0=edge) to a better node
 // for clientIP while respecting balance/auto stability and egress capability.
 func (rt *edgeNodeRuntime) evaluateEdgeFullHandoff(clientIP string, currentNodeID int64, currentISPGroup string, seenOrderRevision int64, tokenHash string) edgeHandoffEval {
+	return rt.evaluateEdgeFullHandoffForUser(clientIP, 0, currentNodeID, currentISPGroup, seenOrderRevision, tokenHash)
+}
+
+func (rt *edgeNodeRuntime) evaluateEdgeFullHandoffForUser(clientIP string, shareUserID int64, currentNodeID int64, currentISPGroup string, seenOrderRevision int64, tokenHash string) edgeHandoffEval {
 	group := rt.lookupISPGroup(clientIP)
 	eval := edgeHandoffEval{
 		clientISPGroup: group,
@@ -1676,7 +1695,7 @@ func (rt *edgeNodeRuntime) evaluateEdgeFullHandoff(clientIP string, currentNodeI
 	}
 
 	ispChanged := currentISPGroup != "" && group != currentISPGroup
-	eval.targetDecision, eval.targetLockedID = rt.selectEgressTargetLocked(group, watchingCounts, hasShareCounts, now)
+	eval.targetDecision, eval.targetLockedID = rt.selectEgressTargetForUserLocked(group, shareUserID, watchingCounts, hasShareCounts, now)
 	eval.reorderPending = eval.strategy == ispStrategyBalance && !ispChanged && eval.targetDecision.balanceOrderRevision > seenOrderRevision
 
 	if currentNodeID == 0 || eval.targetLockedID == currentNodeID {
@@ -1696,6 +1715,21 @@ func (rt *edgeNodeRuntime) evaluateEdgeFullHandoff(clientIP string, currentNodeI
 		eval.shouldHandoff = true
 		eval.reason = "isp_changed"
 		return eval
+	}
+	// If the user's current egress node degraded in the active time bucket (offpeak/peak)
+	// while a healthier node is available, seamlessly hand off when idle.
+	if rt.adaptive != nil && shareUserID > 0 && rt.adaptive.isEnabled() {
+		targetRuleNodeID := eval.targetLockedID
+		if targetRuleNodeID < 0 {
+			targetRuleNodeID = 0
+		}
+		_, curTier := rt.adaptive.scoreFor(shareUserID, group, ruleNodeID, now)
+		_, tgtTier := rt.adaptive.scoreFor(shareUserID, group, targetRuleNodeID, now)
+		if curTier > 0 && tgtTier < curTier {
+			eval.shouldHandoff = true
+			eval.reason = "adaptive_node_degraded"
+			return eval
+		}
 	}
 	if eval.reorderPending {
 		eval.shouldHandoff = true
@@ -1734,7 +1768,7 @@ func (rt *edgeNodeRuntime) evaluateEdgeFullHandoff(clientIP string, currentNodeI
 	return eval
 }
 
-func (rt *edgeNodeRuntime) selectNodeForIPInternal(clientIP, shareTokenHash string, _ bool) edgeRouteDecision {
+func (rt *edgeNodeRuntime) selectNodeForIPInternal(clientIP, shareTokenHash string, shareUserID int64, _ bool) edgeRouteDecision {
 	decision := edgeRouteDecision{
 		ISPGroup: ispGroupOther,
 		ISPLabel: ispGroupLabel(ispGroupOther),
@@ -1760,7 +1794,7 @@ func (rt *edgeNodeRuntime) selectNodeForIPInternal(clientIP, shareTokenHash stri
 	// Fetch share watching counts & session stickiness BEFORE acquiring rt.mu
 	// to guarantee zero lock inversion between edges.mu and shares.mu.
 	var watchingCounts map[int64]int
-	var hasShareCounts bool
+	hasShareCounts := false
 	var stickyNodeID int64
 	var hasSticky bool
 	if rt.pm != nil && rt.pm.shares != nil {
@@ -1792,73 +1826,61 @@ func (rt *edgeNodeRuntime) selectNodeForIPInternal(clientIP, shareTokenHash stri
 	}
 	rules := rt.routes[decision.ISPGroup]
 	strategy := rt.strategyForGroupLocked(decision.ISPGroup)
-	if strategy == ispStrategyBalance {
-		candidates := make([]balanceCandidate, 0, len(rules))
-		for _, rule := range rules {
-			if !rule.Enabled || !rule.isScheduledActiveAt(now) {
-				continue
-			}
-			if rule.NodeID == 0 {
-				if rt.masterQuotaExceededLocked() {
-					continue
-				}
-				candidates = append(candidates, balanceCandidate{
-					nodeID:            0,
-					name:              masterName,
-					maxBalanceStreams: rt.master.maxBalanceStreams,
-					fallbackStreams:   watchingCounts[0],
-				})
-				continue
-			}
-			node := rt.nodes[rule.NodeID]
-			if node != nil && node.routableForGroupAt(decision.ISPGroup, now) {
-				candidates = append(candidates, balanceCandidate{
-					nodeID:            node.id,
-					name:              node.name,
-					publicURL:         node.publicURL(),
-					token:             node.tokenPlain,
-					maxBalanceStreams: node.maxBalanceStreams,
-					fallbackStreams:   node.activeStreams,
-				})
-			}
+	candidates := make([]balanceCandidate, 0, len(rules))
+	for _, rule := range rules {
+		if !rule.Enabled || !rule.isScheduledActiveAt(now) {
+			continue
 		}
-		if chosen := pickBalanceCandidateLocked(candidates, watchingCounts, hasShareCounts, stickyNodeID, hasSticky); chosen != nil {
+		if rule.NodeID == 0 {
+			if rt.masterQuotaExceededLocked() {
+				continue
+			}
+			candidates = append(candidates, balanceCandidate{
+				nodeID:            0,
+				name:              masterName,
+				maxBalanceStreams: rt.master.maxBalanceStreams,
+				fallbackStreams:   watchingCounts[0],
+			})
+			continue
+		}
+		node := rt.nodes[rule.NodeID]
+		if node != nil && node.routableForGroupAt(decision.ISPGroup, now) {
+			candidates = append(candidates, balanceCandidate{
+				nodeID:            node.id,
+				name:              node.name,
+				publicURL:         node.publicURL(),
+				token:             node.tokenPlain,
+				maxBalanceStreams: node.maxBalanceStreams,
+				fallbackStreams:   node.activeStreams,
+			})
+		}
+	}
+	if len(candidates) == 0 {
+		decision.NodeID = 0
+		decision.NodeName = masterName
+		return decision
+	}
+	if strategy == ispStrategyBalance {
+		filtered, filteredSticky := rt.adaptive.filterBalanceCandidates(candidates, shareUserID, decision.ISPGroup, stickyNodeID, hasSticky, now)
+		if chosen := pickBalanceCandidateLocked(filtered, watchingCounts, hasShareCounts, stickyNodeID, filteredSticky); chosen != nil {
 			decision.NodeID = chosen.nodeID
 			decision.NodeName = chosen.name
 			decision.PublicURL = chosen.publicURL
 			decision.Token = chosen.token
 			return decision
 		}
-		// Always fall back to Master if every enabled node in the group is unavailable.
 		decision.NodeID = 0
 		decision.NodeName = masterName
 		return decision
 	}
 
-	for _, rule := range rules {
-		if !rule.Enabled || !rule.isScheduledActiveAt(now) {
-			continue
-		}
-		if rule.NodeID == 0 {
-			// Soft-deprioritize Master when it exceeds its traffic quota; if no
-			// online edge node exists in this group, Master still serves as fallback.
-			if rt.masterQuotaExceededLocked() {
-				continue
-			}
-			decision.NodeID = 0
-			decision.NodeName = masterName
-			return decision
-		}
-		node := rt.nodes[rule.NodeID]
-		if node != nil && node.routableForGroupAt(decision.ISPGroup, now) {
-			decision.NodeID = node.id
-			decision.NodeName = node.name
-			decision.PublicURL = node.publicURL()
-			decision.Token = node.tokenPlain
-			return decision
-		}
+	if chosen := rt.adaptive.pickPriorityCandidate(candidates, shareUserID, decision.ISPGroup, now); chosen != nil {
+		decision.NodeID = chosen.nodeID
+		decision.NodeName = chosen.name
+		decision.PublicURL = chosen.publicURL
+		decision.Token = chosen.token
+		return decision
 	}
-	// Always fall back to Master if every configured edge node is unavailable.
 	decision.NodeID = 0
 	decision.NodeName = masterName
 	return decision
@@ -2524,9 +2546,13 @@ func (a *App) handleEdgeNodeByID(w http.ResponseWriter, r *http.Request) {
 				a.jsonErr(w, http.StatusInternalServerError, "删除失败")
 				return
 			}
+			_, _ = tx.Exec(`DELETE FROM user_node_quality WHERE node_id=?`, id)
 			if err := tx.Commit(); err != nil {
 				a.jsonErr(w, http.StatusInternalServerError, "删除失败")
 				return
+			}
+			if a.pm != nil && a.pm.edges != nil && a.pm.edges.adaptive != nil {
+				_, _ = a.pm.edges.adaptive.clearScores(0, id)
 			}
 			if a.pm != nil && a.pm.edges != nil {
 				_ = a.pm.edges.reload()
@@ -2682,6 +2708,11 @@ func (a *App) buildISPRoutesPayload() map[string]any {
 	edgeBindClientIP := true
 	edgeBindClientIPMode := edgeIPModeCompatible
 	legacyIPCheckNodes := 0
+	adaptiveEnabled := true
+	adaptivePeakStart := adaptiveDefaultPeakStart
+	adaptivePeakEnd := adaptiveDefaultPeakEnd
+	adaptiveCurBucket := adaptiveBucketOffpeak
+	adaptiveDegradedCount := 0
 	if a.pm != nil && a.pm.edges != nil {
 		a.pm.edges.mu.RLock()
 		blockNonMainland = a.pm.edges.blockNonMainland
@@ -2696,13 +2727,22 @@ func (a *App) buildISPRoutesPayload() map[string]any {
 			}
 		}
 		a.pm.edges.mu.RUnlock()
+		if a.pm.edges.adaptive != nil {
+			adaptiveEnabled, adaptivePeakStart, adaptivePeakEnd, adaptiveCurBucket, adaptiveDegradedCount = a.pm.edges.adaptive.settingsSnapshot(routeScheduleNow())
+		}
 	}
 	return map[string]any{
-		"block_non_mainland":  blockNonMainland,
-		"edge_bind_client_ip": edgeBindClientIP,
+		"block_non_mainland":      blockNonMainland,
+		"edge_bind_client_ip":     edgeBindClientIP,
 		"edge_bind_client_ip_mode": edgeBindClientIPMode,
-		"legacy_ip_check_nodes":    legacyIPCheckNodes,
-		"groups":              a.buildISPRouteGroups(),
+		"legacy_ip_check_nodes":   legacyIPCheckNodes,
+		"user_adaptive_routing":   adaptiveEnabled,
+		"adaptive_peak_start":     adaptivePeakStart,
+		"adaptive_peak_end":       adaptivePeakEnd,
+		"adaptive_current_bucket": adaptiveCurBucket,
+		"adaptive_bucket_label":   adaptiveBucketLabel(adaptiveCurBucket),
+		"adaptive_degraded_count": adaptiveDegradedCount,
+		"groups":                  a.buildISPRouteGroups(),
 	}
 }
 
@@ -2868,13 +2908,16 @@ func (a *App) handleISPRoutes(w http.ResponseWriter, r *http.Request) {
 		a.jsonOK(w, a.buildISPRoutesPayload())
 	case http.MethodPut:
 		var req struct {
-			BlockNonMainland *bool   `json:"block_non_mainland"`
-			EdgeBindClientIP *bool   `json:"edge_bind_client_ip"`
+			BlockNonMainland     *bool   `json:"block_non_mainland"`
+			EdgeBindClientIP     *bool   `json:"edge_bind_client_ip"`
 			EdgeBindClientIPMode *string `json:"edge_bind_client_ip_mode"`
-			Group            string  `json:"group"`
-			Strategy         *string `json:"strategy"`
-			BlockConnect     *bool   `json:"block_connect"`
-			Nodes            []struct {
+			UserAdaptiveRouting  *bool   `json:"user_adaptive_routing"`
+			AdaptivePeakStart    *string `json:"adaptive_peak_start"`
+			AdaptivePeakEnd      *string `json:"adaptive_peak_end"`
+			Group                string  `json:"group"`
+			Strategy             *string `json:"strategy"`
+			BlockConnect         *bool   `json:"block_connect"`
+			Nodes                []struct {
 				NodeID            int64   `json:"node_id"`
 				Enabled           bool    `json:"enabled"`
 				MaxBalanceStreams *int    `json:"max_balance_streams,omitempty"`
@@ -2895,10 +2938,31 @@ func (a *App) handleISPRoutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.Group = strings.ToLower(strings.TrimSpace(req.Group))
+		hasAdaptiveOp := req.UserAdaptiveRouting != nil || req.AdaptivePeakStart != nil || req.AdaptivePeakEnd != nil
 		hasGroupOp := req.Group != "" || len(req.Nodes) > 0 || req.BlockConnect != nil || req.Strategy != nil
-		if !hasGroupOp && req.BlockNonMainland == nil && req.EdgeBindClientIP == nil && req.EdgeBindClientIPMode == nil && req.SchedulePatch == nil {
+		if !hasGroupOp && !hasAdaptiveOp && req.BlockNonMainland == nil && req.EdgeBindClientIP == nil && req.EdgeBindClientIPMode == nil && req.SchedulePatch == nil {
 			a.jsonErr(w, http.StatusBadRequest, "线路配置参数无效")
 			return
+		}
+		var adaptivePeakWindow string
+		if req.AdaptivePeakStart != nil || req.AdaptivePeakEnd != nil {
+			curStart, curEnd := adaptiveDefaultPeakStart, adaptiveDefaultPeakEnd
+			if a.pm != nil && a.pm.edges != nil && a.pm.edges.adaptive != nil {
+				_, curStart, curEnd, _, _ = a.pm.edges.adaptive.settingsSnapshot(routeScheduleNow())
+			}
+			sRaw, eRaw := curStart, curEnd
+			if req.AdaptivePeakStart != nil {
+				sRaw = *req.AdaptivePeakStart
+			}
+			if req.AdaptivePeakEnd != nil {
+				eRaw = *req.AdaptivePeakEnd
+			}
+			sNorm, eNorm, wErr := normalizeAdaptivePeakWindowInputs(sRaw, eRaw)
+			if wErr != nil {
+				a.jsonErr(w, http.StatusBadRequest, wErr.Error())
+				return
+			}
+			adaptivePeakWindow = sNorm + "-" + eNorm
 		}
 		if req.EdgeBindClientIPMode != nil && *req.EdgeBindClientIPMode != edgeIPModeCompatible && *req.EdgeBindClientIPMode != edgeIPModeStrict {
 			a.jsonErr(w, http.StatusBadRequest, "无效的从机客户端 IP 校验模式")
@@ -2991,6 +3055,26 @@ func (a *App) handleISPRoutes(w http.ResponseWriter, r *http.Request) {
 			if _, err := tx.Exec(`INSERT INTO isp_group_settings(isp_group, block_connect, strategy, updated_at) VALUES(?, 0, ?, CURRENT_TIMESTAMP) ON CONFLICT(isp_group) DO UPDATE SET strategy=excluded.strategy, updated_at=CURRENT_TIMESTAMP`,
 				edgeIPModeSetting, *req.EdgeBindClientIPMode); err != nil {
 				a.jsonErr(w, http.StatusInternalServerError, "保存从机客户端 IP 校验模式失败")
+				return
+			}
+		}
+		if hasAdaptiveOp {
+			curEnabled := true
+			curWindow := adaptiveDefaultPeakStart + "-" + adaptiveDefaultPeakEnd
+			if a.pm != nil && a.pm.edges != nil && a.pm.edges.adaptive != nil {
+				en, ps, pe, _, _ := a.pm.edges.adaptive.settingsSnapshot(routeScheduleNow())
+				curEnabled = en
+				curWindow = ps + "-" + pe
+			}
+			if req.UserAdaptiveRouting != nil {
+				curEnabled = *req.UserAdaptiveRouting
+			}
+			if adaptivePeakWindow != "" {
+				curWindow = adaptivePeakWindow
+			}
+			if _, err := tx.Exec(`INSERT INTO isp_group_settings(isp_group, block_connect, strategy, updated_at) VALUES(?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(isp_group) DO UPDATE SET block_connect=excluded.block_connect, strategy=excluded.strategy, updated_at=CURRENT_TIMESTAMP`,
+				ispSettingAdaptiveRoutingKey, sqliteBool(curEnabled), curWindow); err != nil {
+				a.jsonErr(w, http.StatusInternalServerError, "保存智能防卡顿选路配置失败")
 				return
 			}
 		}
@@ -3239,6 +3323,7 @@ type agentHeartbeatRequest struct {
 	TrafficBatchID      string                         `json:"traffic_batch_id,omitempty"`
 	TrafficReports      []agentTrafficReport           `json:"traffic_reports"`
 	IPMismatchEvents    []agentIPMismatchEvent         `json:"ip_mismatch_events,omitempty"`
+	QualityEvents       []agentQualityEvent            `json:"quality_events,omitempty"`
 }
 
 type agentHeartbeatResponse struct {
@@ -3408,6 +3493,9 @@ func (a *App) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 					sessionBytesOut[report.TokenHash] += report.BytesOut
 				}
 			}
+			if a.pm.edges != nil && a.pm.edges.adaptive != nil && report.ShareUserID > 0 && report.BytesOut > 0 {
+				a.pm.edges.adaptive.recordUserNodeTraffic(report.ShareUserID, node.id, report.BytesOut)
+			}
 		}
 		if a.pm.shares != nil {
 			for tokenHash, outBytes := range sessionBytesOut {
@@ -3430,6 +3518,23 @@ func (a *App) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.IPMismatchEvents) > 0 {
 		a.pm.edges.recordIPMismatchEvents(nodeName, req.IPMismatchEvents, now)
+	}
+	if len(req.QualityEvents) > 0 && a.pm.edges.adaptive != nil {
+		events := req.QualityEvents
+		if len(events) > 64 {
+			events = events[:64]
+		}
+		schedNow := routeScheduleNow()
+		for _, ev := range events {
+			if ev.ShareUserID <= 0 {
+				continue
+			}
+			ispGrp := a.pm.edges.lookupISPGroup(ev.ClientIP)
+			if ispGrp == "" {
+				ispGrp = ispGroupOther
+			}
+			a.pm.edges.adaptive.recordQualityEvent(ev.ShareUserID, ispGrp, nodeID, ev.Status, ev.Reason, ev.RTTMs, ev.RetransRate, ev.AvgBps, schedNow)
+		}
 	}
 
 	a.pm.edges.mu.Lock()
@@ -3641,6 +3746,9 @@ func (a *App) applyIdempotentEdgeTrafficBatch(
 		}
 		if report.ShareUserID > 0 && billed > 0 {
 			userTotals[report.ShareUserID] += billed
+		}
+		if a.pm != nil && a.pm.edges != nil && a.pm.edges.adaptive != nil && report.ShareUserID > 0 && report.BytesOut > 0 {
+			a.pm.edges.adaptive.recordUserNodeTraffic(report.ShareUserID, nodeID, report.BytesOut)
 		}
 	}
 

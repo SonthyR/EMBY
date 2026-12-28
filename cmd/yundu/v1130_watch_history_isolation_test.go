@@ -385,8 +385,8 @@ func TestV1130WatchHistoryAndPlayerIsolationE2E(t *testing.T) {
 			fav    bool
 		}{it.UserData.PlaybackPositionTicks, it.UserData.Played, it.UserData.IsFavorite}
 	}
-	if byID["movie-a"].pos != 0 || byID["movie-a"].played || !byID["movie-a"].fav {
-		t.Fatalf("movie-a for bob = %+v, want pos=0 played=false fav=true(preserved)", byID["movie-a"])
+	if byID["movie-a"].pos != 0 || byID["movie-a"].played || byID["movie-a"].fav {
+		t.Fatalf("movie-a for bob = %+v, want pos=0 played=false fav=false(isolated)", byID["movie-a"])
 	}
 	if byID["ep-99"].played {
 		t.Fatalf("ep-99 for bob should NOT inherit upstream Played=true")

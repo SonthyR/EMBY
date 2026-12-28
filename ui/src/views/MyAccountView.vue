@@ -7,6 +7,7 @@ import {
   Copy,
   Film,
   GripVertical,
+  Heart,
   History,
   LogOut,
   MonitorSmartphone,
@@ -23,7 +24,16 @@ import {
 import logo from '@/assets/logo.svg'
 import UiButton from '@/components/ui/UiButton.vue'
 import UiField from '@/components/ui/UiField.vue'
-import { meApi, type MyAccount, type MyAccountServer, type ShareSession, type WatchHistoryItem, type WatchHistoryResponse } from '@/api'
+import {
+  meApi,
+  type MyAccount,
+  type MyAccountServer,
+  type ShareFavoriteItem,
+  type ShareFavoritesResponse,
+  type ShareSession,
+  type WatchHistoryItem,
+  type WatchHistoryResponse,
+} from '@/api'
 import { logout, session } from '@/stores/session'
 import { confirm } from '@/stores/confirm'
 import { cycleTheme, themeMode } from '@/stores/theme'
@@ -49,7 +59,8 @@ const savingOrder = ref(false)
 const switchedNotice = ref<{ siteName: string; draining: boolean } | null>(null)
 const kickingSessionId = ref('')
 
-// Watch history state (with search, filters & pagination)
+// Watch history & favorites sub-view state (with search, filters & pagination)
+const librarySubTab = ref<'history' | 'favorites'>('history')
 const historyData = ref<WatchHistoryResponse | null>(null)
 const historyPreview = ref<WatchHistoryItem[]>([])
 const historyStatus = ref<'all' | 'watching' | 'played'>('all')
@@ -58,9 +69,20 @@ const historyQuery = ref('')
 const historyPage = ref(1)
 const historyBusy = ref(false)
 const historyLoading = ref(false)
+
+const favoritesData = ref<ShareFavoritesResponse | null>(null)
+const favoritesType = ref<'all' | 'movie' | 'series' | 'episode'>('all')
+const favoritesSiteId = ref<number>(0)
+const favoritesQuery = ref('')
+const favoritesPage = ref(1)
+const favoritesBusy = ref(false)
+const favoritesLoading = ref(false)
+
 let touchDragActive = false
 let historyReqGen = 0
 let historySearchTimer: ReturnType<typeof setTimeout> | undefined
+let favoritesReqGen = 0
+let favoritesSearchTimer: ReturnType<typeof setTimeout> | undefined
 let meReqGen = 0
 
 async function loadHistory(resetPage = false) {
@@ -113,6 +135,119 @@ function stepHistoryPage(delta: number) {
   if (next < 1 || next > historyTotalPages.value) return
   historyPage.value = next
   loadHistory(false)
+}
+
+async function loadFavorites(resetPage = false) {
+  if (typeof meApi.favorites !== 'function') return
+  if (resetPage) favoritesPage.value = 1
+  const gen = ++favoritesReqGen
+  favoritesLoading.value = true
+  try {
+    const res = await meApi.favorites({
+      site_id: favoritesSiteId.value || undefined,
+      type: favoritesType.value,
+      q: favoritesQuery.value.trim() || undefined,
+      limit: HISTORY_PAGE_SIZE,
+      offset: (favoritesPage.value - 1) * HISTORY_PAGE_SIZE,
+    })
+    if (gen !== favoritesReqGen) return
+    favoritesData.value = res
+  } catch {
+    /* ignore transient favorites fetch errors */
+  } finally {
+    if (gen === favoritesReqGen) favoritesLoading.value = false
+  }
+}
+
+watch(favoritesQuery, () => {
+  clearTimeout(favoritesSearchTimer)
+  favoritesSearchTimer = setTimeout(() => {
+    loadFavorites(true)
+  }, 240)
+})
+
+function setFavoritesType(next: 'all' | 'movie' | 'series' | 'episode') {
+  if (favoritesType.value === next) return
+  favoritesType.value = next
+  loadFavorites(true)
+}
+
+function setFavoritesSite(siteId: number) {
+  if (favoritesSiteId.value === siteId) return
+  favoritesSiteId.value = siteId
+  loadFavorites(true)
+}
+
+const favoritesTotalPages = computed(() => Math.max(1, Math.ceil((favoritesData.value?.total || 0) / HISTORY_PAGE_SIZE)))
+
+function stepFavoritesPage(delta: number) {
+  const next = favoritesPage.value + delta
+  if (next < 1 || next > favoritesTotalPages.value) return
+  favoritesPage.value = next
+  loadFavorites(false)
+}
+
+function formatFavoriteTitle(item: ShareFavoriteItem): string {
+  if (item.item_type === 'Episode' && item.series_name) {
+    const ep = item.episode_number ? ` S${String(item.season_number || 0).padStart(2, '0')}E${String(item.episode_number).padStart(2, '0')}` : ''
+    return item.title && item.title !== item.series_name ? `${item.series_name}${ep} · ${item.title}` : `${item.series_name}${ep}`
+  }
+  return item.title || item.item_id
+}
+
+function favoriteTypeLabel(itemType: string): string {
+  switch ((itemType || '').toLowerCase()) {
+    case 'movie':
+      return '电影'
+    case 'series':
+      return '剧集'
+    case 'episode':
+      return '单集'
+    case 'season':
+      return '季'
+    case 'boxset':
+      return '合集'
+    default:
+      return itemType || '影片'
+  }
+}
+
+async function deleteFavoriteItem(item: ShareFavoriteItem) {
+  if (favoritesBusy.value || typeof meApi.deleteFavorite !== 'function') return
+  favoritesBusy.value = true
+  try {
+    await meApi.deleteFavorite(item.id)
+    toast.success('已移出想看收藏')
+    await loadFavorites(false)
+  } catch (error) {
+    toast.error(errorMessage(error, '移除失败'))
+  } finally {
+    favoritesBusy.value = false
+  }
+}
+
+async function clearAllFavorites() {
+  if (favoritesBusy.value || typeof meApi.clearFavorites !== 'function') return
+  const scopeLabel = favoritesSiteId.value ? '当前筛选站点的收藏记录' : '全部想看收藏'
+  if (
+    !(await confirm({
+      title: `清空${scopeLabel}？`,
+      message: '清空后会同步移除你在云渡保存的跨服收藏 / 想看清单，此操作无法撤销。',
+      confirmText: '清空',
+      danger: true,
+    }))
+  )
+    return
+  favoritesBusy.value = true
+  try {
+    await meApi.clearFavorites(favoritesSiteId.value || undefined)
+    toast.success('已清空想看收藏')
+    await loadFavorites(true)
+  } catch (error) {
+    toast.error(errorMessage(error, '清空失败'))
+  } finally {
+    favoritesBusy.value = false
+  }
 }
 
 function formatTicksTime(ticks: number): string {
@@ -227,6 +362,7 @@ async function load() {
     me.value = fresh
     loadError.value = ''
     loadHistory(false)
+    loadFavorites(false)
   } catch (error) {
     if (gen !== meReqGen) return
     loadError.value = errorMessage(error, '读取失败')
@@ -241,6 +377,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearInterval(timer)
   clearTimeout(historySearchTimer)
+  clearTimeout(favoritesSearchTimer)
 })
 
 const headline = computed(() => {
@@ -750,14 +887,55 @@ async function changePassword() {
               </div>
             </div>
 
-            <!-- Tab 2: Personal Watch History -->
+            <!-- Tab 2: Personal Watch History & Cross-Server Favorites -->
             <div v-else-if="activeTab === 'history'" class="tab-pane watch-history-section">
+              <div class="sub-switch-bar">
+                <div class="sub-seg" role="tablist" aria-label="观影记录与收藏切换">
+                  <button
+                    type="button"
+                    role="tab"
+                    :aria-selected="librarySubTab === 'history'"
+                    :class="{ on: librarySubTab === 'history' }"
+                    @click="librarySubTab = 'history'"
+                  >
+                    <History />
+                    <span>观影记录</span>
+                    <span v-if="historyData?.summary?.total_items" class="sub-cnt num">{{ historyData.summary.total_items }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    :aria-selected="librarySubTab === 'favorites'"
+                    :class="{ on: librarySubTab === 'favorites' }"
+                    @click="librarySubTab = 'favorites'"
+                  >
+                    <Heart />
+                    <span>想看收藏</span>
+                    <span v-if="favoritesData?.summary?.total_items" class="sub-cnt num">{{ favoritesData.summary.total_items }}</span>
+                  </button>
+                </div>
+                <div class="wh-head-right">
+                  <span v-if="me.isolate_watch_history || historyData?.isolate_watch_history" class="dm-badge">{{ librarySubTab === 'favorites' ? '跨服统一 · 收藏独立' : '跨服统一 · 进度独立' }}</span>
+                  <UiButton
+                    v-if="librarySubTab === 'history' && historyData?.summary?.total_items"
+                    variant="ghost"
+                    size="sm"
+                    :disabled="historyBusy"
+                    @click="clearAllHistory"
+                  >清空</UiButton>
+                  <UiButton
+                    v-else-if="librarySubTab === 'favorites' && favoritesData?.summary?.total_items"
+                    variant="ghost"
+                    size="sm"
+                    :disabled="favoritesBusy"
+                    @click="clearAllFavorites"
+                  >清空</UiButton>
+                </div>
+              </div>
+
+              <template v-if="librarySubTab === 'history'">
               <div class="block-head">
                 <h2 class="dm-heading"><History />我的观影记录</h2>
-                <div class="wh-head-right">
-                  <span v-if="me.isolate_watch_history || historyData?.isolate_watch_history" class="dm-badge">跨服统一 · 进度独立</span>
-                  <UiButton v-if="historyData?.summary?.total_items" variant="ghost" size="sm" :disabled="historyBusy" @click="clearAllHistory">清空</UiButton>
-                </div>
               </div>
               <p class="faint hint">
                 {{
@@ -854,6 +1032,92 @@ async function changePassword() {
                   <UiButton size="sm" variant="secondary" :disabled="historyPage >= historyTotalPages || historyLoading" @click="stepHistoryPage(1)">下一页</UiButton>
                 </div>
               </div>
+              </template>
+
+              <template v-else>
+                <div class="block-head">
+                  <h2 class="dm-heading"><Heart class="fav-heart-ico" />我的想看收藏</h2>
+                </div>
+                <p class="faint hint">
+                  {{
+                    me.isolate_watch_history || favoritesData?.isolate_watch_history
+                      ? '跨服统一收藏 / 想看清单：在任意服务器点击 ❤️ 收藏影片或剧集，切到其他服后在客户端「收藏」栏自动同步显示，不与共用账号互相干扰。'
+                      : '你在各服务器点击收藏的影片与剧集清单，换服或删站后依然保留。'
+                  }}
+                </p>
+
+                <div v-if="favoritesData?.summary?.total_items" class="wh-stats">
+                  <div><span class="wh-stat-label">累计收藏</span><strong class="num">{{ favoritesData.summary.total_items }} 项</strong></div>
+                  <div><span class="wh-stat-label">电影</span><strong class="num accent">{{ favoritesData.summary.movie_count }}</strong></div>
+                  <div><span class="wh-stat-label">剧集</span><strong class="num good">{{ favoritesData.summary.series_count }}</strong></div>
+                  <div><span class="wh-stat-label">单集 / 其他</span><strong class="num">{{ favoritesData.summary.episode_count + favoritesData.summary.other_count }}</strong></div>
+                </div>
+
+                <div v-if="favoritesData?.summary?.total_items" class="wh-filters">
+                  <label class="wh-search">
+                    <Search />
+                    <input v-model="favoritesQuery" type="search" placeholder="搜索我收藏的片名或剧集…" aria-label="搜索想看收藏" />
+                  </label>
+                  <div class="wh-filter-right">
+                    <div class="wh-pills">
+                      <button type="button" class="wh-pill" :class="{ active: favoritesType === 'all' }" @click="setFavoritesType('all')">全部</button>
+                      <button type="button" class="wh-pill" :class="{ active: favoritesType === 'movie' }" @click="setFavoritesType('movie')">电影</button>
+                      <button type="button" class="wh-pill" :class="{ active: favoritesType === 'series' }" @click="setFavoritesType('series')">剧集</button>
+                      <button type="button" class="wh-pill" :class="{ active: favoritesType === 'episode' }" @click="setFavoritesType('episode')">单集</button>
+                    </div>
+                    <select
+                      v-if="(favoritesData.sites?.length || 0) > 1"
+                      class="wh-site-select"
+                      :value="favoritesSiteId"
+                      aria-label="按来源站点筛选收藏"
+                      @change="setFavoritesSite(Number(($event.target as HTMLSelectElement).value))"
+                    >
+                      <option :value="0">全部站点</option>
+                      <option v-for="s in favoritesData.sites" :key="s.site_id" :value="s.site_id">{{ s.site_name }} ({{ s.count }})</option>
+                    </select>
+                  </div>
+                </div>
+
+                <ul v-if="favoritesData?.items?.length" class="wh-list">
+                  <li v-for="item in favoritesData.items" :key="item.id" class="wh-item">
+                    <Heart class="wh-ico fav-heart-ico" />
+                    <div class="wh-main">
+                      <div class="wh-title-row">
+                        <span class="wh-title" :title="formatFavoriteTitle(item)">{{ formatFavoriteTitle(item) }}</span>
+                        <span class="wh-type-tag">{{ favoriteTypeLabel(item.item_type) }}</span>
+                        <span class="wh-site-tag">{{ item.site_name }}</span>
+                      </div>
+                      <div class="wh-meta">
+                        <span v-if="item.production_year">{{ item.production_year }} 年</span>
+                        <span v-if="item.favorited_at" class="faint">{{ item.production_year ? ' · ' : '' }}收藏于 {{ relativeTime(item.favorited_at) }}</span>
+                      </div>
+                    </div>
+                    <div class="wh-actions">
+                      <button
+                        type="button"
+                        class="wh-act-btn del"
+                        :disabled="favoritesBusy"
+                        title="移出收藏清单"
+                        aria-label="移出收藏清单"
+                        @click="deleteFavoriteItem(item)"
+                      >
+                        <Trash2 />
+                      </button>
+                    </div>
+                  </li>
+                </ul>
+                <p v-else class="faint none">
+                  {{ favoritesQuery || favoritesType !== 'all' || favoritesSiteId ? '没有符合条件的收藏项' : '暂无收藏内容，在 Emby 客户端点击 ❤️ 收藏后会自动跨服同步到这里。' }}
+                </p>
+
+                <div v-if="favoritesData && favoritesData.total > HISTORY_PAGE_SIZE" class="wh-pager">
+                  <span class="faint num">共 {{ favoritesData.total }} 项 · 第 {{ favoritesPage }} / {{ favoritesTotalPages }} 页</span>
+                  <div class="pager-btns">
+                    <UiButton size="sm" variant="secondary" :disabled="favoritesPage <= 1 || favoritesLoading" @click="stepFavoritesPage(-1)">上一页</UiButton>
+                    <UiButton size="sm" variant="secondary" :disabled="favoritesPage >= favoritesTotalPages || favoritesLoading" @click="stepFavoritesPage(1)">下一页</UiButton>
+                  </div>
+                </div>
+              </template>
             </div>
 
             <!-- Tab 3: Devices -->
@@ -1218,7 +1482,45 @@ h2 { margin: 0; font-size: 15.5px; font-weight: 700; letter-spacing: -0.015em; }
 .addr { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; }
 .addr .mono { overflow-wrap: anywhere; }
 
-/* Watch History Tab */
+/* Watch History & Favorites Tab */
+.sub-switch-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.sub-seg {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+.sub-seg button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 31px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.sub-seg button svg { width: 13.5px; height: 13.5px; }
+.sub-seg button.on { background: var(--surface); color: var(--text); box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08); }
+.sub-cnt {
+  padding: 0 6px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+}
+.fav-heart-ico { color: #e11d48 !important; }
+.wh-type-tag { flex: 0 0 auto; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 600; }
 .dm-heading { display: inline-flex; align-items: center; gap: 7px; }
 .dm-heading svg { width: 17px; height: 17px; color: var(--accent); }
 .dm-badge { padding: 3px 10px; border-radius: 999px; background: var(--good-soft); color: var(--good); font-size: 11.5px; font-weight: 600; }

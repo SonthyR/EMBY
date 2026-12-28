@@ -294,7 +294,8 @@ func buildEpisodeMediaKey(seriesKey string, seasonNum, episodeNum int) string {
 }
 
 func buildCanonicalMediaKey(itemType, title string, year int, tmdbID, imdbID, seriesTMDB, seriesIMDB, seriesName string, seasonNum, episodeNum int, siteID int64, itemID string) string {
-	if strings.EqualFold(strings.TrimSpace(itemType), "Episode") {
+	switch strings.ToLower(strings.TrimSpace(itemType)) {
+	case "episode":
 		sKey := buildCanonicalSeriesKey(seriesTMDB, seriesIMDB, seriesName)
 		if epKey := buildEpisodeMediaKey(sKey, seasonNum, episodeNum); epKey != "" {
 			return epKey
@@ -304,6 +305,32 @@ func buildCanonicalMediaKey(itemType, title string, year int, tmdbID, imdbID, se
 		}
 		if id := strings.ToLower(normalizeProviderID(imdbID)); id != "" {
 			return "ep:imdb:" + id
+		}
+		return tempWatchMediaKey(siteID, itemID)
+	case "series":
+		if sKey := buildCanonicalSeriesKey(firstNonEmptyString(tmdbID, seriesTMDB), firstNonEmptyString(imdbID, seriesIMDB), firstNonEmptyString(title, seriesName)); sKey != "" {
+			return sKey
+		}
+		return tempWatchMediaKey(siteID, itemID)
+	case "season":
+		sKey := buildCanonicalSeriesKey(seriesTMDB, seriesIMDB, seriesName)
+		sNum := seasonNum
+		if sNum <= 0 {
+			sNum = episodeNum
+		}
+		if sKey != "" && sNum > 0 {
+			return fmt.Sprintf("season:%s:s%d", sKey, sNum)
+		}
+		return tempWatchMediaKey(siteID, itemID)
+	case "boxset":
+		if id := normalizeProviderID(tmdbID); id != "" {
+			return "boxset:tmdb:" + id
+		}
+		if id := strings.ToLower(normalizeProviderID(imdbID)); id != "" {
+			return "boxset:imdb:" + id
+		}
+		if norm := normalizeWatchKeyText(title); norm != "" {
+			return "boxset:name:" + norm
 		}
 		return tempWatchMediaKey(siteID, itemID)
 	}
@@ -2324,10 +2351,11 @@ func (rt *shareUserRuntime) handleIsolatedWatchWrite(w http.ResponseWriter, r *h
 				rt.pm.homeMetadataCache.clear()
 			}
 			rt.scheduleWatchMetadataLookup(watchCtx, inst, tokenHash, user.id, siteID, itemID, r.UserAgent(), played)
+			isFav := rt.db.isShareFavoriteForSiteItem(user.id, siteID, itemID)
 			ud := map[string]any{
 				"PlaybackPositionTicks": int64(0),
 				"PlayCount":             rec.PlayCount,
-				"IsFavorite":            false,
+				"IsFavorite":            isFav,
 				"Played":                rec.Played,
 				"Key":                   itemID,
 			}
@@ -2631,6 +2659,7 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 	}
 
 	watchIdx, _ := rt.db.loadUserWatchIndexForSite(user.id, inst.Site.ID)
+	favIdx, _ := rt.db.loadUserFavoritesIndexForSite(user.id, inst.Site.ID)
 	var virtualServerID string
 	if routeUserID, isPersonal := shareRouteUserFromContext(r.Context()); isPersonal {
 		virtualServerID = rt.personalVirtualServerID(routeUserID)
@@ -2643,8 +2672,8 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 		if !found {
 			continue
 		}
-		if _, entry := applyIsolatedUserDataToItem(m, watchIdx); entry != nil {
-			newlyMapped = append(newlyMapped, *entry)
+		if _, entries := applyIsolatedUserDataToItem(m, watchIdx, favIdx); len(entries) > 0 {
+			newlyMapped = append(newlyMapped, entries...)
 		}
 		if virtualServerID != "" {
 			if _, has := m["ServerId"]; has {
@@ -2784,6 +2813,7 @@ func (rt *shareUserRuntime) rewriteIsolatedUserDataResponse(resp *http.Response,
 		resp.Body = io.NopCloser(bytes.NewReader(rawBody))
 		return nil
 	}
+	favIdx, _ := rt.db.loadUserFavoritesIndexForSite(user.id, siteID)
 
 	changed := false
 	var newlyMapped []watchSiteMapEntry
@@ -2791,10 +2821,10 @@ func (rt *shareUserRuntime) rewriteIsolatedUserDataResponse(resp *http.Response,
 		if idStr, _ := m["Id"].(string); idStr == "" || isShareSwitchAnyVirtualID(idStr) || isShareProfileAnyVirtualID(idStr) {
 			continue
 		}
-		if didChange, mapEntry := applyIsolatedUserDataToItem(m, watchIdx); didChange {
+		if didChange, mapEntries := applyIsolatedUserDataToItem(m, watchIdx, favIdx); didChange {
 			changed = true
-			if mapEntry != nil {
-				newlyMapped = append(newlyMapped, *mapEntry)
+			if len(mapEntries) > 0 {
+				newlyMapped = append(newlyMapped, mapEntries...)
 			}
 		}
 	}
@@ -2855,40 +2885,54 @@ func collectEmbyItemMaps(parsed any) []map[string]any {
 	return nil
 }
 
-func applyIsolatedUserDataToItem(item map[string]any, watchIdx *userWatchIndex) (bool, *watchSiteMapEntry) {
+func applyIsolatedUserDataToItem(item map[string]any, watchIdx *userWatchIndex, favIdx *userFavoritesIndex) (bool, []watchSiteMapEntry) {
 	idStr, _ := item["Id"].(string)
 	if idStr == "" {
 		return false, nil
 	}
-	rec, hasRec, newlyMapped := watchIdx.matchEmbyItem(item)
-	var mapEntry *watchSiteMapEntry
-	if hasRec && newlyMapped && rec.MediaKey != "" {
-		mapEntry = &watchSiteMapEntry{MediaKey: rec.MediaKey, ItemID: idStr}
+	rec, hasRec, newlyMappedWatch := watchIdx.matchEmbyItem(item)
+	favRec, isFav, newlyMappedFav := favIdx.matchEmbyItem(item)
+
+	var mapEntries []watchSiteMapEntry
+	if hasRec && newlyMappedWatch && rec.MediaKey != "" {
+		mapEntries = append(mapEntries, watchSiteMapEntry{MediaKey: rec.MediaKey, ItemID: idStr})
+	}
+	if isFav && newlyMappedFav && favRec.MediaKey != "" && (!hasRec || favRec.MediaKey != rec.MediaKey) {
+		mapEntries = append(mapEntries, watchSiteMapEntry{MediaKey: favRec.MediaKey, ItemID: idStr})
 	}
 
 	ud, ok := item["UserData"].(map[string]any)
 	if !ok || ud == nil {
-		if !hasRec {
-			return false, mapEntry
+		if !hasRec && !isFav {
+			return false, mapEntries
 		}
-		ud = map[string]any{"IsFavorite": false, "Key": idStr}
+		ud = map[string]any{
+			"PlaybackPositionTicks": int64(0),
+			"Played":                false,
+			"PlayCount":             0,
+			"IsFavorite":            isFav,
+			"Key":                   idStr,
+		}
 		item["UserData"] = ud
-		applyRecordToUserDataMap(ud, rec, item)
-		return true, mapEntry
+		if hasRec {
+			applyRecordToUserDataMap(ud, rec, item)
+		}
+		return true, mapEntries
 	}
+	ud["IsFavorite"] = isFav
 	if hasRec {
 		applyRecordToUserDataMap(ud, rec, item)
-		return true, mapEntry
+		return true, mapEntries
 	}
 	// Reset shared upstream watch progress (including Series/Season UnplayedItemCount)
-	// while preserving IsFavorite and Key.
+	// and isolate IsFavorite to this user's unified favorites.
 	ud["PlaybackPositionTicks"] = int64(0)
 	ud["Played"] = false
 	ud["PlayCount"] = 0
 	delete(ud, "PlayedPercentage")
 	delete(ud, "LastPlayedDate")
 	delete(ud, "UnplayedItemCount")
-	return true, mapEntry
+	return true, mapEntries
 }
 
 func applyRecordToUserDataMap(ud map[string]any, rec ShareWatchHistoryItem, item map[string]any) {

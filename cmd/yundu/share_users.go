@@ -157,7 +157,10 @@ func ensureShareUserSchema(ctx context.Context, conn *sql.Conn) error {
 	if _, err := conn.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_share_users_route_prefix ON share_users(route_prefix) WHERE route_prefix <> ''"); err != nil {
 		return err
 	}
-	return ensureShareWatchHistorySchema(ctx, conn)
+	if err := ensureShareWatchHistorySchema(ctx, conn); err != nil {
+		return err
+	}
+	return ensureShareFavoritesSchema(ctx, conn)
 }
 
 func newSharePortalToken() (string, error) {

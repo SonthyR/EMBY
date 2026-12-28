@@ -76,6 +76,10 @@ func edgeRequestContextFrom(ctx context.Context) edgeRequestContext {
 // or -1 when explicitly bound to master. Returns errEdgeFullNodeUnavailable
 // (fail-closed) if a pinned or session-locked edge node is offline/unroutable.
 func resolveEdgeFullDecision(pm *ProxyManager, site Site, clientIP string, sessionEgressNodeID int64, advanceRR bool) (edgeRouteDecision, int64, error) {
+	return resolveEdgeFullDecisionForUser(pm, site, clientIP, 0, sessionEgressNodeID, advanceRR)
+}
+
+func resolveEdgeFullDecisionForUser(pm *ProxyManager, site Site, clientIP string, shareUserID int64, sessionEgressNodeID int64, advanceRR bool) (edgeRouteDecision, int64, error) {
 	if site.EdgeRoutingMode != edgeRoutingModeEdgeFull {
 		return edgeRouteDecision{}, 0, nil
 	}
@@ -109,7 +113,7 @@ func resolveEdgeFullDecision(pm *ProxyManager, site Site, clientIP string, sessi
 	if pm == nil || pm.edges == nil {
 		return edgeRouteDecision{NodeID: 0, NodeName: defaultMasterNodeName}, -1, nil
 	}
-	decision, lockedID := pm.edges.selectEgressDecision(clientIP, advanceRR)
+	decision, lockedID := pm.edges.selectEgressDecisionForUser(clientIP, shareUserID, advanceRR)
 	return decision, lockedID, nil
 }
 
@@ -375,6 +379,10 @@ func tryRedirectToEdgeNode(
 	if !isEdgeOffloadableMediaRequest(r) {
 		return false
 	}
+	var shareUserID int64
+	if shareUser != nil {
+		shareUserID = shareUser.id
+	}
 	var decision edgeRouteDecision
 	if site.EdgeRoutingMode == edgeRoutingModeEdgeFull {
 		edgeCtx := edgeRequestContextFrom(r.Context())
@@ -383,7 +391,15 @@ func tryRedirectToEdgeNode(
 		}
 		decision = edgeCtx.edgeFullDecision
 	} else {
-		decision = pm.edges.selectNodeForSessionDispatch(clientIP, shareTokenHash)
+		mediaKey, isStart := adaptiveDispatchMediaKey(r)
+		if pm.edges.adaptive != nil && shareUserID > 0 && isStart {
+			ispGrp := pm.edges.lookupISPGroup(clientIP)
+			pm.edges.adaptive.checkAndPenalizeRapidZeroByteRetry(shareUserID, site.ID, ispGrp, mediaKey, true, routeScheduleNow())
+		}
+		decision = pm.edges.selectNodeForUserSessionDispatch(clientIP, shareTokenHash, shareUserID)
+		if pm.edges.adaptive != nil && shareUserID > 0 && isStart {
+			pm.edges.adaptive.recordDispatch(shareUserID, site.ID, decision.ISPGroup, mediaKey, decision.NodeID, true, routeScheduleNow())
+		}
 	}
 	if decision.NodeID <= 0 {
 		if decision.NodeID == 0 && pm != nil && pm.shares != nil && shareTokenHash != "" {
@@ -461,6 +477,10 @@ func tryRedirectDynamicResourceToEdgeNode(
 		return false, ""
 	}
 	edgeCtx := edgeRequestContextFrom(r.Context())
+	var shareUserID int64
+	if edgeCtx.shareUser != nil {
+		shareUserID = edgeCtx.shareUser.id
+	}
 	var decision edgeRouteDecision
 	if site.EdgeRoutingMode == edgeRoutingModeEdgeFull {
 		if !edgeCtx.edgeFullResolved {
@@ -471,7 +491,15 @@ func tryRedirectDynamicResourceToEdgeNode(
 		}
 		decision = edgeCtx.edgeFullDecision
 	} else {
-		decision = pm.edges.selectNodeForSessionDispatch(edgeCtx.clientIP, edgeCtx.shareTokenHash)
+		mediaKey, isStart := adaptiveDispatchMediaKey(r)
+		if pm.edges.adaptive != nil && shareUserID > 0 && isStart {
+			ispGrp := pm.edges.lookupISPGroup(edgeCtx.clientIP)
+			pm.edges.adaptive.checkAndPenalizeRapidZeroByteRetry(shareUserID, site.ID, ispGrp, mediaKey, true, routeScheduleNow())
+		}
+		decision = pm.edges.selectNodeForUserSessionDispatch(edgeCtx.clientIP, edgeCtx.shareTokenHash, shareUserID)
+		if pm.edges.adaptive != nil && shareUserID > 0 && isStart {
+			pm.edges.adaptive.recordDispatch(shareUserID, site.ID, decision.ISPGroup, mediaKey, decision.NodeID, true, routeScheduleNow())
+		}
 	}
 	if decision.NodeID <= 0 {
 		if decision.NodeID == 0 && pm != nil && pm.shares != nil && edgeCtx.shareTokenHash != "" {

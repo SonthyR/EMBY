@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   GripVertical,
+  Heart,
   History,
   MonitorSmartphone,
   Pencil,
@@ -23,6 +24,8 @@ import {
   shareApi,
   shareUserToInput,
   type DanmakuSource,
+  type ShareFavoriteItem,
+  type ShareFavoritesResponse,
   type ShareSession,
   type ShareUser,
   type Site,
@@ -73,7 +76,8 @@ const draggingIdx = ref<number | null>(null)
 const dragOverIdx = ref<number | null>(null)
 const dragListEl = ref<HTMLElement | null>(null)
 
-// Watch history state with search, status/site filter & pagination
+// Watch history & favorites sub-view state with search, filter & pagination
+const historySubTab = ref<'history' | 'favorites'>('history')
 const watchHistory = ref<WatchHistoryResponse | null>(null)
 const historyLoading = ref(false)
 const historyBusy = ref(false)
@@ -81,12 +85,24 @@ const historyQuery = ref('')
 const historyStatus = ref<'all' | 'watching' | 'played'>('all')
 const historySiteId = ref<number>(0)
 const historyPage = ref(1)
+
+const userFavorites = ref<ShareFavoritesResponse | null>(null)
+const favoritesLoading = ref(false)
+const favoritesBusy = ref(false)
+const favoritesQuery = ref('')
+const favoritesType = ref<'all' | 'movie' | 'series' | 'episode'>('all')
+const favoritesSiteId = ref<number>(0)
+const favoritesPage = ref(1)
+
 let detailReqGen = 0
 let historyReqGen = 0
 let historySearchTimer: ReturnType<typeof setTimeout> | undefined
+let favoritesReqGen = 0
+let favoritesSearchTimer: ReturnType<typeof setTimeout> | undefined
 
 onBeforeUnmount(() => {
   clearTimeout(historySearchTimer)
+  clearTimeout(favoritesSearchTimer)
 })
 
 async function loadWatchHistory(userId: number, resetPage = false) {
@@ -140,6 +156,122 @@ function stepHistoryPage(delta: number) {
 }
 
 const historyTotalPages = computed(() => Math.max(1, Math.ceil((watchHistory.value?.total || 0) / HISTORY_PAGE_SIZE)))
+
+async function loadUserFavorites(userId: number, resetPage = false) {
+  if (typeof shareApi.favorites !== 'function') return
+  if (resetPage) favoritesPage.value = 1
+  const gen = ++favoritesReqGen
+  favoritesLoading.value = true
+  try {
+    const res = await shareApi.favorites(userId, {
+      site_id: favoritesSiteId.value || undefined,
+      type: favoritesType.value !== 'all' ? favoritesType.value : undefined,
+      q: favoritesQuery.value.trim() || undefined,
+      limit: HISTORY_PAGE_SIZE,
+      offset: (favoritesPage.value - 1) * HISTORY_PAGE_SIZE,
+    })
+    if (gen !== favoritesReqGen || !props.open || detail.value?.id !== userId) return
+    userFavorites.value = res
+    const maxPage = Math.max(1, Math.ceil((res.total || 0) / HISTORY_PAGE_SIZE))
+    if (favoritesPage.value > maxPage) {
+      favoritesPage.value = maxPage
+    }
+  } catch {
+    if (gen === favoritesReqGen) userFavorites.value = null
+  } finally {
+    if (gen === favoritesReqGen) favoritesLoading.value = false
+  }
+}
+
+watch(favoritesQuery, () => {
+  clearTimeout(favoritesSearchTimer)
+  favoritesSearchTimer = setTimeout(() => {
+    if (detail.value) loadUserFavorites(detail.value.id, true)
+  }, 240)
+})
+
+function setFavoritesType(next: 'all' | 'movie' | 'series' | 'episode') {
+  if (favoritesType.value === next) return
+  favoritesType.value = next
+  if (detail.value) loadUserFavorites(detail.value.id, true)
+}
+
+function onFavoritesSiteChange(event: Event) {
+  favoritesSiteId.value = Number((event.target as HTMLSelectElement).value) || 0
+  if (detail.value) loadUserFavorites(detail.value.id, true)
+}
+
+function stepFavoritesPage(delta: number) {
+  const next = favoritesPage.value + delta
+  if (next < 1 || next > favoritesTotalPages.value) return
+  favoritesPage.value = next
+  if (detail.value) loadUserFavorites(detail.value.id, false)
+}
+
+const favoritesTotalPages = computed(() => Math.max(1, Math.ceil((userFavorites.value?.total || 0) / HISTORY_PAGE_SIZE)))
+
+function formatFavoriteTitle(item: ShareFavoriteItem): string {
+  if (item.item_type === 'Episode' && item.series_name) {
+    const ep = item.episode_number ? ` S${String(item.season_number || 0).padStart(2, '0')}E${String(item.episode_number).padStart(2, '0')}` : ''
+    return item.title && item.title !== item.series_name ? `${item.series_name}${ep} · ${item.title}` : `${item.series_name}${ep}`
+  }
+  return item.title || item.item_id
+}
+
+function favoriteTypeLabel(itemType: string): string {
+  switch ((itemType || '').toLowerCase()) {
+    case 'movie':
+      return '电影'
+    case 'series':
+      return '剧集'
+    case 'episode':
+      return '单集'
+    case 'season':
+      return '季'
+    case 'boxset':
+      return '合集'
+    default:
+      return itemType || '影片'
+  }
+}
+
+async function clearUserFavorites() {
+  const u = detail.value
+  if (!u || favoritesBusy.value || typeof shareApi.clearFavorites !== 'function') return
+  if (
+    !(await confirm({
+      title: `清空 ${u.username} 的收藏清单？`,
+      message: '会清空该账号保存在云渡的跨服收藏 / 想看清单，操作不可撤销。',
+      confirmText: '清空',
+      danger: true,
+    }))
+  )
+    return
+  favoritesBusy.value = true
+  try {
+    await shareApi.clearFavorites(u.id)
+    toast.success('已清空收藏清单')
+    await loadUserFavorites(u.id, true)
+  } catch (error) {
+    toast.error(errorMessage(error))
+  } finally {
+    favoritesBusy.value = false
+  }
+}
+
+async function removeUserFavoriteItem(item: ShareFavoriteItem) {
+  const u = detail.value
+  if (!u || favoritesBusy.value || typeof shareApi.deleteFavorite !== 'function') return
+  favoritesBusy.value = true
+  try {
+    await shareApi.deleteFavorite(u.id, item.id)
+    await loadUserFavorites(u.id, false)
+  } catch (error) {
+    toast.error(errorMessage(error))
+  } finally {
+    favoritesBusy.value = false
+  }
+}
 
 function formatWatchDuration(seconds: number): string {
   if (!seconds || seconds <= 0) return '0 分钟'
@@ -295,11 +427,17 @@ watch(
     const userChanged = !prev?.[0] || detail.value?.id !== user.id
     if (detail.value?.id !== user.id) {
       reveal.value = false
+      historySubTab.value = 'history'
       watchHistory.value = null
       historyQuery.value = ''
       historyStatus.value = 'all'
       historySiteId.value = 0
       historyPage.value = 1
+      userFavorites.value = null
+      favoritesQuery.value = ''
+      favoritesType.value = 'all'
+      favoritesSiteId.value = 0
+      favoritesPage.value = 1
       if (!props.inline) activeTab.value = 'sites'
     }
     const prevDetail = detail.value?.id === user.id ? detail.value : null
@@ -310,6 +448,7 @@ watch(
     }
     if (userChanged || !sitesDirty.value) syncDraftSites(detail.value)
     loadWatchHistory(user.id, false)
+    loadUserFavorites(user.id, false)
     try {
       const fresh = await shareApi.get(user.id)
       if (gen !== detailReqGen || !props.open || detail.value?.id !== user.id) return
@@ -639,7 +778,7 @@ function onSwitchUser(event: Event) {
               </dd>
             </div>
             <div><dt>全局限速</dt><dd>{{ detail.speed_limit ? `${detail.speed_limit} Mbps` : '不限' }}</dd></div>
-            <div><dt>独立进度</dt><dd>{{ detail.isolate_watch_history ? '跨服统一 + 隔离' : '共用源站进度' }}</dd></div>
+            <div><dt>独立进度</dt><dd>{{ detail.isolate_watch_history ? '跨服统一（进度+收藏）' : '共用源站进度' }}</dd></div>
             <div>
               <dt>登录密码</dt>
               <dd class="secret">
@@ -720,17 +859,24 @@ function onSwitchUser(event: Event) {
         </div>
 
         <div class="ws-body">
-          <!-- Tab 1: Watch History -->
+          <!-- Tab 1: Watch History & Unified Favorites -->
           <div v-if="activeTab === 'history'" class="tab-pane">
             <div class="pane-head">
               <div class="pane-title-row">
-                <h3>个人观影记录</h3>
+                <div class="seg-mini" role="tablist" aria-label="观影记录与收藏清单">
+                  <button type="button" :class="{ on: historySubTab === 'history' }" @click="historySubTab = 'history'">
+                    观影记录<template v-if="watchHistory?.summary?.total_items"> ({{ watchHistory.summary.total_items }})</template>
+                  </button>
+                  <button type="button" :class="{ on: historySubTab === 'favorites' }" @click="historySubTab = 'favorites'">
+                    收藏清单<template v-if="userFavorites?.summary?.total_items"> ({{ userFavorites.summary.total_items }})</template>
+                  </button>
+                </div>
                 <span class="all-sites-badge">
-                  {{ detail.isolate_watch_history ? '跨服统一 · 进度独立' : '已记录观看行为' }}
+                  {{ detail.isolate_watch_history ? '跨服统一 · 进度与收藏独立' : '已记录观看与收藏行为' }}
                 </span>
               </div>
               <UiButton
-                v-if="watchHistory?.summary?.total_items"
+                v-if="historySubTab === 'history' && watchHistory?.summary?.total_items"
                 size="sm"
                 variant="ghost"
                 :disabled="historyBusy"
@@ -738,7 +884,18 @@ function onSwitchUser(event: Event) {
               >
                 清空记录
               </UiButton>
+              <UiButton
+                v-else-if="historySubTab === 'favorites' && userFavorites?.summary?.total_items"
+                size="sm"
+                variant="ghost"
+                :disabled="favoritesBusy"
+                @click="clearUserFavorites"
+              >
+                清空收藏
+              </UiButton>
             </div>
+
+            <template v-if="historySubTab === 'history'">
 
             <div v-if="watchHistory?.summary" class="hist-stats">
               <div class="stat-box">
@@ -845,6 +1002,98 @@ function onSwitchUser(event: Event) {
                 <UiButton size="sm" variant="secondary" :disabled="historyPage >= historyTotalPages || historyLoading" @click="stepHistoryPage(1)">下一页</UiButton>
               </div>
             </div>
+            </template>
+
+            <template v-else>
+              <div v-if="userFavorites?.summary" class="hist-stats">
+                <div class="stat-box">
+                  <span class="faint">累计收藏</span>
+                  <strong class="num">{{ userFavorites.summary.total_items }} 项</strong>
+                </div>
+                <div class="stat-box">
+                  <span class="faint">电影</span>
+                  <strong class="num accent">{{ userFavorites.summary.movie_count }}</strong>
+                </div>
+                <div class="stat-box">
+                  <span class="faint">剧集</span>
+                  <strong class="num good">{{ userFavorites.summary.series_count }}</strong>
+                </div>
+                <div class="stat-box">
+                  <span class="faint">单集 / 其他</span>
+                  <strong class="num">{{ userFavorites.summary.episode_count + userFavorites.summary.other_count }}</strong>
+                </div>
+              </div>
+
+              <div class="hist-filters">
+                <label class="hist-search">
+                  <Search />
+                  <input
+                    v-model="favoritesQuery"
+                    type="search"
+                    placeholder="搜索收藏的片名或剧集…"
+                    aria-label="搜索收藏清单"
+                  />
+                </label>
+                <div class="hist-filter-right">
+                  <div class="seg-mini" role="tablist" aria-label="按收藏类型筛选">
+                    <button type="button" :class="{ on: favoritesType === 'all' }" @click="setFavoritesType('all')">全部</button>
+                    <button type="button" :class="{ on: favoritesType === 'movie' }" @click="setFavoritesType('movie')">电影</button>
+                    <button type="button" :class="{ on: favoritesType === 'series' }" @click="setFavoritesType('series')">剧集</button>
+                    <button type="button" :class="{ on: favoritesType === 'episode' }" @click="setFavoritesType('episode')">单集</button>
+                  </div>
+                  <select
+                    v-if="userFavorites?.sites?.length"
+                    class="select hist-site-sel"
+                    :value="favoritesSiteId"
+                    aria-label="按站点筛选收藏"
+                    @change="onFavoritesSiteChange"
+                  >
+                    <option :value="0">全部站点</option>
+                    <option v-for="s in userFavorites.sites" :key="s.site_id" :value="s.site_id">
+                      {{ s.site_name }} ({{ s.count }})
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              <p v-if="favoritesLoading && !userFavorites" class="faint none">正在加载收藏清单…</p>
+              <ul v-else-if="userFavorites?.items?.length" class="history-list">
+                <li v-for="item in userFavorites.items" :key="item.id" class="history-row">
+                  <span class="hist-pct fav-badge"><Heart /></span>
+                  <div class="history-main">
+                    <span class="history-title" :title="formatFavoriteTitle(item)">{{ formatFavoriteTitle(item) }}</span>
+                    <small class="faint">
+                      {{ favoriteTypeLabel(item.item_type) }} · {{ item.site_name }}
+                      <template v-if="item.production_year"> · {{ item.production_year }}</template>
+                      <template v-if="item.favorited_at"> · {{ relativeTime(item.favorited_at) }}</template>
+                    </small>
+                  </div>
+                  <div class="hist-acts">
+                    <button
+                      type="button"
+                      class="kick-one"
+                      :disabled="favoritesBusy"
+                      title="移除收藏"
+                      aria-label="移除收藏"
+                      @click="removeUserFavoriteItem(item)"
+                    >
+                      <Trash2 />
+                    </button>
+                  </div>
+                </li>
+              </ul>
+              <p v-else class="faint none">
+                {{ favoritesQuery || favoritesType !== 'all' || favoritesSiteId ? '没有匹配的收藏项' : '暂无跨服收藏记录' }}
+              </p>
+
+              <div v-if="userFavorites && userFavorites.total > HISTORY_PAGE_SIZE" class="hist-pager">
+                <span class="faint num">共 {{ userFavorites.total }} 项 · 第 {{ favoritesPage }} / {{ favoritesTotalPages }} 页</span>
+                <div class="pager-btns">
+                  <UiButton size="sm" variant="secondary" :disabled="favoritesPage <= 1 || favoritesLoading" @click="stepFavoritesPage(-1)">上一页</UiButton>
+                  <UiButton size="sm" variant="secondary" :disabled="favoritesPage >= favoritesTotalPages || favoritesLoading" @click="stepFavoritesPage(1)">下一页</UiButton>
+                </div>
+              </div>
+            </template>
           </div>
 
           <!-- Tab 2: Sites & Danmaku -->
@@ -1309,6 +1558,7 @@ function onSwitchUser(event: Event) {
   color: var(--accent);
 }
 .hist-pct.done { background: var(--good-soft); color: var(--good); }
+.hist-pct.fav-badge { background: color-mix(in srgb, #e11d48 12%, transparent); color: #e11d48; }
 .hist-pct svg { width: 16px; height: 16px; }
 .history-ico { width: 15px; height: 15px; color: var(--text-3); flex: 0 0 15px; }
 .history-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
