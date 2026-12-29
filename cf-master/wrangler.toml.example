@@ -21,7 +21,7 @@ database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 crons = ["*/30 * * * *"]
 
 [vars]
-APP_VERSION = "v1.13.5"
+APP_VERSION = "v1.13.6"
 # Set PUBLIC_URL to your Worker's external origin (e.g. https://emby.example.com)
 # so scheduled Cron keep-alive jobs can build edge callback URLs.
 # PUBLIC_URL = "https://emby.example.com"

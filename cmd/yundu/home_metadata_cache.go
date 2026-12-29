@@ -62,8 +62,49 @@ func isHomeMetadataCacheableRequest(r *http.Request) bool {
 		if len(parts) == 3 && parts[0] != "" && parts[1] == "items" && parts[2] == "latest" {
 			return true
 		}
+		if len(parts) == 2 && parts[0] != "" && parts[1] == "items" {
+			return isCacheableHomeLibraryShelfQuery(r)
+		}
 	}
 	return false
+}
+
+// isCacheableHomeLibraryShelfQuery matches read-only TV/mobile home shelf
+// requests like:
+//   GET /Users/{uid}/Items?ParentId=<lib>&SortBy=DateLastContentAdded,DateCreated&Limit=10&StartIndex=0
+// Dynamic filters (Filters, IsFavorite, IsPlayed, Ids, ListItemIds, SearchTerm,
+// SortBy=DatePlayed/Random) and virtual switch/profile libraries are strictly excluded.
+func isCacheableHomeLibraryShelfQuery(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	parentID := strings.TrimSpace(queryParamCaseInsensitive(r, "ParentId"))
+	if parentID == "" || isShareSwitchAnyVirtualID(parentID) || isShareProfileAnyVirtualID(parentID) {
+		return false
+	}
+	for _, blockedKey := range []string{"Filters", "Ids", "ListItemIds", "IsFavorite", "IsPlayed", "SearchTerm", "NameStartsWith", "NameStartsWithOrGreater"} {
+		if strings.TrimSpace(queryParamCaseInsensitive(r, blockedKey)) != "" {
+			return false
+		}
+	}
+	startIdx := strings.TrimSpace(queryParamCaseInsensitive(r, "StartIndex"))
+	if startIdx != "" && startIdx != "0" {
+		return false
+	}
+	rawLimit := strings.TrimSpace(queryParamCaseInsensitive(r, "Limit"))
+	if rawLimit == "" {
+		return false
+	}
+	lim, err := strconv.Atoi(rawLimit)
+	if err != nil || lim <= 0 || lim > 30 {
+		return false
+	}
+	sortBy := strings.TrimSpace(queryParamCaseInsensitive(r, "SortBy"))
+	if sortBy == "" {
+		return false
+	}
+	firstSort := strings.ToLower(strings.TrimSpace(strings.Split(sortBy, ",")[0]))
+	return firstSort == "datelastcontentadded" || firstSort == "datecreated"
 }
 
 func homeMetadataAcceptsGzip(r *http.Request) bool {

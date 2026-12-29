@@ -1038,9 +1038,11 @@ func (idx *userWatchIndex) matchEmbyItem(item map[string]any) (ShareWatchHistory
 		}
 	}
 	itemType, _ := item["Type"].(string)
+	typeLow := strings.ToLower(strings.TrimSpace(itemType))
 	tmdbID, imdbID := extractProviderIDsFromMap(item["ProviderIds"])
 
-	if strings.EqualFold(itemType, "Episode") {
+	switch typeLow {
+	case "episode":
 		if tmdbID != "" {
 			if rec, ok := idx.byEpTMDB[tmdbID]; ok {
 				return rec, true, true
@@ -1060,6 +1062,9 @@ func (idx *userWatchIndex) matchEmbyItem(item map[string]any) (ShareWatchHistory
 				return rec, true, true
 			}
 		}
+		return ShareWatchHistoryItem{}, false, false
+	case "series", "season", "boxset", "folder", "collectionfolder", "person", "musicartist", "musicalbum", "playlist":
+		// Never cross-match container/non-video items against movie titles (prevents e.g. Dune movie matching Dune series).
 		return ShareWatchHistoryItem{}, false, false
 	}
 
@@ -1105,24 +1110,44 @@ func jsonIntField(v any) int {
 	}
 }
 
-func (d *DB) listUserGlobalResumeItems(userID int64, limit int) ([]ShareWatchHistoryItem, error) {
+func (d *DB) listUserGlobalWatchItemsByMode(userID int64, mode string, limit int) ([]ShareWatchHistoryItem, error) {
 	if d == nil || d.db == nil || userID <= 0 {
 		return nil, nil
 	}
 	if limit <= 0 || limit > watchHistoryMaxBatchIDs {
 		limit = 20
 	}
-	rows, err := d.db.Query(
-		`SELECT id, media_key, series_key, site_id, site_name, item_id, item_type, title,
-		        series_id, series_name, season_number, episode_number, production_year,
-		        tmdb_id, imdb_id, series_tmdb_id, series_imdb_id,
-		        position_ticks, runtime_ticks, played, play_count, watched_seconds, next_item_id, last_played_at_ms
-		 FROM share_watch_history
-		 WHERE share_user_id=? AND played=0 AND position_ticks>0
-		 ORDER BY last_played_at_ms DESC
-		 LIMIT ?`,
-		userID, limit,
-	)
+	var query string
+	switch mode {
+	case "played":
+		query = `SELECT id, media_key, series_key, site_id, site_name, item_id, item_type, title,
+		                series_id, series_name, season_number, episode_number, production_year,
+		                tmdb_id, imdb_id, series_tmdb_id, series_imdb_id,
+		                position_ticks, runtime_ticks, played, play_count, watched_seconds, next_item_id, last_played_at_ms
+		         FROM share_watch_history
+		         WHERE share_user_id=? AND played=1
+		         ORDER BY last_played_at_ms DESC, id DESC
+		         LIMIT ?`
+	case "all":
+		query = `SELECT id, media_key, series_key, site_id, site_name, item_id, item_type, title,
+		                series_id, series_name, season_number, episode_number, production_year,
+		                tmdb_id, imdb_id, series_tmdb_id, series_imdb_id,
+		                position_ticks, runtime_ticks, played, play_count, watched_seconds, next_item_id, last_played_at_ms
+		         FROM share_watch_history
+		         WHERE share_user_id=? AND (played=1 OR position_ticks>0)
+		         ORDER BY last_played_at_ms DESC, id DESC
+		         LIMIT ?`
+	default:
+		query = `SELECT id, media_key, series_key, site_id, site_name, item_id, item_type, title,
+		                series_id, series_name, season_number, episode_number, production_year,
+		                tmdb_id, imdb_id, series_tmdb_id, series_imdb_id,
+		                position_ticks, runtime_ticks, played, play_count, watched_seconds, next_item_id, last_played_at_ms
+		         FROM share_watch_history
+		         WHERE share_user_id=? AND played=0 AND position_ticks>0
+		         ORDER BY last_played_at_ms DESC, id DESC
+		         LIMIT ?`
+	}
+	rows, err := d.db.Query(query, userID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1150,6 +1175,18 @@ func (d *DB) listUserGlobalResumeItems(userID int64, limit int) ([]ShareWatchHis
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+func (d *DB) listUserGlobalResumeItems(userID int64, limit int) ([]ShareWatchHistoryItem, error) {
+	return d.listUserGlobalWatchItemsByMode(userID, "resume", limit)
+}
+
+func (d *DB) listUserGlobalPlayedItems(userID int64, limit int) ([]ShareWatchHistoryItem, error) {
+	return d.listUserGlobalWatchItemsByMode(userID, "played", limit)
+}
+
+func (d *DB) listUserGlobalHistoryItems(userID int64, limit int) ([]ShareWatchHistoryItem, error) {
+	return d.listUserGlobalWatchItemsByMode(userID, "all", limit)
 }
 
 type nextUpTarget struct {
@@ -1593,6 +1630,101 @@ func isEmbyNextUpPath(pathValue string) bool {
 	return normalizeEmbyRelativePath(pathValue) == "/shows/nextup"
 }
 
+type watchListQueryKind int
+
+const (
+	watchListQueryNone watchListQueryKind = iota
+	watchListQueryResume                  // /Users/{uid}/Items/Resume or /Items?Filters=IsResumable
+	watchListQueryNextUp                  // /Shows/NextUp
+	watchListQueryPlayed                  // /Items?Filters=IsPlayed or IsPlayed=true
+	watchListQueryRecentHistory           // /Items?Filters=IsResumable,IsPlayed or global SortBy=DatePlayed
+)
+
+func classifyEmbyWatchListRequest(r *http.Request) watchListQueryKind {
+	if r == nil || r.URL == nil || r.Method != http.MethodGet {
+		return watchListQueryNone
+	}
+	if isEmbyResumePath(r.URL.Path) {
+		return watchListQueryResume
+	}
+	if isEmbyNextUpPath(r.URL.Path) {
+		return watchListQueryNextUp
+	}
+	if !isEmbyItemsCollectionPath(r.URL.Path) {
+		return watchListQueryNone
+	}
+	// Let handleIsolatedFavoritesList handle IsFavorite queries (including IsFavorite+IsPlayed/IsResumable).
+	if isEmbyFavoritesListRequest(r) {
+		return watchListQueryNone
+	}
+	if strings.TrimSpace(queryParamCaseInsensitive(r, "Ids")) != "" ||
+		strings.TrimSpace(queryParamCaseInsensitive(r, "ListItemIds")) != "" {
+		return watchListQueryNone
+	}
+	parentID := strings.TrimSpace(queryParamCaseInsensitive(r, "ParentId"))
+	if parentID != "" && (isShareSwitchAnyVirtualID(parentID) || isShareProfileAnyVirtualID(parentID)) {
+		return watchListQueryNone
+	}
+
+	filters := parseCSVTokensLower(queryParamCaseInsensitive(r, "Filters"))
+	rawIsPlayed := strings.TrimSpace(queryParamCaseInsensitive(r, "IsPlayed"))
+	wantResumable := filters["isresumable"]
+	wantPlayed := filters["isplayed"] || strings.EqualFold(rawIsPlayed, "true")
+
+	if wantResumable && wantPlayed {
+		return watchListQueryRecentHistory
+	}
+	if wantResumable {
+		return watchListQueryResume
+	}
+	if wantPlayed {
+		return watchListQueryPlayed
+	}
+
+	// Global "recently watched" queries using SortBy=DatePlayed without library/filter scoping.
+	if !filters["isunplayed"] && !strings.EqualFold(rawIsPlayed, "false") &&
+		parentID == "" &&
+		strings.TrimSpace(queryParamCaseInsensitive(r, "SearchTerm")) == "" &&
+		strings.TrimSpace(queryParamCaseInsensitive(r, "GenreIds")) == "" &&
+		strings.TrimSpace(queryParamCaseInsensitive(r, "Genres")) == "" &&
+		strings.TrimSpace(queryParamCaseInsensitive(r, "PersonIds")) == "" &&
+		strings.TrimSpace(queryParamCaseInsensitive(r, "StudioIds")) == "" &&
+		strings.TrimSpace(queryParamCaseInsensitive(r, "Years")) == "" {
+		sortBy := strings.TrimSpace(queryParamCaseInsensitive(r, "SortBy"))
+		if sortBy != "" {
+			firstSort := strings.ToLower(strings.TrimSpace(strings.Split(sortBy, ",")[0]))
+			if firstSort == "dateplayed" {
+				return watchListQueryRecentHistory
+			}
+		}
+	}
+	return watchListQueryNone
+}
+
+func watchHistoryItemMatchesRequestFilters(item ShareWatchHistoryItem, includeTypes, mediaTypes map[string]bool, searchTerm string) bool {
+	if len(includeTypes) > 0 {
+		tLow := strings.ToLower(strings.TrimSpace(item.ItemType))
+		if tLow == "" {
+			if !includeTypes["movie"] && !includeTypes["episode"] && !includeTypes["video"] {
+				return false
+			}
+		} else if !includeTypes[tLow] && !(includeTypes["video"] && (tLow == "movie" || tLow == "episode")) {
+			return false
+		}
+	}
+	if len(mediaTypes) > 0 && !mediaTypes["video"] {
+		// All tracked watch history rows are video items (movies/episodes); exclude for audio/book-only queries.
+		return false
+	}
+	if searchTerm != "" {
+		if !strings.Contains(strings.ToLower(item.Title), searchTerm) &&
+			!strings.Contains(strings.ToLower(item.SeriesName), searchTerm) {
+			return false
+		}
+	}
+	return true
+}
+
 func parseEmbyPlayedItemsPath(pathValue string) (string, bool) {
 	p := normalizeEmbyRelativePath(pathValue)
 	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
@@ -1705,8 +1837,8 @@ func (rt *shareUserRuntime) resolveItemOnSite(ctx context.Context, inst *ProxyIn
 		if saveKey != "" && !isTempWatchMediaKey(saveKey) {
 			rt.db.upsertShareWatchSiteMap(siteID, saveKey, foundID, nowMS)
 		}
-	} else if targetMediaKey != "" && !isTempWatchMediaKey(targetMediaKey) {
-		// Cache negative miss for targetMediaKey to avoid repeated remote lookups.
+	} else if targetMediaKey != "" && !isTempWatchMediaKey(targetMediaKey) && ctx.Err() == nil {
+		// Only cache negative miss when resolution completed without timeout/cancel so transient timeouts never poison the 15m cache.
 		rt.db.upsertShareWatchSiteMap(siteID, targetMediaKey, "", nowMS)
 	}
 	return foundID
@@ -2444,11 +2576,13 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 	if !rt.isWatchHistoryIsolated(user.id) {
 		return false
 	}
-	isResume := isEmbyResumePath(r.URL.Path)
-	isNextUp := !isResume && isEmbyNextUpPath(r.URL.Path)
-	if !isResume && !isNextUp {
+	kind := classifyEmbyWatchListRequest(r)
+	if kind == watchListQueryNone {
 		return false
 	}
+
+	// Flush in-memory throttled playback progress before reading so home screen refreshes immediately reflect latest position.
+	rt.flushWatchHistory()
 
 	limit := 20
 	if rawLimit := queryParamCaseInsensitive(r, "Limit"); rawLimit != "" {
@@ -2466,11 +2600,15 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 	rt.mu.RLock()
 	entry, ok := rt.sessions[tokenHash]
 	rt.mu.RUnlock()
-	if !ok || entry.upstreamUID == "" || entry.upstreamToken == "" {
+	if !ok || entry.siteID != inst.Site.ID || entry.upstreamUID == "" || entry.upstreamToken == "" {
 		writeEmbyEmptyItemsList(w, startIndex)
 		return true
 	}
 	reqCtx := withWatchClientHeadersContext(r.Context(), r, entry)
+
+	includeTypes := parseCSVTokensLower(queryParamCaseInsensitive(r, "IncludeItemTypes"))
+	mediaTypes := parseCSVTokensLower(queryParamCaseInsensitive(r, "MediaTypes"))
+	searchTerm := strings.ToLower(strings.TrimSpace(queryParamCaseInsensitive(r, "SearchTerm")))
 
 	type resolveJob struct {
 		rec           ShareWatchHistoryItem
@@ -2481,12 +2619,27 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 	}
 	var jobs []resolveJob
 
-	if isResume {
-		items, err := rt.db.listUserGlobalResumeItems(user.id, watchHistoryMaxBatchIDs)
+	switch kind {
+	case watchListQueryResume, watchListQueryPlayed, watchListQueryRecentHistory:
+		var (
+			items []ShareWatchHistoryItem
+			err   error
+		)
+		switch kind {
+		case watchListQueryPlayed:
+			items, err = rt.db.listUserGlobalPlayedItems(user.id, watchHistoryMaxBatchIDs)
+		case watchListQueryRecentHistory:
+			items, err = rt.db.listUserGlobalHistoryItems(user.id, watchHistoryMaxBatchIDs)
+		default:
+			items, err = rt.db.listUserGlobalResumeItems(user.id, watchHistoryMaxBatchIDs)
+		}
 		if err != nil {
 			return false
 		}
 		for _, item := range items {
+			if !watchHistoryItemMatchesRequestFilters(item, includeTypes, mediaTypes, searchTerm) {
+				continue
+			}
 			jobs = append(jobs, resolveJob{
 				rec:           item,
 				targetMedia:   item.MediaKey,
@@ -2495,7 +2648,7 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 				wantNextAfter: false,
 			})
 		}
-	} else {
+	case watchListQueryNextUp:
 		seriesKeyFilter := ""
 		if rawSeriesID := strings.TrimSpace(queryParamCaseInsensitive(r, "SeriesId")); rawSeriesID != "" && validPlaybackTitlePathID(rawSeriesID) {
 			seriesKeyFilter = rt.resolveSeriesKeyForSiteSeriesID(reqCtx, inst, entry.upstreamUID, entry.upstreamToken, r.UserAgent(), rawSeriesID)
@@ -2612,6 +2765,11 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 			q.Set(passKey, val)
 		}
 	}
+	if parentID := strings.TrimSpace(queryParamCaseInsensitive(r, "ParentId")); parentID != "" &&
+		!isShareSwitchAnyVirtualID(parentID) && !isShareProfileAnyVirtualID(parentID) {
+		q.Set("ParentId", parentID)
+		q.Set("Recursive", "true")
+	}
 	if q.Get("EnableUserData") == "" {
 		q.Set("EnableUserData", "true")
 	}
@@ -2691,6 +2849,9 @@ func (rt *shareUserRuntime) handleIsolatedResumeOrNextUp(w http.ResponseWriter, 
 		rt.db.batchUpsertShareWatchSiteMap(inst.Site.ID, newlyMapped, time.Now().UnixMilli())
 	}
 
+	if missing := len(pageIDs) - len(sorted); missing > 0 {
+		totalCount = max(len(sorted), totalCount-missing)
+	}
 	envelope["Items"] = sorted
 	envelope["TotalRecordCount"] = totalCount
 	envelope["StartIndex"] = startIndex

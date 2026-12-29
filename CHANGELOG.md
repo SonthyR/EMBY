@@ -1,5 +1,13 @@
 # 更新记录
 
+## v1.13.6
+
+- **TV 端独立观影记录全接口隔离、进度即时刷新与首页片库横排短缓存**：
+  - **补齐 `Filters=IsResumable` / `Filters=IsPlayed` / `IsPlayed=true` / 全局 `SortBy=DatePlayed` 隔离**：修复 ChaiChaiEmbyTV 等 TV 客户端绕过 `/Users/{uid}/Items/Resume`，改走通用 `/Users/{uid}/Items?Filters=IsResumable&SortBy=DatePlayed` 拉取「继续观看」时透传至源站、泄露共用总账号观看记录的问题；同时按 `IncludeItemTypes`、`MediaTypes`、`SearchTerm`、`ParentId` 精准过滤并修正源站缺片时的 `TotalRecordCount`。
+  - **播放进度即时落盘刷新**：Emby 客户端请求「继续观看 / 接下来 / 已观看」前主动调用 `flushWatchHistory()`，解决仅播十几秒返回首页因 20 秒节流缓冲看不到最新进度的问题。
+  - **防止同名电影与剧集/季封面串进度及负缓存误污染**：`userWatchIndex.matchEmbyItem` 严格排除 `Series / Season / BoxSet` 等容器对象命中电影记录（避免电影版与同名剧集串进度）；`resolveItemOnSite` 仅在请求未超时/未取消（`ctx.Err() == nil`）时写入 15 分钟负缓存。
+  - **首页短缓存覆盖 TV 端片库横排查询**：在 `home_metadata_cache` 中安全纳入带 `ParentId`、`SortBy=DateLastContentAdded|DateCreated`、`StartIndex=0` 且 `Limit<=30`（且不含动态筛选参数与虚拟库）的首页片库横排请求，按用户隔离缓存键，显著加速 TV 端切页与重进首页。
+
 ## v1.13.5
 
 - **仪表盘交互全面重构（方案一：曜石指挥台 + 等高 7:5 作战区 + 底部三列工作带 + 升级版深度统计）**：
