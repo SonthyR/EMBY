@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -110,16 +111,22 @@ func isAdminTokenRevoked(token string) bool {
 
 func generateToken(userID int64, username string) (string, error) {
 	header := jwtHeaderEncoded
+	var jtiRaw [16]byte
+	if _, err := rand.Read(jtiRaw[:]); err != nil {
+		return "", err
+	}
 	payload, err := json.Marshal(struct {
 		Sub     int64  `json:"sub"`
 		Name    string `json:"name"`
 		Purpose string `json:"purpose"`
+		JTI     string `json:"jti,omitempty"`
 		Exp     int64  `json:"exp"`
 		Ver     uint64 `json:"ver"`
 	}{
 		Sub:     userID,
 		Name:    username,
 		Purpose: adminSessionPurpose,
+		JTI:     hex.EncodeToString(jtiRaw[:]),
 		Exp:     time.Now().Add(sessionDuration).Unix(),
 		Ver:     sessionGeneration.Load(),
 	})

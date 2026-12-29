@@ -1850,6 +1850,13 @@ func TestLogoutDoesNotInvalidateOtherDeviceSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generateToken: %v", err)
 	}
+	otherDeviceToken, err := generateToken(1, "admin")
+	if err != nil {
+		t.Fatalf("generateToken(otherDevice): %v", err)
+	}
+	if otherDeviceToken == token {
+		t.Fatalf("expected distinct tokens for separate logins")
+	}
 	before, err := app.db.SessionEpoch()
 	if err != nil {
 		t.Fatalf("SessionEpoch before logout: %v", err)
@@ -1870,7 +1877,12 @@ func TestLogoutDoesNotInvalidateOtherDeviceSessions(t *testing.T) {
 	if after != before {
 		t.Fatalf("logout changed session epoch from %d to %d", before, after)
 	}
-	if _, _, err := app.authenticatedSession(req); err != nil {
+	if _, _, err := app.authenticatedSession(req); err == nil {
+		t.Fatalf("logout did not revoke the logged-out device token")
+	}
+	otherDeviceReq := httptest.NewRequest(http.MethodGet, "https://panel.example/api/auth/session", nil)
+	otherDeviceReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: otherDeviceToken})
+	if _, _, err := app.authenticatedSession(otherDeviceReq); err != nil {
 		t.Fatalf("logout invalidated the still-present other-device token: %v", err)
 	}
 }
