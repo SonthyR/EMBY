@@ -25,6 +25,7 @@ type danmakuCachedResponse struct {
 	statusCode      int
 	contentType     string
 	contentEncoding string
+	contentLength   int64
 	etag            string
 	cacheControl    string
 	lastModified    string

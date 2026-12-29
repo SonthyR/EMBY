@@ -480,7 +480,7 @@ func (a *App) resolveDanmakuEgress(egressNodeID int64) (edgeEgressTarget, string
 	}, decision.NodeName, true, nil
 }
 
-func (a *App) probeDanmakuEndpoint(ctx context.Context, probeURL string, egressNodeID int64) DanmakuTestResult {
+func (a *App) probeDanmakuEndpoint(ctx context.Context, probeURL string, egressNodeID int64, expectMediaType bool) DanmakuTestResult {
 	target, egressName, useEdge, err := a.resolveDanmakuEgress(egressNodeID)
 	if err != nil {
 		if egressName == "" && egressNodeID > 0 {
@@ -527,22 +527,27 @@ func (a *App) probeDanmakuEndpoint(ctx context.Context, probeURL string, egressN
 	}
 	if !ok {
 		res.Error = "上游返回服务端错误 HTTP " + strconv.Itoa(resp.StatusCode)
+	} else if expectMediaType && resp.StatusCode == http.StatusOK {
+		if _, ctOK := isAllowedDanmakuMediaType(resp.Header.Get("Content-Type")); !ctOK {
+			res.OK = false
+			res.Error = "响应类型非有效弹幕 API"
+		}
 	}
 	return res
 }
 
 func (a *App) testDanmakuTarget(ctx context.Context, upstreamURL string, egressNodeID int64) DanmakuTestResult {
 	if searchURL, err := buildDanmakuUpstreamURL(upstreamURL, "/api/v2/search/anime", "keyword=test"); err == nil {
-		res := a.probeDanmakuEndpoint(ctx, searchURL, egressNodeID)
+		res := a.probeDanmakuEndpoint(ctx, searchURL, egressNodeID, true)
 		if res.OK && res.StatusCode == http.StatusOK {
 			return res
 		}
-		if res.StatusCode != http.StatusNotFound && res.StatusCode != http.StatusMethodNotAllowed {
+		if res.StatusCode != http.StatusNotFound && res.StatusCode != http.StatusMethodNotAllowed && res.Error != "响应类型非有效弹幕 API" {
 			return res
 		}
 	}
 	// Fallback to root reachability probe for non-dandanplay upstream roots.
-	return a.probeDanmakuEndpoint(ctx, upstreamURL, egressNodeID)
+	return a.probeDanmakuEndpoint(ctx, upstreamURL, egressNodeID, false)
 }
 
 // GET/POST /api/danmaku-sources
@@ -861,6 +866,9 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if kind != dmRouteBangumi && kind != dmRouteCommentByID && len(restPath) > 1 && strings.HasSuffix(restPath, "/") {
+		restPath = strings.TrimSuffix(restPath, "/")
+	}
 	switch kind {
 	case dmRouteMatch:
 		a.handleDanmakuMatch(w, r, userID, sources, restPath)

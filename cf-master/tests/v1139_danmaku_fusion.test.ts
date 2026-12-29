@@ -101,6 +101,18 @@ test('v1.13.9 CF Master unified danmaku: slug route, legacy 404, POST match fail
       if (target.hostname === 'dm2.example.com' && target.pathname === '/api/v2/comment/202') {
         return new Response(JSON.stringify({ count: 1, comments: [{ p: '1,1,25,16777215', m: 'from-dm2' }] }), {
           status: 200,
+          headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', 'Content-Length': '99999' },
+        })
+      }
+      if (target.pathname === '/api/v2/comment/900') {
+        return new Response('<html><script>alert(1)</script></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      }
+      if (target.hostname === 'dm2.example.com' && target.pathname === '/api/v2/bangumi/555') {
+        return new Response(JSON.stringify({ errorCode: 0, success: true, note: 'no-bangumi-key' }), {
+          status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
       }
@@ -124,13 +136,41 @@ test('v1.13.9 CF Master unified danmaku: slug route, legacy 404, POST match fail
     assert.equal(matchJson.matches[0].animeTitle, 'DM2 Hit')
     assert.ok(matchJson.matches[0].episodeId > 100_000_000)
 
-    // 2. Virtual episode ID routes back to dm2
+    // 2. Virtual episode ID routes back to dm2 and strips stale Content-Encoding/Content-Length
     const cResp = await handleRequest(
       new Request(`https://master.example.com/dm/alice/${aliceToken}/api/v2/comment/${matchJson.matches[0].episodeId}?format=json`) as WorkerRequest,
       env,
     )
     assert.equal(cResp.status, 200)
+    assert.equal(cResp.headers.get('Content-Encoding'), null)
+    assert.equal(cResp.headers.get('Content-Length'), null)
     assert.ok((await cResp.text()).includes('from-dm2'))
+
+    // 2b. Trailing slash on /api/v2/match/ works
+    const matchSlashResp = await handleRequest(
+      new Request(`https://master.example.com/dm/alice/${aliceToken}/api/v2/match/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileName: 'Test.E01.mkv' }),
+      }) as WorkerRequest,
+      env,
+    )
+    assert.equal(matchSlashResp.status, 200)
+
+    // 2c. Non-danmaku text/html response rejected with 502; bangumi JSON without bangumi key returns 200 cleanly
+    await reqJson(env, 'PUT', '/api/danmaku-sources/reorder', { source_ids: [dm2Id, dm1Id] }, authHdr)
+    const htmlResp = await handleRequest(
+      new Request(`https://master.example.com/dm/alice/${aliceToken}/api/v2/comment/900`) as WorkerRequest,
+      env,
+    )
+    assert.equal(htmlResp.status, 502)
+    const bgNoKey = await handleRequest(
+      new Request(`https://master.example.com/dm/alice/${aliceToken}/api/v2/bangumi/555`) as WorkerRequest,
+      env,
+    )
+    assert.equal(bgNoKey.status, 200)
+    assert.ok((await bgNoKey.text()).includes('no-bangumi-key'))
+    await reqJson(env, 'PUT', '/api/danmaku-sources/reorder', { source_ids: [dm1Id, dm2Id] }, authHdr)
 
     // 3. Concurrent search aggregation preserves order and adds source labels
     const sResp = await handleRequest(

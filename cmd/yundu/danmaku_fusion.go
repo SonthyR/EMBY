@@ -90,14 +90,18 @@ func classifyDanmakuRequest(method, restPath string) (danmakuRouteKind, string, 
 
 	switch method {
 	case http.MethodGet, http.MethodHead:
-		switch lower {
+		exact := lower
+		if len(exact) > 1 && strings.HasSuffix(exact, "/") {
+			exact = strings.TrimSuffix(exact, "/")
+		}
+		switch exact {
 		case "/api/v2/search/anime":
 			return dmRouteSearchAnime, "", true
 		case "/api/v2/search/episodes":
 			return dmRouteSearchEpisodes, "", true
 		case "/api/v2/comment":
 			return dmRouteCommentByURL, "", true
-		case "/api/v2/fongmi/danmaku", "/danmaku", "/danmaku/", "/danmaku/api/v2/fongmi/danmaku":
+		case "/api/v2/fongmi/danmaku", "/danmaku", "/danmaku/api/v2/fongmi/danmaku":
 			return dmRouteFongmi, "", true
 		}
 		if strings.HasPrefix(lower, "/api/v2/bangumi/") {
@@ -115,12 +119,16 @@ func classifyDanmakuRequest(method, restPath string) (danmakuRouteKind, string, 
 			return dmRouteDisallowed, "", false
 		}
 	case http.MethodPost:
-		switch lower {
+		exact := lower
+		if len(exact) > 1 && strings.HasSuffix(exact, "/") {
+			exact = strings.TrimSuffix(exact, "/")
+		}
+		switch exact {
 		case "/api/v2/match":
 			return dmRouteMatch, "", true
 		case "/api/v2/segmentcomment":
 			return dmRouteSegmentComment, "", true
-		case "/api/v2/fongmi/danmaku", "/danmaku", "/danmaku/", "/danmaku/api/v2/fongmi/danmaku":
+		case "/api/v2/fongmi/danmaku", "/danmaku", "/danmaku/api/v2/fongmi/danmaku":
 			return dmRouteFongmi, "", true
 		}
 	}
@@ -438,6 +446,20 @@ func rewriteDanmakuAnimeItem(item map[string]any, source DanmakuSource, ids *dan
 	}
 }
 
+func readDanmakuRequestBody(r *http.Request) ([]byte, int) {
+	if r.Body == nil {
+		return nil, 0
+	}
+	buf, err := io.ReadAll(io.LimitReader(r.Body, danmakuMaxReqBodyBytes+1))
+	if err != nil {
+		return nil, http.StatusBadRequest
+	}
+	if int64(len(buf)) > danmakuMaxReqBodyBytes {
+		return nil, http.StatusRequestEntityTooLarge
+	}
+	return buf, 0
+}
+
 func (a *App) fetchDanmakuUpstream(
 	ctx context.Context,
 	src DanmakuSource,
@@ -452,11 +474,23 @@ func (a *App) fetchDanmakuUpstream(
 	kind danmakuRouteKind,
 ) (danmakuCachedResponse, error) {
 	cache, _ := a.ensureDanmakuState()
+	// Snapshot all request headers synchronously so the detached SingleFlight
+	// goroutine never reads the live http.Request header map.
+	hdrAccept := reqHeaders.Get("Accept")
+	hdrAcceptLang := reqHeaders.Get("Accept-Language")
+	hdrContentType := reqHeaders.Get("Content-Type")
+	hdrIfNoneMatch := reqHeaders.Get("If-None-Match")
+	hdrIfModifiedSince := reqHeaders.Get("If-Modified-Since")
+	hdrUA := strings.TrimSpace(reqHeaders.Get("User-Agent"))
+	if hdrUA == "" {
+		hdrUA = "Yundu-Danmaku/" + appVersion
+	}
 	acceptEnc := ""
 	if passthroughAcceptEncoding {
 		acceptEnc = reqHeaders.Get("Accept-Encoding")
 	}
-	cacheable := method == http.MethodGet || method == http.MethodPost
+	conditional := hdrIfNoneMatch != "" || hdrIfModifiedSince != ""
+	cacheable := (method == http.MethodGet || method == http.MethodPost) && !conditional
 	key := ""
 	if cacheable && cacheTTL > 0 {
 		key = danmakuCacheKey(src.ID, method, restPath, rawQuery, reqBody, acceptEnc)
@@ -482,19 +516,27 @@ func (a *App) fetchDanmakuUpstream(
 		if err != nil {
 			return danmakuCachedResponse{}, err
 		}
-		for _, h := range []string{"Accept", "Accept-Language", "Content-Type", "If-None-Match", "If-Modified-Since"} {
-			if v := reqHeaders.Get(h); v != "" {
-				outReq.Header.Set(h, v)
+		if hdrAccept != "" {
+			outReq.Header.Set("Accept", hdrAccept)
+		}
+		if hdrAcceptLang != "" {
+			outReq.Header.Set("Accept-Language", hdrAcceptLang)
+		}
+		if hdrContentType != "" {
+			outReq.Header.Set("Content-Type", hdrContentType)
+		}
+		if !cacheable {
+			if hdrIfNoneMatch != "" {
+				outReq.Header.Set("If-None-Match", hdrIfNoneMatch)
+			}
+			if hdrIfModifiedSince != "" {
+				outReq.Header.Set("If-Modified-Since", hdrIfModifiedSince)
 			}
 		}
 		if passthroughAcceptEncoding && acceptEnc != "" {
 			outReq.Header.Set("Accept-Encoding", acceptEnc)
 		}
-		if ua := strings.TrimSpace(reqHeaders.Get("User-Agent")); ua != "" {
-			outReq.Header.Set("User-Agent", ua)
-		} else {
-			outReq.Header.Set("User-Agent", "Yundu-Danmaku/"+appVersion)
-		}
+		outReq.Header.Set("User-Agent", hdrUA)
 		resp, err := a.newDanmakuClient(timeout, useEdge).Do(outReq) // #nosec G704 -- validated admin config upstream routed through edge egress when bound.
 		if err != nil {
 			return danmakuCachedResponse{}, err
@@ -540,10 +582,15 @@ func (a *App) fetchDanmakuUpstream(
 		if v := strings.TrimSpace(resp.Header.Get("Content-Encoding")); v != "" && !resp.Uncompressed {
 			ce = v
 		}
+		cl := int64(len(bodyBytes))
+		if method == http.MethodHead {
+			cl = resp.ContentLength
+		}
 		return danmakuCachedResponse{
 			statusCode:      resp.StatusCode,
 			contentType:     allowedCT,
 			contentEncoding: ce,
+			contentLength:   cl,
 			etag:            resp.Header.Get("ETag"),
 			cacheControl:    resp.Header.Get("Cache-Control"),
 			lastModified:    resp.Header.Get("Last-Modified"),
@@ -592,7 +639,13 @@ func (a *App) writeDanmakuResponse(w http.ResponseWriter, r *http.Request, userI
 	}
 	noBodyStatus := resp.statusCode == http.StatusNotModified || resp.statusCode == http.StatusNoContent || (resp.statusCode >= 100 && resp.statusCode < 200)
 	if !noBodyStatus {
-		dst.Set("Content-Length", strconv.Itoa(len(resp.body)))
+		if r.Method == http.MethodHead {
+			if resp.contentLength >= 0 {
+				dst.Set("Content-Length", strconv.FormatInt(resp.contentLength, 10))
+			}
+		} else {
+			dst.Set("Content-Length", strconv.Itoa(len(resp.body)))
+		}
 	}
 	setDanmakuSecurityHeaders(w)
 	setDanmakuCORSHeaders(w)
@@ -609,9 +662,14 @@ func (a *App) writeDanmakuResponse(w http.ResponseWriter, r *http.Request, userI
 
 func (a *App) handleDanmakuMatch(w http.ResponseWriter, r *http.Request, userID int64, sources []DanmakuSource, restPath string) {
 	_, ids := a.ensureDanmakuState()
-	var reqBody []byte
-	if r.Body != nil {
-		reqBody, _ = io.ReadAll(io.LimitReader(r.Body, danmakuMaxReqBodyBytes))
+	reqBody, bodyErrStatus := readDanmakuRequestBody(r)
+	if bodyErrStatus != 0 {
+		msg := "请求体读取失败"
+		if bodyErrStatus == http.StatusRequestEntityTooLarge {
+			msg = "弹幕匹配请求体超出大小限制"
+		}
+		a.jsonErr(w, bodyErrStatus, msg)
+		return
 	}
 	perSourceTimeout := danmakuProxyTimeout
 	if len(sources) > 1 {
@@ -773,14 +831,21 @@ func (a *App) handleDanmakuBangumi(w http.ResponseWriter, r *http.Request, userI
 	}
 
 	upstreamPath := "/api/v2/bangumi/" + url.PathEscape(upstreamID)
+	hadAny := false
+	allEdgeOffline := true
 	for _, src := range candidates {
+		hadAny = true
 		resp, err := a.fetchDanmakuUpstream(
 			r.Context(), src, r.Method, upstreamPath, r.URL.RawQuery,
 			nil, r.Header, false, danmakuProxyTimeout, routeCacheTTL(dmRouteBangumi), dmRouteBangumi,
 		)
 		if err != nil {
+			if !errors.Is(err, errEdgeFullNodeUnavailable) {
+				allEdgeOffline = false
+			}
 			continue
 		}
+		allEdgeOffline = false
 		if resp.statusCode == http.StatusTooManyRequests || resp.statusCode >= 500 {
 			continue
 		}
@@ -798,6 +863,10 @@ func (a *App) handleDanmakuBangumi(w http.ResponseWriter, r *http.Request, userI
 			}
 		}
 		a.writeDanmakuResponse(w, r, userID, resp)
+		return
+	}
+	if hadAny && allEdgeOffline {
+		a.jsonErr(w, http.StatusServiceUnavailable, "弹幕出口节点离线或不可用")
 		return
 	}
 	a.jsonErr(w, http.StatusBadGateway, "弹幕剧集详情获取失败")
@@ -826,15 +895,22 @@ func (a *App) handleDanmakuCommentByID(w http.ResponseWriter, r *http.Request, u
 	upstreamPath := "/api/v2/comment/" + url.PathEscape(upstreamID)
 	var fallback *danmakuCachedResponse
 	var lastErr error
+	hadAny := false
+	allEdgeOffline := true
 	for _, src := range candidates {
+		hadAny = true
 		resp, err := a.fetchDanmakuUpstream(
 			r.Context(), src, r.Method, upstreamPath, r.URL.RawQuery,
 			nil, r.Header, true, danmakuProxyTimeout, routeCacheTTL(dmRouteCommentByID), dmRouteCommentByID,
 		)
 		if err != nil {
 			lastErr = err
+			if !errors.Is(err, errEdgeFullNodeUnavailable) {
+				allEdgeOffline = false
+			}
 			continue
 		}
+		allEdgeOffline = false
 		if resp.statusCode == http.StatusTooManyRequests || resp.statusCode >= 500 {
 			continue
 		}
@@ -860,6 +936,10 @@ func (a *App) handleDanmakuCommentByID(w http.ResponseWriter, r *http.Request, u
 		a.writeDanmakuResponse(w, r, userID, *fallback)
 		return
 	}
+	if hadAny && allEdgeOffline {
+		a.jsonErr(w, http.StatusServiceUnavailable, "弹幕出口节点离线或不可用")
+		return
+	}
 	if lastErr != nil && strings.Contains(lastErr.Error(), "size limit") {
 		a.jsonErr(w, http.StatusBadGateway, "弹幕上游响应超出大小限制")
 		return
@@ -873,20 +953,36 @@ func (a *App) handleDanmakuCommentByID(w http.ResponseWriter, r *http.Request, u
 
 func (a *App) handleDanmakuFailover(w http.ResponseWriter, r *http.Request, userID int64, sources []DanmakuSource, kind danmakuRouteKind, restPath string) {
 	var reqBody []byte
-	if r.Method == http.MethodPost && r.Body != nil {
-		reqBody, _ = io.ReadAll(io.LimitReader(r.Body, danmakuMaxReqBodyBytes))
+	if r.Method == http.MethodPost {
+		var bodyErrStatus int
+		reqBody, bodyErrStatus = readDanmakuRequestBody(r)
+		if bodyErrStatus != 0 {
+			msg := "请求体读取失败"
+			if bodyErrStatus == http.StatusRequestEntityTooLarge {
+				msg = "弹幕请求体超出大小限制"
+			}
+			a.jsonErr(w, bodyErrStatus, msg)
+			return
+		}
 	}
 	var fallback *danmakuCachedResponse
 	var lastErr error
+	hadAny := false
+	allEdgeOffline := true
 	for _, src := range sources {
+		hadAny = true
 		resp, err := a.fetchDanmakuUpstream(
 			r.Context(), src, r.Method, restPath, r.URL.RawQuery,
 			reqBody, r.Header, true, danmakuProxyTimeout, routeCacheTTL(kind), kind,
 		)
 		if err != nil {
 			lastErr = err
+			if !errors.Is(err, errEdgeFullNodeUnavailable) {
+				allEdgeOffline = false
+			}
 			continue
 		}
+		allEdgeOffline = false
 		if resp.statusCode == http.StatusTooManyRequests || resp.statusCode >= 500 {
 			continue
 		}
@@ -910,6 +1006,10 @@ func (a *App) handleDanmakuFailover(w http.ResponseWriter, r *http.Request, user
 	}
 	if fallback != nil {
 		a.writeDanmakuResponse(w, r, userID, *fallback)
+		return
+	}
+	if hadAny && allEdgeOffline {
+		a.jsonErr(w, http.StatusServiceUnavailable, "弹幕出口节点离线或不可用")
 		return
 	}
 	if lastErr != nil && strings.Contains(lastErr.Error(), "size limit") {

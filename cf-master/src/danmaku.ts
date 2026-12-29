@@ -42,15 +42,15 @@ function classifyDanmakuRequest(method: string, restPath: string): { kind: Danma
   if (lower.includes('%2e') || lower.includes('%2f') || lower.includes('%5c') || lower.includes('%00')) {
     return null
   }
+  const exact = lower.length > 1 && lower.endsWith('/') ? lower.slice(0, -1) : lower
   if (method === 'GET' || method === 'HEAD') {
-    if (lower === '/api/v2/search/anime') return { kind: 'search_anime', arg: '' }
-    if (lower === '/api/v2/search/episodes') return { kind: 'search_episodes', arg: '' }
-    if (lower === '/api/v2/comment') return { kind: 'comment_url', arg: '' }
+    if (exact === '/api/v2/search/anime') return { kind: 'search_anime', arg: '' }
+    if (exact === '/api/v2/search/episodes') return { kind: 'search_episodes', arg: '' }
+    if (exact === '/api/v2/comment') return { kind: 'comment_url', arg: '' }
     if (
-      lower === '/api/v2/fongmi/danmaku' ||
-      lower === '/danmaku' ||
-      lower === '/danmaku/' ||
-      lower === '/danmaku/api/v2/fongmi/danmaku'
+      exact === '/api/v2/fongmi/danmaku' ||
+      exact === '/danmaku' ||
+      exact === '/danmaku/api/v2/fongmi/danmaku'
     ) {
       return { kind: 'fongmi', arg: '' }
     }
@@ -65,18 +65,36 @@ function classifyDanmakuRequest(method: string, restPath: string): { kind: Danma
       return null
     }
   } else if (method === 'POST') {
-    if (lower === '/api/v2/match') return { kind: 'match', arg: '' }
-    if (lower === '/api/v2/segmentcomment') return { kind: 'segmentcomment', arg: '' }
+    if (exact === '/api/v2/match') return { kind: 'match', arg: '' }
+    if (exact === '/api/v2/segmentcomment') return { kind: 'segmentcomment', arg: '' }
     if (
-      lower === '/api/v2/fongmi/danmaku' ||
-      lower === '/danmaku' ||
-      lower === '/danmaku/' ||
-      lower === '/danmaku/api/v2/fongmi/danmaku'
+      exact === '/api/v2/fongmi/danmaku' ||
+      exact === '/danmaku' ||
+      exact === '/danmaku/api/v2/fongmi/danmaku'
     ) {
       return { kind: 'fongmi', arg: '' }
     }
   }
   return null
+}
+
+function isAllowedDanmakuMediaType(rawCt: string): boolean {
+  const ct = String(rawCt || '').split(';', 1)[0].trim().toLowerCase()
+  if (!ct) return true
+  if (ct === 'application/json' || ct === 'application/xml' || ct === 'text/xml' || ct === 'text/plain') {
+    return true
+  }
+  return ct.startsWith('application/') && (ct.endsWith('+json') || ct.endsWith('+xml'))
+}
+
+function buildTextDanmakuHeaders(srcHeaders: Headers, fallbackCt = ''): Headers {
+  const headers = setDanmakuHeaders(new Headers(srcHeaders))
+  headers.delete('Content-Encoding')
+  headers.delete('Content-Length')
+  if (fallbackCt && !headers.get('Content-Type')) {
+    headers.set('Content-Type', fallbackCt)
+  }
+  return headers
 }
 
 function setDanmakuHeaders(headers: Headers): Headers {
@@ -141,6 +159,7 @@ async function fetchViaSourceEdge(
   search: string,
   body: ArrayBuffer | null,
   req: Request,
+  timeoutMs = 0,
 ): Promise<Response | null> {
   const edge = await getEdgeNodeWithToken(env, src.egress_node_id)
   if (!edge || !edge.online || !edge.token || !edge.publicURL) return null
@@ -164,12 +183,16 @@ async function fetchViaSourceEdge(
     headers.set('Content-Type', req.headers.get('Content-Type') || 'application/json')
   }
   try {
-    return await fetch(`${edge.publicURL.replace(/\/+$/, '')}${EDGE_EGRESS_PATH}`, {
+    const init: RequestInit = {
       method,
       headers,
       body: method === 'POST' && body ? body : undefined,
       redirect: 'manual',
-    })
+    }
+    if (timeoutMs > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      init.signal = AbortSignal.timeout(timeoutMs)
+    }
+    return await fetch(`${edge.publicURL.replace(/\/+$/, '')}${EDGE_EGRESS_PATH}`, init)
   } catch {
     return null
   }
@@ -452,15 +475,23 @@ export async function handleDanmakuProxy(req: Request, env: Env): Promise<Respon
     return buildDanmakuJsonResponse({ error: '不支持或已拦截的弹幕接口路径' }, 403)
   }
 
-  const reqBody =
-    req.method === 'POST'
-      ? (await req.arrayBuffer()).slice(0, DANMAKU_MAX_REQ_BODY)
-      : null
+  let reqBody: ArrayBuffer | null = null
+  if (req.method === 'POST') {
+    const rawBuf = await req.arrayBuffer()
+    if (rawBuf.byteLength > DANMAKU_MAX_REQ_BODY) {
+      return buildDanmakuJsonResponse({ error: '弹幕请求体超出大小限制' }, 413)
+    }
+    reqBody = rawBuf
+  }
+  const forwardPath =
+    route.kind !== 'bangumi' && route.kind !== 'comment_id' && restPath.length > 1 && restPath.endsWith('/')
+      ? restPath.slice(0, -1)
+      : restPath
 
   if (route.kind === 'match') {
     let fallbackEmpty: string | null = null
     for (const src of sources) {
-      const resp = await fetchViaSourceEdge(env, src, 'POST', restPath, url.search, reqBody, req)
+      const resp = await fetchViaSourceEdge(env, src, 'POST', forwardPath, url.search, reqBody, req)
       if (!resp || resp.status === 429 || resp.status >= 500 || resp.status !== 200) continue
       const obj = (await resp.json().catch(() => null)) as Record<string, unknown> | null
       if (!obj) continue
@@ -497,10 +528,13 @@ export async function handleDanmakuProxy(req: Request, env: Env): Promise<Respon
   if (route.kind === 'search_anime' || route.kind === 'search_episodes') {
     const annotate = sources.length > 1
     const rewriteEps = route.kind === 'search_episodes'
+    const searchTimeout = sources.length > 1 ? 4000 : 0
     const outcomes = await Promise.all(
       sources.map(async src => {
-        const resp = await fetchViaSourceEdge(env, src, 'GET', restPath, url.search, null, req)
-        if (!resp || resp.status !== 200) return { ok: false, animes: [] as Record<string, unknown>[] }
+        const resp = await fetchViaSourceEdge(env, src, 'GET', forwardPath, url.search, null, req, searchTimeout)
+        if (!resp || resp.status !== 200 || !isAllowedDanmakuMediaType(resp.headers.get('Content-Type') || '')) {
+          return { ok: false, animes: [] as Record<string, unknown>[] }
+        }
         const obj = (await resp.json().catch(() => null)) as Record<string, unknown> | null
         if (!obj || !Array.isArray(obj.animes)) return { ok: false, animes: [] as Record<string, unknown>[] }
         const animes: Record<string, unknown>[] = []
@@ -540,12 +574,26 @@ export async function handleDanmakuProxy(req: Request, env: Env): Promise<Respon
     for (const src of candidates) {
       const resp = await fetchViaSourceEdge(env, src, req.method, targetPath, url.search, null, req)
       if (!resp || resp.status === 429 || resp.status >= 500) continue
+      const ct = resp.headers.get('Content-Type') || ''
+      if (!isAllowedDanmakuMediaType(ct)) {
+        return buildDanmakuJsonResponse({ error: '弹幕上游返回了不支持的内容类型' }, 502)
+      }
       if (resp.status === 200 && req.method !== 'HEAD') {
-        const obj = (await resp.json().catch(() => null)) as Record<string, unknown> | null
+        const rawText = await resp.text()
+        let obj: Record<string, unknown> | null = null
+        try {
+          obj = JSON.parse(rawText) as Record<string, unknown>
+        } catch {
+          obj = null
+        }
         if (obj && obj.bangumi && typeof obj.bangumi === 'object') {
           await rewriteAnimeObj(env, obj.bangumi as Record<string, unknown>, src, false, true)
           return buildDanmakuJsonResponse(obj, 200)
         }
+        return new Response(rawText, {
+          status: resp.status,
+          headers: buildTextDanmakuHeaders(resp.headers, 'application/json; charset=utf-8'),
+        })
       }
       return new Response(resp.body, { status: resp.status, headers: setDanmakuHeaders(new Headers(resp.headers)) })
     }
@@ -569,12 +617,19 @@ export async function handleDanmakuProxy(req: Request, env: Env): Promise<Respon
     for (const src of candidates) {
       const resp = await fetchViaSourceEdge(env, src, req.method, targetPath, url.search, null, req)
       if (!resp || resp.status === 429 || resp.status >= 500) continue
-      if (candidates.length === 1 || resp.status === 304 || req.method === 'HEAD') {
+      const rawCt = resp.headers.get('Content-Type') || ''
+      if (!isAllowedDanmakuMediaType(rawCt)) {
+        if (candidates.length === 1) {
+          return buildDanmakuJsonResponse({ error: '弹幕上游返回了不支持的内容类型' }, 502)
+        }
+        continue
+      }
+      if (resp.status === 304 || req.method === 'HEAD') {
         return new Response(resp.body, { status: resp.status, headers: setDanmakuHeaders(new Headers(resp.headers)) })
       }
       if (resp.status === 200) {
         const text = await resp.text()
-        const ct = (resp.headers.get('Content-Type') || '').toLowerCase()
+        const ct = rawCt.toLowerCase()
         let empty = !text.trim()
         if (!empty && (ct.includes('xml') || text.trimStart().startsWith('<'))) {
           empty = !text.includes('<d ') && !text.includes('<d>')
@@ -585,8 +640,8 @@ export async function handleDanmakuProxy(req: Request, env: Env): Promise<Respon
             empty = false
           }
         }
-        const out = new Response(text, { status: resp.status, headers: setDanmakuHeaders(new Headers(resp.headers)) })
-        if (!empty) return out
+        const out = new Response(text, { status: resp.status, headers: buildTextDanmakuHeaders(resp.headers) })
+        if (candidates.length === 1 || !empty) return out
         fallbackResp = out
         continue
       }
@@ -601,14 +656,21 @@ export async function handleDanmakuProxy(req: Request, env: Env): Promise<Respon
   // Ordered failover for comment?url=, segmentcomment, fongmi
   let fallbackResp: Response | null = null
   for (const src of sources) {
-    const resp = await fetchViaSourceEdge(env, src, req.method, restPath, url.search, reqBody, req)
+    const resp = await fetchViaSourceEdge(env, src, req.method, forwardPath, url.search, reqBody, req)
     if (!resp || resp.status === 429 || resp.status >= 500) continue
-    if (sources.length === 1 || resp.status === 304 || req.method === 'HEAD') {
+    const rawCt = resp.headers.get('Content-Type') || ''
+    if (!isAllowedDanmakuMediaType(rawCt)) {
+      if (sources.length === 1) {
+        return buildDanmakuJsonResponse({ error: '弹幕上游返回了不支持的内容类型' }, 502)
+      }
+      continue
+    }
+    if (resp.status === 304 || req.method === 'HEAD') {
       return new Response(resp.body, { status: resp.status, headers: setDanmakuHeaders(new Headers(resp.headers)) })
     }
     if (resp.status === 200) {
       const text = await resp.text()
-      const ct = (resp.headers.get('Content-Type') || '').toLowerCase()
+      const ct = rawCt.toLowerCase()
       let empty = !text.trim()
       if (!empty && (ct.includes('xml') || text.trimStart().startsWith('<'))) {
         empty = !text.includes('<d ') && !text.includes('<d>')
@@ -619,8 +681,8 @@ export async function handleDanmakuProxy(req: Request, env: Env): Promise<Respon
           empty = false
         }
       }
-      const out = new Response(text, { status: resp.status, headers: setDanmakuHeaders(new Headers(resp.headers)) })
-      if (!empty) return out
+      const out = new Response(text, { status: resp.status, headers: buildTextDanmakuHeaders(resp.headers) })
+      if (sources.length === 1 || !empty) return out
       fallbackResp = out
       continue
     }

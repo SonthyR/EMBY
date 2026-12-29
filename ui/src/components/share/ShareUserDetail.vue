@@ -392,8 +392,8 @@ const unassignedSites = computed(() => {
 const assignedDanmakuIds = computed(() => new Set(detail.value?.danmaku_source_ids || []))
 const assignedDanmakuList = computed(() =>
   props.danmakuSources
-    .map((source, idx) => ({ source, rank: idx + 1 }))
-    .filter(row => assignedDanmakuIds.value.has(row.source.id)),
+    .filter(source => assignedDanmakuIds.value.has(source.id))
+    .map((source, idx) => ({ source, rank: idx + 1 })),
 )
 const enabledAssignedDanmakuCount = computed(() => assignedDanmakuList.value.filter(r => r.source.enabled).length)
 const unifiedDanmakuUrl = computed(() => {

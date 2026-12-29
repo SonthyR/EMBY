@@ -383,7 +383,7 @@ func TestDanmakuEdgeEgressAndFailClosed(t *testing.T) {
 		t.Fatalf("expected edge test OK via RFC-JPCO, got %+v", testRes)
 	}
 
-	// Disable RFC-JPCO -> MUST FAIL CLOSED (502/503) and NEVER leak Master IP to upstream!
+	// Disable RFC-JPCO -> MUST FAIL CLOSED (503) and NEVER leak Master IP to upstream!
 	disableRec := httptest.NewRecorder()
 	app.handleEdgeNodeByID(disableRec, httptest.NewRequest(http.MethodPut, "/api/edge-nodes/"+strconv.FormatInt(node.ID, 10), strings.NewReader(`{"name":"RFC-JPCO","public_port":`+strconv.Itoa(agentPort)+`,"public_ip":"127.0.0.1","tls_mode":"http","enabled":false}`)))
 	if disableRec.Code != http.StatusOK {
@@ -393,8 +393,8 @@ func TestDanmakuEdgeEgressAndFailClosed(t *testing.T) {
 	hitsBefore := upstreamHits.Load()
 	failRec := httptest.NewRecorder()
 	app.handleDanmakuProxy(failRec, httptest.NewRequest(http.MethodGet, "/dm/jpco_user/"+stored.danmakuToken+"/api/v2/bangumi/99", nil))
-	if failRec.Code != http.StatusServiceUnavailable && failRec.Code != http.StatusBadGateway {
-		t.Fatalf("expected 502/503 fail-closed when pinned edge disabled, got %d body=%s", failRec.Code, failRec.Body.String())
+	if failRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 fail-closed when pinned edge disabled, got %d body=%s", failRec.Code, failRec.Body.String())
 	}
 	failTestRec := httptest.NewRecorder()
 	app.handleDanmakuSourceByID(failTestRec, httptest.NewRequest(http.MethodPost, "/api/danmaku-sources/"+strconv.FormatInt(src.ID, 10)+"/test", nil))

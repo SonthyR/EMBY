@@ -330,3 +330,79 @@ func TestDanmakuSharedCacheSingleFlightAndInvalidation(t *testing.T) {
 		t.Fatalf("expected 429 NOT cached (hits=4), got %d", hits.Load())
 	}
 }
+
+func TestDanmakuAuditRegressions(t *testing.T) {
+	app, site := setupDanmakuTestApp(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/comment/304test" {
+			if r.Header.Get("If-None-Match") == `"v1"` {
+				w.Header().Set("ETag", `"v1"`)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"v1"`)
+			_, _ = w.Write([]byte(`{"count":1,"comments":[{"p":"1,1,25,16777215","m":"fresh"}]}`))
+			return
+		}
+		if r.URL.Path == "/api/v2/match" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"errorCode":0,"success":true,"isMatched":true,"matches":[{"animeId":1,"episodeId":2,"animeTitle":"TS"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"errorCode":0,"success":true,"animes":[{"animeId":1,"animeTitle":"TS"}]}`))
+	}))
+	defer upstream.Close()
+
+	body, _ := json.Marshal(map[string]any{"name": "AuditSrc", "upstream_url": upstream.URL, "enabled": true})
+	rec := httptest.NewRecorder()
+	app.handleDanmakuSources(rec, httptest.NewRequest(http.MethodPost, "/api/danmaku-sources", bytes.NewReader(body)))
+	var src DanmakuSource
+	_ = json.Unmarshal(rec.Body.Bytes(), &src)
+
+	user := createDanmakuTestShareUser(t, app, site.ID, "alice", "", true, 0, []int64{src.ID})
+	stored, _ := app.db.getShareUser(user.ID)
+
+	// 1. Conditional If-None-Match (304) must NOT poison subsequent unconditional 200.
+	condReq := httptest.NewRequest(http.MethodGet, "/dm/alice/"+stored.danmakuToken+"/api/v2/comment/304test", nil)
+	condReq.Header.Set("If-None-Match", `"v1"`)
+	condRec := httptest.NewRecorder()
+	app.handleDanmakuProxy(condRec, condReq)
+	if condRec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 for conditional request, got %d", condRec.Code)
+	}
+	uncondRec := httptest.NewRecorder()
+	app.handleDanmakuProxy(uncondRec, httptest.NewRequest(http.MethodGet, "/dm/alice/"+stored.danmakuToken+"/api/v2/comment/304test", nil))
+	if uncondRec.Code != http.StatusOK || !strings.Contains(uncondRec.Body.String(), "fresh") {
+		t.Fatalf("expected 200 fresh body after 304, got %d %s", uncondRec.Code, uncondRec.Body.String())
+	}
+
+	// 2. Trailing slashes on exact endpoints work cleanly.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/api/v2/match/"},
+		{http.MethodGet, "/api/v2/search/anime/?keyword=ts"},
+		{http.MethodGet, "/api/v2/comment/?url=https://example.com/v"},
+	} {
+		var rBody *strings.Reader
+		if tc.method == http.MethodPost {
+			rBody = strings.NewReader(`{"fileName":"TS.mkv"}`)
+		} else {
+			rBody = strings.NewReader("")
+		}
+		trRec := httptest.NewRecorder()
+		app.handleDanmakuProxy(trRec, httptest.NewRequest(tc.method, "/dm/alice/"+stored.danmakuToken+tc.path, rBody))
+		if trRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for trailing slash %s %s, got %d %s", tc.method, tc.path, trRec.Code, trRec.Body.String())
+		}
+	}
+
+	// 3. Oversized POST body (> 2 MiB) returns 413 instead of silently truncating.
+	big := bytes.Repeat([]byte("a"), int(danmakuMaxReqBodyBytes)+16)
+	bigRec := httptest.NewRecorder()
+	app.handleDanmakuProxy(bigRec, httptest.NewRequest(http.MethodPost, "/dm/alice/"+stored.danmakuToken+"/api/v2/match", bytes.NewReader(big)))
+	if bigRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized match body, got %d", bigRec.Code)
+	}
+}
