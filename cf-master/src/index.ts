@@ -9,7 +9,7 @@ import {
   handleMasterNodeStub,
   handleSystemSettings,
 } from './compat.ts'
-import { handleDanmakuProxy, handleDanmakuSourceByID, handleDanmakuSources, handleDanmakuTest } from './danmaku.ts'
+import { handleDanmakuProxy, handleDanmakuSourceByID, handleDanmakuSources, handleDanmakuSourcesReorder, handleDanmakuTest } from './danmaku.ts'
 import { ensureSchema, getKvConfig, setKvConfig } from './db.ts'
 import { handleAgentHeartbeat, handleEdgeNodeByID, handleEdgeNodes } from './edges.ts'
 import { appVersion, isSameOriginRequest, isStateChangingMethod, jsonErr, jsonOK, readJsonBody, withSecurityHeaders } from './http.ts'
@@ -186,6 +186,7 @@ async function routeRequest(req: WorkerRequest, env: Env, ctx?: ExecutionContext
     }
 
     if (pathname === '/api/danmaku-sources') return handleDanmakuSources(req, env)
+    if (pathname === '/api/danmaku-sources/reorder') return handleDanmakuSourcesReorder(req, env)
     if (pathname === '/api/danmaku-sources/test') return handleDanmakuTest(req, env)
     if (pathname.startsWith('/api/danmaku-sources/')) {
       const rest = pathname.slice('/api/danmaku-sources/'.length)
@@ -229,6 +230,7 @@ export default {
       env.DB.batch([
         env.DB.prepare('DELETE FROM edge_revoked_sessions WHERE revoked_at_ms<?').bind(Date.now() - 6 * 3600 * 1000),
         env.DB.prepare('DELETE FROM edge_traffic_batches WHERE created_at<?').bind(Math.floor(Date.now() / 1000) - 7 * 86400),
+        env.DB.prepare("DELETE FROM danmaku_id_map WHERE created_at < datetime('now', '-14 days')"),
       ]).catch(() => {}),
     )
   },

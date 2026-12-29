@@ -390,19 +390,31 @@ const unassignedSites = computed(() => {
 })
 
 const assignedDanmakuIds = computed(() => new Set(detail.value?.danmaku_source_ids || []))
-const assignedDanmakuList = computed(() => {
-  const urlById = new Map((detail.value?.danmaku_sources || []).map(d => [d.id, d.url]))
-  return props.danmakuSources
-    .filter(d => assignedDanmakuIds.value.has(d.id))
-    .map(d => ({ source: d, url: urlById.get(d.id) || '' }))
+const assignedDanmakuList = computed(() =>
+  props.danmakuSources
+    .map((source, idx) => ({ source, rank: idx + 1 }))
+    .filter(row => assignedDanmakuIds.value.has(row.source.id)),
+)
+const enabledAssignedDanmakuCount = computed(() => assignedDanmakuList.value.filter(r => r.source.enabled).length)
+const unifiedDanmakuUrl = computed(() => {
+  if (!detail.value || enabledAssignedDanmakuCount.value === 0) return ''
+  return detail.value.danmaku_url || detail.value.danmaku_sources?.[0]?.url || ''
 })
 const unassignedDanmakuList = computed(() => props.danmakuSources.filter(d => !assignedDanmakuIds.value.has(d.id)))
+const unassignedEnabledDanmakuList = computed(() => unassignedDanmakuList.value.filter(d => d.enabled))
 
 async function assignDanmaku(dm: DanmakuSource) {
   const u = detail.value
   if (!u || busy.value) return
   const nextIds = [...new Set([...(u.danmaku_source_ids || []), dm.id])]
   await run(`dm-add-${dm.id}`, () => shareApi.update(u.id, shareUserToInput(u, { danmaku_source_ids: nextIds })), `已分配弹幕「${dm.name}」`)
+}
+
+async function assignAllDanmaku() {
+  const u = detail.value
+  if (!u || busy.value || !unassignedEnabledDanmakuList.value.length) return
+  const nextIds = [...new Set([...(u.danmaku_source_ids || []), ...unassignedEnabledDanmakuList.value.map(d => d.id)])]
+  await run('dm-add-all', () => shareApi.update(u.id, shareUserToInput(u, { danmaku_source_ids: nextIds })), '已分配全部启用弹幕源')
 }
 
 async function unassignDanmaku(dm: DanmakuSource) {
@@ -1213,11 +1225,28 @@ function onSwitchUser(event: Event) {
 
             <section v-if="danmakuSources.length" class="sub-block divider-top">
               <div class="block-head">
-                <h3>分配的弹幕服务</h3>
-                <span class="faint hint">跨站通用 · 随账号有效期联动</span>
+                <h3>专属聚合弹幕</h3>
+                <span class="faint hint">跨站通用 · 按全局优先级自动容灾</span>
               </div>
+
+              <div v-if="unifiedDanmakuUrl" class="dm-unified-box">
+                <div class="dm-unified-meta">
+                  <span class="active-chip">已聚合 {{ enabledAssignedDanmakuCount }} 个启用源 · 自动容灾</span>
+                  <div class="dm-unified-actions">
+                    <button type="button" class="dm-action-btn primary" :disabled="!!busy" @click="copyDanmakuURL(unifiedDanmakuUrl)">
+                      <Copy />复制地址
+                    </button>
+                    <button type="button" class="dm-action-btn" :disabled="!!busy" @click="resetDanmakuToken">
+                      重置凭证
+                    </button>
+                  </div>
+                </div>
+                <div class="dm-unified-url mono" :title="unifiedDanmakuUrl">{{ unifiedDanmakuUrl }}</div>
+              </div>
+
               <div v-if="assignedDanmakuList.length" class="drag-list">
-                <div v-for="{ source, url } in assignedDanmakuList" :key="source.id" class="drag-row" :class="{ off: !source.enabled }">
+                <div v-for="({ source, rank }) in assignedDanmakuList" :key="source.id" class="drag-row" :class="{ off: !source.enabled }">
+                  <span class="rank-pill">#{{ rank }}</span>
                   <div class="site-info">
                     <span class="site-name" :title="source.name">{{ source.name }}</span>
                     <span class="active-tag">{{ source.egress_name || (source.egress_node_id > 0 ? `节点 #${source.egress_node_id}` : '主机直出') }}</span>
@@ -1225,21 +1254,10 @@ function onSwitchUser(event: Event) {
                   </div>
                   <div class="row-tools">
                     <button
-                      v-if="url"
-                      type="button"
-                      class="tool-btn"
-                      :disabled="!!busy"
-                      title="复制该用户专属弹幕地址"
-                      aria-label="复制弹幕地址"
-                      @click="copyDanmakuURL(url)"
-                    >
-                      <Copy />
-                    </button>
-                    <button
                       type="button"
                       class="tool-btn remove"
                       :disabled="!!busy"
-                      title="取消分配该弹幕源"
+                      title="移出聚合池"
                       aria-label="取消分配弹幕源"
                       @click="unassignDanmaku(source)"
                     >
@@ -1251,7 +1269,18 @@ function onSwitchUser(event: Event) {
               <p v-else class="faint none">暂未分配弹幕服务</p>
 
               <div v-if="unassignedDanmakuList.length" class="unassigned-wrap">
-                <span class="unassigned-label">点击分配弹幕服务</span>
+                <div class="unassigned-head">
+                  <span class="unassigned-label">点击加入该用户聚合池</span>
+                  <button
+                    v-if="unassignedEnabledDanmakuList.length > 1"
+                    type="button"
+                    class="assign-all-btn"
+                    :disabled="!!busy"
+                    @click="assignAllDanmaku"
+                  >
+                    全部分配
+                  </button>
+                </div>
                 <div class="unassigned-chips">
                   <button
                     v-for="dm in unassignedDanmakuList"
@@ -1720,6 +1749,56 @@ function onSwitchUser(event: Event) {
 }
 .secret { display: flex; align-items: center; gap: 4px; }
 .dm-links { display: flex; flex-direction: column; gap: 4px; }
+.dm-unified-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+}
+.dm-unified-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.dm-unified-actions { display: flex; align-items: center; gap: 6px; }
+.dm-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.dm-action-btn svg { width: 13px; height: 13px; }
+.dm-action-btn.primary { border-color: var(--accent-border); color: var(--accent); }
+.dm-action-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.dm-unified-url {
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.unassigned-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.assign-all-btn {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.assign-all-btn:hover { text-decoration: underline; }
+.assign-all-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .secret .mono { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .secret button { display: grid; place-items: center; width: 26px; height: 26px; border: 0; border-radius: 50%; background: transparent; color: var(--text-3); cursor: pointer; flex: 0 0 26px; }
 .secret button:hover { background: var(--surface-hover); color: var(--text); }

@@ -175,6 +175,12 @@ func TestV1134AdaptiveRoutingPeakOffpeakAndBothStrategies(t *testing.T) {
 	}
 
 	// Verify site-pinned edge_full strictly obeys site pin and NEVER overrides Node A!
+	// nodeDecisionByID compares against wall-clock time.Now(), so keep Node A fresh during this check.
+	app.pm.edges.mu.Lock()
+	if n := app.pm.edges.nodes[nodeA]; n != nil {
+		n.lastSeen = time.Now()
+	}
+	app.pm.edges.mu.Unlock()
 	pinnedSite := *site
 	pinnedSite.EdgeRoutingMode = edgeRoutingModeEdgeFull
 	pinnedSite.EdgePinnedNodeID = nodeA
@@ -182,6 +188,7 @@ func TestV1134AdaptiveRoutingPeakOffpeakAndBothStrategies(t *testing.T) {
 	if err != nil || pinnedDec.NodeID != nodeA || pinnedLocked != nodeA {
 		t.Fatalf("site-pinned edge_full violated pin: dec=%+v locked=%d err=%v", pinnedDec, pinnedLocked, err)
 	}
+	setNow(curNow)
 
 	// 6. Day 7 20:30 (+6 days): 72h half-life natural decay restores Node A into healthy tier so it gets a fair retry!
 	setNow(time.Date(2027, 1, 3, 20, 30, 0, 0, shLoc))

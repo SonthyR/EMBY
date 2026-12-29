@@ -304,30 +304,30 @@ func TestV180DanmakuProxyIsolationAndLimits(t *testing.T) {
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/xml":
+		case "/api/v2/comment/xml":
 			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 			w.Header().Set("X-Evil-Header", "should-not-leak")
 			w.Header().Set("ETag", `"v1"`)
 			_, _ = w.Write([]byte(`<i><d p="1,1,25,16777215">hello</d></i>`))
-		case "/text":
+		case "/api/v2/comment/text":
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			_, _ = w.Write([]byte("plain-danmaku"))
-		case "/html":
+		case "/api/v2/comment/html":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = w.Write([]byte("<html><script>alert(1)</script></html>"))
-		case "/svg":
+		case "/api/v2/comment/svg":
 			w.Header().Set("Content-Type", "image/svg+xml")
 			_, _ = w.Write([]byte(`<svg onload="alert(1)"/>`))
-		case "/gzip":
+		case "/api/v2/comment/gzip":
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Content-Encoding", "gzip")
 			gz := gzip.NewWriter(w)
 			_, _ = gz.Write([]byte(`{"comments":[1,2,3]}`))
 			_ = gz.Close()
-		case "/oversize":
+		case "/api/v2/comment/oversize":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(bytes.Repeat([]byte("a"), 2048))
-		case "/notmod":
+		case "/api/v2/comment/notmod":
 			w.Header().Set("ETag", `"v1"`)
 			w.WriteHeader(http.StatusNotModified)
 		default:
@@ -352,7 +352,7 @@ func TestV180DanmakuProxyIsolationAndLimits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getShareUser: %v", err)
 	}
-	basePath := "/dm/" + strconv.FormatInt(src.ID, 10) + "/" + stored.danmakuToken
+	basePath := "/dm/dm_user/" + stored.danmakuToken + "/api/v2/comment"
 
 	assertIsolated := func(t *testing.T, rec *httptest.ResponseRecorder) {
 		t.Helper()

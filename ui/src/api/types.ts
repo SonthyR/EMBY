@@ -178,6 +178,7 @@ export interface ShareUser {
   sites: ShareUserSite[]
   sessions?: ShareSession[]
   danmaku_source_ids?: number[]
+  danmaku_url?: string
   danmaku_sources?: MyAccountDanmakuSource[]
   created_at: string
   updated_at: string

@@ -204,6 +204,14 @@ const SCHEMA_STATEMENTS: string[] = [
     danmaku_source_id INTEGER NOT NULL,
     PRIMARY KEY(share_user_id, danmaku_source_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS danmaku_id_map (
+    vid INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    source_id INTEGER NOT NULL,
+    raw_id TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(kind, source_id, raw_id)
+  )`,
   `CREATE TABLE IF NOT EXISTS telegram_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     report_enabled INTEGER NOT NULL DEFAULT 0,

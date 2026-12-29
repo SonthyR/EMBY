@@ -34,6 +34,9 @@ type App struct {
 	speedtest         *speedtestManager
 	keepAlive         *siteKeepAliveManager
 	keepAliveOnce     sync.Once
+	danmakuStateMu    sync.Mutex
+	danmakuCache      *danmakuResponseCache
+	danmakuIDs        *danmakuIDRegistry
 	panelHost         string
 	routeDomain       string
 	routeDirect       bool

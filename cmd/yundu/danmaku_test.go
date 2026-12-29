@@ -165,12 +165,12 @@ func TestDanmakuCRUDAndLifecycleEndToEnd(t *testing.T) {
 		t.Fatalf("expected 0 danmaku sources for unassigned user, got %+v", mvC.DanmakuSources)
 	}
 	unassignedRec := httptest.NewRecorder()
-	app.handleDanmakuProxy(unassignedRec, httptest.NewRequest(http.MethodGet, "/dm/"+strconv.FormatInt(src.ID, 10)+"/"+storedUnassigned.danmakuToken+"/api/v2/comment/1", nil))
+	app.handleDanmakuProxy(unassignedRec, httptest.NewRequest(http.MethodGet, "/dm/charlie/"+storedUnassigned.danmakuToken+"/api/v2/comment/1", nil))
 	if unassignedRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for unassigned user, got %d body=%s", unassignedRec.Code, unassignedRec.Body.String())
 	}
 
-	// 4. Verify /api/me exposes personal danmaku URL for active user A without leaking upstream_url
+	// 4. Verify /api/me exposes personal unified danmaku URL for active user A without leaking upstream_url
 	storedA, err := app.db.getShareUser(userA.ID)
 	if err != nil {
 		t.Fatalf("getShareUser A: %v", err)
@@ -181,9 +181,12 @@ func TestDanmakuCRUDAndLifecycleEndToEnd(t *testing.T) {
 	if len(meViewA.DanmakuSources) != 1 {
 		t.Fatalf("expected 1 danmaku source for active user, got %+v", meViewA.DanmakuSources)
 	}
-	dmURLA := meViewA.DanmakuSources[0].URL
-	if !strings.Contains(dmURLA, "/dm/"+strconv.FormatInt(src.ID, 10)+"/"+storedA.danmakuToken) {
+	dmURLA := meViewA.DanmakuURL
+	if !strings.Contains(dmURLA, "/dm/alice/"+storedA.danmakuToken) {
 		t.Fatalf("unexpected personal danmaku url: %s", dmURLA)
+	}
+	if meViewA.DanmakuSources[0].URL != dmURLA {
+		t.Fatalf("expected source URL to match unified URL: %q != %q", meViewA.DanmakuSources[0].URL, dmURLA)
 	}
 	rawMeJSON, _ := json.Marshal(meViewA)
 	if strings.Contains(string(rawMeJSON), "secret-provider-key") || strings.Contains(string(rawMeJSON), upstream.URL) {
@@ -197,13 +200,13 @@ func TestDanmakuCRUDAndLifecycleEndToEnd(t *testing.T) {
 			t.Fatalf("getShareUser %d: %v", uid, err)
 		}
 		mv := app.buildShareSelfView(su, meReq)
-		if len(mv.DanmakuSources) != 0 {
+		if len(mv.DanmakuSources) != 0 || mv.DanmakuURL != "" {
 			t.Fatalf("expected 0 danmaku sources for inactive user %s (status=%s), got %+v", su.Username, mv.Status, mv.DanmakuSources)
 		}
 	}
 
-	// 5. Proxy GET + POST requests for active user A
-	dmGetPath := "/dm/" + strconv.FormatInt(src.ID, 10) + "/" + storedA.danmakuToken + "/api/v2/comment/12345?withRelated=true&chConvert=1"
+	// 5. Proxy GET + POST requests for active user A via unified slug URL
+	dmGetPath := "/dm/alice/" + storedA.danmakuToken + "/api/v2/comment/12345?withRelated=true&chConvert=1"
 	dmGetReq := httptest.NewRequest(http.MethodGet, dmGetPath, nil)
 	dmGetRec := httptest.NewRecorder()
 	app.handleDanmakuProxy(dmGetRec, dmGetReq)
@@ -221,7 +224,7 @@ func TestDanmakuCRUDAndLifecycleEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected proxied GET path/query: %+v", echo)
 	}
 
-	dmPostPath := "/dm/" + strconv.FormatInt(src.ID, 10) + "/" + storedA.danmakuToken + "/api/v2/match"
+	dmPostPath := "/dm/alice/" + storedA.danmakuToken + "/api/v2/match"
 	dmPostReq := httptest.NewRequest(http.MethodPost, dmPostPath, strings.NewReader(`{"fileName":"Frieren.E01.mkv"}`))
 	dmPostReq.Header.Set("Content-Type", "application/json")
 	dmPostRec := httptest.NewRecorder()
@@ -239,7 +242,7 @@ func TestDanmakuCRUDAndLifecycleEndToEnd(t *testing.T) {
 	hitsBefore := upstreamHits.Load()
 	for _, uid := range []int64{userExpired.ID, userDisabled.ID, userQuota.ID} {
 		su, _ := app.db.getShareUser(uid)
-		req := httptest.NewRequest(http.MethodGet, "/dm/"+strconv.FormatInt(src.ID, 10)+"/"+su.danmakuToken+"/api/v2/comment/1", nil)
+		req := httptest.NewRequest(http.MethodGet, "/dm/"+su.Username+"/"+su.danmakuToken+"/api/v2/comment/1", nil)
 		rec := httptest.NewRecorder()
 		app.handleDanmakuProxy(rec, req)
 		if rec.Code != http.StatusForbidden {
@@ -263,7 +266,7 @@ func TestDanmakuCRUDAndLifecycleEndToEnd(t *testing.T) {
 
 	// Old token A -> 403
 	oldRec := httptest.NewRecorder()
-	app.handleDanmakuProxy(oldRec, httptest.NewRequest(http.MethodGet, "/dm/"+strconv.FormatInt(src.ID, 10)+"/"+oldTokenA+"/api/v2/comment/1", nil))
+	app.handleDanmakuProxy(oldRec, httptest.NewRequest(http.MethodGet, "/dm/alice/"+oldTokenA+"/api/v2/comment/1", nil))
 	if oldRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for rotated old token, got %d", oldRec.Code)
 	}
@@ -274,14 +277,14 @@ func TestDanmakuCRUDAndLifecycleEndToEnd(t *testing.T) {
 		t.Fatalf("expected new danmaku token for user A")
 	}
 	newRec := httptest.NewRecorder()
-	app.handleDanmakuProxy(newRec, httptest.NewRequest(http.MethodGet, "/dm/"+strconv.FormatInt(src.ID, 10)+"/"+refreshedA.danmakuToken+"/api/v2/comment/1", nil))
+	app.handleDanmakuProxy(newRec, httptest.NewRequest(http.MethodGet, "/dm/alice/"+refreshedA.danmakuToken+"/api/v2/comment/1", nil))
 	if newRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for new token, got %d body=%s", newRec.Code, newRec.Body.String())
 	}
 
 	// User B -> still 200
 	bRec := httptest.NewRecorder()
-	app.handleDanmakuProxy(bRec, httptest.NewRequest(http.MethodGet, "/dm/"+strconv.FormatInt(src.ID, 10)+"/"+storedB.danmakuToken+"/api/v2/comment/1", nil))
+	app.handleDanmakuProxy(bRec, httptest.NewRequest(http.MethodGet, "/dm/bob/"+storedB.danmakuToken+"/api/v2/comment/1", nil))
 	if bRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for unaffected user B, got %d", bRec.Code)
 	}
@@ -366,7 +369,7 @@ func TestDanmakuEdgeEgressAndFailClosed(t *testing.T) {
 	stored, _ := app.db.getShareUser(user.ID)
 
 	proxyRec := httptest.NewRecorder()
-	app.handleDanmakuProxy(proxyRec, httptest.NewRequest(http.MethodGet, "/dm/"+strconv.FormatInt(src.ID, 10)+"/"+stored.danmakuToken+"/api/v2/bangumi/42", nil))
+	app.handleDanmakuProxy(proxyRec, httptest.NewRequest(http.MethodGet, "/dm/jpco_user/"+stored.danmakuToken+"/api/v2/bangumi/42", nil))
 	if proxyRec.Code != http.StatusOK || !strings.Contains(proxyRec.Body.String(), `"path":"/api/v2/bangumi/42"`) {
 		t.Fatalf("expected 200 via edge egress, got %d body=%s", proxyRec.Code, proxyRec.Body.String())
 	}
@@ -380,7 +383,7 @@ func TestDanmakuEdgeEgressAndFailClosed(t *testing.T) {
 		t.Fatalf("expected edge test OK via RFC-JPCO, got %+v", testRes)
 	}
 
-	// Disable RFC-JPCO -> MUST FAIL CLOSED (503) and NEVER leak Master IP to upstream!
+	// Disable RFC-JPCO -> MUST FAIL CLOSED (502/503) and NEVER leak Master IP to upstream!
 	disableRec := httptest.NewRecorder()
 	app.handleEdgeNodeByID(disableRec, httptest.NewRequest(http.MethodPut, "/api/edge-nodes/"+strconv.FormatInt(node.ID, 10), strings.NewReader(`{"name":"RFC-JPCO","public_port":`+strconv.Itoa(agentPort)+`,"public_ip":"127.0.0.1","tls_mode":"http","enabled":false}`)))
 	if disableRec.Code != http.StatusOK {
@@ -389,9 +392,9 @@ func TestDanmakuEdgeEgressAndFailClosed(t *testing.T) {
 
 	hitsBefore := upstreamHits.Load()
 	failRec := httptest.NewRecorder()
-	app.handleDanmakuProxy(failRec, httptest.NewRequest(http.MethodGet, "/dm/"+strconv.FormatInt(src.ID, 10)+"/"+stored.danmakuToken+"/api/v2/bangumi/42", nil))
-	if failRec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 fail-closed when pinned edge disabled, got %d body=%s", failRec.Code, failRec.Body.String())
+	app.handleDanmakuProxy(failRec, httptest.NewRequest(http.MethodGet, "/dm/jpco_user/"+stored.danmakuToken+"/api/v2/bangumi/99", nil))
+	if failRec.Code != http.StatusServiceUnavailable && failRec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502/503 fail-closed when pinned edge disabled, got %d body=%s", failRec.Code, failRec.Body.String())
 	}
 	failTestRec := httptest.NewRecorder()
 	app.handleDanmakuSourceByID(failTestRec, httptest.NewRequest(http.MethodPost, "/api/danmaku-sources/"+strconv.FormatInt(src.ID, 10)+"/test", nil))

@@ -8,6 +8,7 @@ const mockDanmakuApi = vi.hoisted(() => ({
   create: vi.fn(),
   update: vi.fn(),
   remove: vi.fn(),
+  reorder: vi.fn(),
   test: vi.fn(),
   testDraft: vi.fn(),
 }))
@@ -123,6 +124,8 @@ describe('DanmakuDrawer & MyAccountView 弹幕服务 (v1.5.10)', () => {
 
     expect(wrapper.text()).toContain('JPCO 赠送弹幕')
     expect(wrapper.text()).toContain('RFC-JPCO')
+    expect(wrapper.text()).toContain('优先级 #1')
+    expect(wrapper.text()).not.toContain('/dm/1/<用户专属凭证>')
 
     const testBtn = wrapper.findAll('button').find(b => b.text().includes('测通'))
     expect(testBtn).toBeTruthy()
@@ -168,12 +171,19 @@ describe('DanmakuDrawer & MyAccountView 弹幕服务 (v1.5.10)', () => {
       traffic_reset_day: 0,
       sites: [],
       servers: [],
+      danmaku_url: 'https://emby.example.com/dm/alice/deadbeef00112233',
       danmaku_sources: [
         {
           id: 1,
           name: 'JPCO 赠送弹幕',
-          url: 'https://emby.example.com/dm/1/deadbeef00112233',
+          url: 'https://emby.example.com/dm/alice/deadbeef00112233',
           note: '支持 SenPlayer / Forward',
+        },
+        {
+          id: 2,
+          name: '稳健115弹幕',
+          url: 'https://emby.example.com/dm/alice/deadbeef00112233',
+          note: '',
         },
       ],
       created_at: '',
@@ -182,9 +192,10 @@ describe('DanmakuDrawer & MyAccountView 弹幕服务 (v1.5.10)', () => {
 
     const activeWrapper = mount(MyAccountView)
     await flushPromises()
-    expect(activeWrapper.text()).toContain('专属弹幕')
-    expect(activeWrapper.text()).toContain('JPCO 赠送弹幕')
-    expect(activeWrapper.text()).toContain('https://emby.example.com/dm/1/deadbeef00112233')
+    expect(activeWrapper.findAll('.dm-row').length).toBe(1)
+    expect(activeWrapper.text()).toContain('专属聚合弹幕')
+    expect(activeWrapper.text()).toContain('已聚合 2 个源')
+    expect(activeWrapper.text()).toContain('https://emby.example.com/dm/alice/deadbeef00112233')
     const guideBtn = activeWrapper.find('.conn-guide-btn')
     expect(guideBtn.exists()).toBe(true)
     await guideBtn.trigger('click')

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
-import { MessageSquareText, Plus, Zap, Pencil, Trash2, ShieldCheck, Globe } from '@lucide/vue'
+import { MessageSquareText, Plus, Zap, Pencil, Trash2, ShieldCheck, Globe, GripVertical } from '@lucide/vue'
 import UiDrawer from '@/components/ui/UiDrawer.vue'
 import UiButton from '@/components/ui/UiButton.vue'
 import UiField from '@/components/ui/UiField.vue'
@@ -11,6 +11,7 @@ import {
   type DanmakuTestResult,
   type EdgeNode,
 } from '@/api'
+import { usePointerSort } from '@/composables/usePointerSort'
 import { confirm } from '@/stores/confirm'
 import { errorMessage, toast } from '@/stores/toast'
 
@@ -27,8 +28,10 @@ const editingId = ref<number | null>(null)
 const formVisible = ref(false)
 const testingId = ref<number | null>(null)
 const testingDraft = ref(false)
+const savingOrder = ref(false)
 const draftTestResult = ref<DanmakuTestResult | null>(null)
 const rowTestResults = ref<Record<number, DanmakuTestResult>>({})
+const pointerSort = usePointerSort()
 
 const form = reactive({
   name: '',
@@ -193,6 +196,45 @@ async function toggleEnabled(item: DanmakuSource) {
   }
 }
 
+function startSourceSort(event: PointerEvent, item: DanmakuSource) {
+  if (sources.value.length <= 1 || savingOrder.value) return
+  const itemEl = (event.currentTarget as HTMLElement | null)?.closest<HTMLElement>('[data-dm-sort-id]')
+  const containerEl = itemEl?.closest<HTMLElement>('.dm-list')
+  if (!itemEl || !containerEl) return
+
+  pointerSort.start<DanmakuSource>({
+    event,
+    itemEl,
+    containerEl,
+    itemSelector: '[data-dm-sort-id]',
+    getKeyFromEl: el => {
+      const id = Number(el.dataset.dmSortId)
+      return Number.isNaN(id) ? null : id
+    },
+    activeKey: item.id,
+    scope: 'danmaku-sources',
+    mode: 'list',
+    getList: () => sources.value,
+    getItemKey: row => row.id,
+    applyList: next => {
+      sources.value = next.map((row, idx) => ({ ...row, sort_order: idx + 1 }))
+    },
+    onCommit: async (next, previous) => {
+      savingOrder.value = true
+      try {
+        await danmakuApi.reorder(next.map(row => row.id))
+        toast.success('弹幕源优先级已保存')
+        emit('changed')
+      } catch (err) {
+        sources.value = previous
+        toast.error(errorMessage(err, '保存弹幕源顺序失败'))
+      } finally {
+        savingOrder.value = false
+      }
+    },
+  })
+}
+
 async function remove(item: DanmakuSource) {
   if (
     !(await confirm({
@@ -220,14 +262,14 @@ async function remove(item: DanmakuSource) {
   <UiDrawer
     :open="open"
     title="弹幕服务"
-    subtitle="反代上游弹幕 API 并可绑定指定从机出口；在「分享账号」中可按用户灵活分配弹幕源（跨站通用，不限所看 Emby 服），账号到期或取消分配实时失效。"
+    subtitle="聚合弹幕源池：拖拽卡片调整优先级（#1 优先，失败/限流/无结果自动顺延容灾）；每位用户固定唯一 1 条专属聚合地址 /dm/<用户名>/<凭证>。"
     :width="560"
-    :dismissible="!saving"
+    :dismissible="!saving && !savingOrder"
     @close="emit('close')"
   >
     <div class="dm-wrap">
       <div class="dm-bar">
-        <span class="dm-count">共 {{ sources.length }} 个弹幕源</span>
+        <span class="dm-count">共 {{ sources.length }} 个弹幕源<template v-if="sources.length > 1"> · 拖拽排优先级</template></span>
         <UiButton v-if="!formVisible" variant="primary" size="sm" @click="openCreate"><Plus />添加弹幕源</UiButton>
       </div>
 
@@ -293,9 +335,26 @@ async function remove(item: DanmakuSource) {
         <UiButton variant="primary" size="sm" @click="openCreate"><Plus />添加第一个弹幕源</UiButton>
       </div>
       <ul v-else class="dm-list">
-        <li v-for="item in sources" :key="item.id" class="dm-card" :class="{ off: !item.enabled }">
+        <li
+          v-for="(item, idx) in sources"
+          :key="item.id"
+          :data-dm-sort-id="item.id"
+          class="dm-card"
+          :class="{ off: !item.enabled, dragging: pointerSort.draggingKey.value === item.id }"
+        >
           <div class="dm-card-head">
             <div class="dm-title-row">
+              <button
+                v-if="sources.length > 1"
+                type="button"
+                class="dm-drag"
+                title="拖拽调整优先级"
+                aria-label="拖拽调整优先级"
+                @pointerdown="startSourceSort($event, item)"
+              >
+                <GripVertical />
+              </button>
+              <span class="dm-rank">#{{ idx + 1 }}</span>
               <span class="dm-name">{{ item.name }}</span>
               <span class="dm-pill" :class="item.enabled ? 'good' : 'off'">
                 <span class="dot" :class="item.enabled ? 'good' : ''" />
@@ -326,7 +385,7 @@ async function remove(item: DanmakuSource) {
           <p v-if="item.note" class="dm-note">{{ item.note }}</p>
 
           <div class="dm-card-foot">
-            <span class="dm-path mono">/dm/{{ item.id }}/&lt;用户专属凭证&gt; · 已分配 {{ item.assigned_user_count || 0 }} 人</span>
+            <span class="dm-path">优先级 #{{ idx + 1 }} · 已分配 {{ item.assigned_user_count || 0 }} 人</span>
             <div class="dm-foot-right">
               <span v-if="rowTestResults[item.id]" class="dm-test-chip" :class="rowTestResults[item.id].ok ? 'good' : 'bad'">
                 <template v-if="rowTestResults[item.id].ok">
@@ -409,6 +468,37 @@ async function remove(item: DanmakuSource) {
   background: var(--surface-2);
 }
 .dm-card.off { opacity: 0.68; }
+.dm-card.dragging { opacity: 0.55; border-color: var(--accent-border); }
+.dm-drag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  padding: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: grab;
+  touch-action: none;
+  flex: 0 0 auto;
+}
+.dm-drag:hover { background: var(--surface); color: var(--text); }
+.dm-drag svg { width: 14px; height: 14px; }
+.dm-rank {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-2);
+}
 .dm-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .dm-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .dm-name { font-size: 14px; font-weight: 700; color: var(--text); }

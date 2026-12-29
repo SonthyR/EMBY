@@ -36,6 +36,14 @@ function isDateExpired(expiresAt: string): boolean {
   return !Number.isNaN(exp) && Date.now() > exp
 }
 
+export function shareUserDanmakuSlug(username: string, routePrefix: string): string {
+  const prefix = (routePrefix || '').trim().replace(/^\/+|\/+$/g, '')
+  if (prefix && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(prefix)) return prefix
+  const name = (username || '').trim()
+  if (name && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) return name
+  return 'u'
+}
+
 export function shareUserStatus(u: ShareUserRow): 'active' | 'disabled' | 'expired' | 'quota' {
   if (u.enabled === 0) return 'disabled'
   if (u.expires_at && isDateExpired(u.expires_at)) return 'expired'
@@ -73,6 +81,11 @@ export async function buildShareUserView(env: Env, u: ShareUserRow, origin: stri
   }
   const activeStreams = sessRes.results.filter(s => Number(s.playing) === 1).length
   const status = shareUserStatus(u)
+  const enabledDm = dmRes.results.filter(d => Number(d.enabled) === 1)
+  const unifiedDmURL =
+    status === 'active' && u.danmaku_token && enabledDm.length > 0
+      ? `${origin}/dm/${shareUserDanmakuSlug(u.username, u.route_prefix)}/${u.danmaku_token}`
+      : ''
   return {
     id: u.id,
     username: u.username,
@@ -95,17 +108,15 @@ export async function buildShareUserView(env: Env, u: ShareUserRow, origin: stri
     speed_limit: u.speed_limit,
     traffic_reset_day: u.traffic_reset_day,
     danmaku_source_ids: dmRes.results.map(d => Number(d.id)),
-    danmaku_sources:
-      status === 'active' && u.danmaku_token
-        ? dmRes.results
-            .filter(d => Number(d.enabled) === 1)
-            .map(d => ({
-              id: Number(d.id),
-              name: String(d.name),
-              url: `${origin}/dm/${d.id}/${u.danmaku_token}`,
-              note: String(d.note || ''),
-            }))
-        : [],
+    danmaku_url: unifiedDmURL || undefined,
+    danmaku_sources: unifiedDmURL
+      ? enabledDm.map(d => ({
+          id: Number(d.id),
+          name: String(d.name),
+          url: unifiedDmURL,
+          note: String(d.note || ''),
+        }))
+      : [],
     sites: sitesRes.results.map((s, idx) => ({
       site_id: s.site_id,
       site_account_id: s.site_account_id,

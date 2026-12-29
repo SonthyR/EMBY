@@ -422,6 +422,7 @@ export const danmakuApi = {
   create: (input: DanmakuSourceInput) => api.post<DanmakuSource>('/api/danmaku-sources', input),
   update: (sourceId: number, input: DanmakuSourceInput) => api.put<DanmakuSource>(`/api/danmaku-sources/${id(sourceId)}`, input),
   remove: (sourceId: number) => api.del<{ deleted: boolean }>(`/api/danmaku-sources/${id(sourceId)}`),
+  reorder: (sourceIds: number[]) => api.put<{ source_ids: number[] }>('/api/danmaku-sources/reorder', { source_ids: sourceIds }),
   test: (sourceId: number) => api.post<DanmakuTestResult>(`/api/danmaku-sources/${id(sourceId)}/test`),
   testDraft: (upstream_url: string, egress_node_id: number) =>
     api.post<DanmakuTestResult>('/api/danmaku-sources/test', { upstream_url, egress_node_id }),

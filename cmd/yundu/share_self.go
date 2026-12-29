@@ -305,7 +305,8 @@ func (a *App) buildShareSelfView(user *storedShareUser, r *http.Request) shareSe
 		}
 	}
 	if view.Status == "active" {
-		if dm := a.buildShareUserDanmakuSources(user, origin); len(dm) > 0 {
+		if unifiedURL, dm := a.buildShareUserDanmakuView(user, origin); len(dm) > 0 {
+			view.DanmakuURL = unifiedURL
 			view.DanmakuSources = dm
 		}
 	}

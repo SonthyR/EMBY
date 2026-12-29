@@ -383,6 +383,15 @@ const fixedAddress = computed(() => {
 
 const hasPersonalRoute = computed(() => !!fixedAddress.value)
 const activeDanmakuSources = computed(() => (me.value?.status === 'active' ? me.value.danmaku_sources || [] : []))
+const activeDanmakuUrl = computed(() => {
+  if (me.value?.status !== 'active') return ''
+  return me.value.danmaku_url || activeDanmakuSources.value[0]?.url || ''
+})
+const activeDanmakuLabel = computed(() => {
+  const count = activeDanmakuSources.value.length
+  if (count > 1) return `已聚合 ${count} 个源 · 自动切换`
+  return activeDanmakuSources.value[0]?.note || activeDanmakuSources.value[0]?.name || ''
+})
 const canReorder = computed(() => (me.value?.servers?.length || 0) > 1)
 const usagePct = computed(() => {
   const u = me.value
@@ -713,14 +722,13 @@ async function changePassword() {
                   </div>
                 </template>
 
-                <!-- Conditional Danmaku Row(s) directly below fixed address; hidden completely when unassigned -->
-                <div v-for="(dm, idx) in activeDanmakuSources" :key="dm.id" class="conn-row dm-row">
+                <!-- Conditional single unified Danmaku Row directly below fixed address; hidden completely when unassigned -->
+                <div v-if="activeDanmakuUrl" class="conn-row dm-row">
                   <div class="conn-info">
                     <div class="conn-title">
-                      <span>专属弹幕 · {{ dm.name }}</span>
-                      <span v-if="dm.note" class="conn-sub">{{ dm.note }}</span>
+                      <span>专属聚合弹幕</span>
+                      <span v-if="activeDanmakuLabel" class="conn-sub">{{ activeDanmakuLabel }}</span>
                       <button
-                        v-if="idx === 0"
                         type="button"
                         class="conn-guide-btn"
                         @click="dmGuideOpen = !dmGuideOpen"
@@ -728,20 +736,20 @@ async function changePassword() {
                         {{ dmGuideOpen ? '收起指引' : '怎么填?' }}
                       </button>
                     </div>
-                    <div class="conn-url mono" :title="dm.url">{{ dm.url }}</div>
+                    <div class="conn-url mono" :title="activeDanmakuUrl">{{ activeDanmakuUrl }}</div>
                   </div>
-                  <button type="button" class="hero-copy-sub" @click="copy(dm.url, '专属弹幕地址已复制')">
+                  <button type="button" class="hero-copy-sub" @click="copy(activeDanmakuUrl, '专属聚合弹幕地址已复制')">
                     <Copy />复制弹幕
                   </button>
                 </div>
 
-                <div v-if="activeDanmakuSources.length && dmGuideOpen" class="conn-guide">
-                  <div><strong>SenPlayer / Forward</strong>：设置 → 弹幕 → 自定义弹幕 API，粘贴上方完整地址。</div>
+                <div v-if="activeDanmakuUrl && dmGuideOpen" class="conn-guide">
+                  <div><strong>SenPlayer / Forward</strong>：设置 → 弹幕 → 自定义弹幕 API，粘贴上方唯一地址即可自动容灾与多源搜索。</div>
                   <div><strong>Hills / Yamby</strong>：设置 → 弹幕 → 弹幕 API 地址粘贴并开启（随账号有效期联动，请勿外传）。</div>
                 </div>
               </div>
 
-              <p v-if="!activeDanmakuSources.length && hasPersonalRoute" class="conn-foot-tip">
+              <p v-if="!activeDanmakuUrl && hasPersonalRoute" class="conn-foot-tip">
                 将上方固定地址填入 Infuse / SenPlayer / Emby 客户端即可；切换首选服务器后在播放器首页下拉刷新即可生效，无需重新登录。
               </p>
             </div>

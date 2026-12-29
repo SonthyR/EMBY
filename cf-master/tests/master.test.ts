@@ -511,7 +511,7 @@ test('v1.13.2 CF Master audit hardening: migration, SSRF, opaque share token, ki
 
   // Danmaku IDOR block: bob is NOT assigned dmId -> 403!
   const bobRow = await env.DB.prepare('SELECT danmaku_token FROM share_users WHERE id=?').bind(bobId).first<{ danmaku_token: string }>()
-  const dmBlocked = await handleRequest(new Request(`https://master.example.com/dm/${dmId}/${bobRow!.danmaku_token}/v1`) as WorkerRequest, env)
+  const dmBlocked = await handleRequest(new Request(`https://master.example.com/dm/bob/${bobRow!.danmakuToken}/api/v2/comment/1`) as WorkerRequest, env)
   assert.equal(dmBlocked.status, 403)
 
   // Protocol-relative //evil.com SSRF must be rejected with 400!

@@ -1,6 +1,6 @@
 {
   "name": "yundu-cf-master",
-  "version": "1.13.8",
+  "version": "1.13.9",
   "private": true,
   "type": "module",
   "description": "Yundu Cloudflare Workers Control Plane (Forced Single-Origin-IP Edge Master)",

@@ -223,6 +223,60 @@ func (d *DB) DeleteDanmakuSource(id int64) error {
 	return nil
 }
 
+func (d *DB) ReorderDanmakuSources(ids []int64) ([]int64, error) {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT id FROM danmaku_sources ORDER BY sort_order ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	existingOrder := make([]int64, 0)
+	exists := make(map[int64]bool)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		existingOrder = append(existingOrder, id)
+		exists[id] = true
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	seen := make(map[int64]bool, len(ids))
+	ordered := make([]int64, 0, len(existingOrder))
+	for _, id := range ids {
+		if id > 0 && exists[id] && !seen[id] {
+			seen[id] = true
+			ordered = append(ordered, id)
+		}
+	}
+	for _, id := range existingOrder {
+		if !seen[id] {
+			seen[id] = true
+			ordered = append(ordered, id)
+		}
+	}
+	for idx, id := range ordered {
+		if _, err := tx.Exec(`UPDATE danmaku_sources SET sort_order=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, idx+1, id); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ordered, nil
+}
+
 func (d *DB) resetShareUserDanmakuToken(userID int64) (string, error) {
 	token, err := newShareDanmakuToken()
 	if err != nil {
@@ -341,24 +395,31 @@ func (a *App) normalizeDanmakuInput(input DanmakuSourceInput) (DanmakuSourceInpu
 	return input, nil
 }
 
-func (a *App) buildShareUserDanmakuSources(user *storedShareUser, origin string) []shareSelfDanmakuSource {
+func (a *App) buildShareUserDanmakuView(user *storedShareUser, origin string) (string, []shareSelfDanmakuSource) {
 	if user == nil || strings.TrimSpace(user.danmakuToken) == "" || strings.TrimSpace(origin) == "" {
-		return nil
+		return "", nil
 	}
 	sources, err := a.db.ListAssignedEnabledDanmakuSources(user.ID)
 	if err != nil || len(sources) == 0 {
-		return nil
+		return "", nil
 	}
 	base := strings.TrimRight(strings.TrimSpace(origin), "/")
+	slug := shareUserDanmakuSlug(user.Username, user.RoutePrefix)
+	unifiedURL := base + "/dm/" + slug + "/" + user.danmakuToken
 	out := make([]shareSelfDanmakuSource, 0, len(sources))
 	for _, src := range sources {
 		out = append(out, shareSelfDanmakuSource{
 			ID:   src.ID,
 			Name: src.Name,
-			URL:  base + "/dm/" + strconv.FormatInt(src.ID, 10) + "/" + user.danmakuToken,
+			URL:  unifiedURL,
 			Note: src.Note,
 		})
 	}
+	return unifiedURL, out
+}
+
+func (a *App) buildShareUserDanmakuSources(user *storedShareUser, origin string) []shareSelfDanmakuSource {
+	_, out := a.buildShareUserDanmakuView(user, origin)
 	return out
 }
 
@@ -419,7 +480,7 @@ func (a *App) resolveDanmakuEgress(egressNodeID int64) (edgeEgressTarget, string
 	}, decision.NodeName, true, nil
 }
 
-func (a *App) testDanmakuTarget(ctx context.Context, upstreamURL string, egressNodeID int64) DanmakuTestResult {
+func (a *App) probeDanmakuEndpoint(ctx context.Context, probeURL string, egressNodeID int64) DanmakuTestResult {
 	target, egressName, useEdge, err := a.resolveDanmakuEgress(egressNodeID)
 	if err != nil {
 		if egressName == "" && egressNodeID > 0 {
@@ -436,7 +497,7 @@ func (a *App) testDanmakuTarget(ctx context.Context, upstreamURL string, egressN
 	if useEdge {
 		reqCtx = withEdgeEgressTarget(reqCtx, target)
 	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, upstreamURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
 	if err != nil {
 		return DanmakuTestResult{OK: false, EgressName: egressName, Error: err.Error()}
 	}
@@ -457,7 +518,6 @@ func (a *App) testDanmakuTarget(ctx context.Context, upstreamURL string, egressN
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 
-	// Danmaku API roots commonly return 200, 30x, 401, or 404 when reachable.
 	ok := resp.StatusCode > 0 && resp.StatusCode < 500
 	res := DanmakuTestResult{
 		OK:         ok,
@@ -469,6 +529,20 @@ func (a *App) testDanmakuTarget(ctx context.Context, upstreamURL string, egressN
 		res.Error = "上游返回服务端错误 HTTP " + strconv.Itoa(resp.StatusCode)
 	}
 	return res
+}
+
+func (a *App) testDanmakuTarget(ctx context.Context, upstreamURL string, egressNodeID int64) DanmakuTestResult {
+	if searchURL, err := buildDanmakuUpstreamURL(upstreamURL, "/api/v2/search/anime", "keyword=test"); err == nil {
+		res := a.probeDanmakuEndpoint(ctx, searchURL, egressNodeID)
+		if res.OK && res.StatusCode == http.StatusOK {
+			return res
+		}
+		if res.StatusCode != http.StatusNotFound && res.StatusCode != http.StatusMethodNotAllowed {
+			return res
+		}
+	}
+	// Fallback to root reachability probe for non-dandanplay upstream roots.
+	return a.probeDanmakuEndpoint(ctx, upstreamURL, egressNodeID)
 }
 
 // GET/POST /api/danmaku-sources
@@ -511,6 +585,26 @@ func (a *App) handleDanmakuSources(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleDanmakuSourceByID(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/danmaku-sources/"), "/")
+	if rest == "reorder" {
+		if r.Method != http.MethodPut {
+			a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req struct {
+			SourceIDs []int64 `json:"source_ids"`
+		}
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			a.jsonErr(w, http.StatusBadRequest, "invalid request")
+			return
+		}
+		ordered, err := a.db.ReorderDanmakuSources(req.SourceIDs)
+		if err != nil {
+			a.jsonErr(w, http.StatusInternalServerError, "弹幕源排序保存失败")
+			return
+		}
+		a.jsonOK(w, map[string][]int64{"source_ids": ordered})
+		return
+	}
 	if rest == "test" {
 		if r.Method != http.MethodPost {
 			a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -569,6 +663,7 @@ func (a *App) handleDanmakuSourceByID(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
+			a.invalidateDanmakuSource(id, false)
 			a.jsonOK(w, a.enrichDanmakuSource(*updated))
 		case http.MethodDelete:
 			if err := a.db.DeleteDanmakuSource(id); err != nil {
@@ -579,6 +674,7 @@ func (a *App) handleDanmakuSourceByID(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
+			a.invalidateDanmakuSource(id, true)
 			a.jsonOK(w, map[string]bool{"deleted": true})
 		default:
 			a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -666,7 +762,7 @@ func isAllowedDanmakuMediaType(rawContentType string) (string, bool) {
 	return "", false
 }
 
-// Public danmaku proxy: /dm/{source_id}/{danmaku_token}[/{rest...}]
+// Public unified danmaku proxy: /dm/{slug}/{danmaku_token}/{allowlisted_path}
 func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 	setDanmakuSecurityHeaders(w)
 	setDanmakuCORSHeaders(w)
@@ -683,17 +779,16 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusNotFound, "弹幕路径无效")
 		return
 	}
-	seg1, afterSource, hasToken := strings.Cut(trimmed, "/")
-	if !hasToken || seg1 == "" {
+	slug, afterSlug, hasToken := strings.Cut(trimmed, "/")
+	if !hasToken || slug == "" {
 		a.jsonErr(w, http.StatusForbidden, "弹幕凭证无效")
 		return
 	}
-	sourceID, err := strconv.ParseInt(seg1, 10, 64)
-	if err != nil || sourceID <= 0 {
-		a.jsonErr(w, http.StatusNotFound, "弹幕源不存在")
+	if !isValidDanmakuSlugFormat(slug) {
+		a.jsonErr(w, http.StatusNotFound, "弹幕路径无效")
 		return
 	}
-	token, tail, hasTail := strings.Cut(afterSource, "/")
+	token, tail, hasTail := strings.Cut(afterSlug, "/")
 	token = strings.TrimSpace(token)
 	if token == "" || len(token) > 128 {
 		a.jsonErr(w, http.StatusForbidden, "弹幕凭证无效")
@@ -705,14 +800,20 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var userID int64
+	var username, routePrefix string
 	var enabledInt int
 	var expiresAt string
 	var trafficQuota, trafficUsed int64
 	if err := a.db.db.QueryRow(
-		`SELECT id, enabled, expires_at, traffic_quota, traffic_used FROM share_users WHERE danmaku_token=?`,
+		`SELECT id, username, route_prefix, enabled, expires_at, traffic_quota, traffic_used FROM share_users WHERE danmaku_token=?`,
 		token,
-	).Scan(&userID, &enabledInt, &expiresAt, &trafficQuota, &trafficUsed); err != nil {
+	).Scan(&userID, &username, &routePrefix, &enabledInt, &expiresAt, &trafficQuota, &trafficUsed); err != nil {
 		a.jsonErr(w, http.StatusForbidden, "弹幕凭证无效或已重置")
+		return
+	}
+	expectedSlug := shareUserDanmakuSlug(username, routePrefix)
+	if isAllASCIIDigits(slug) && slug != expectedSlug {
+		a.jsonErr(w, http.StatusNotFound, "旧版单源弹幕地址已下线，请前往个人自助页复制新的专属聚合弹幕地址")
 		return
 	}
 	if enabledInt == 0 {
@@ -738,14 +839,15 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	src, err := a.db.GetDanmakuSource(sourceID)
-	if err != nil || !src.Enabled {
-		a.jsonErr(w, http.StatusNotFound, "弹幕源不存在或已停用")
+	sources, err := a.db.ListAssignedEnabledDanmakuSources(userID)
+	if err != nil || len(sources) == 0 {
+		a.jsonErr(w, http.StatusForbidden, "该账号未分配可用弹幕服务")
 		return
 	}
-	assigned, err := a.db.shareUserHasDanmakuSource(userID, sourceID)
-	if err != nil || !assigned {
-		a.jsonErr(w, http.StatusForbidden, "该账号未分配此弹幕服务")
+
+	kind, arg, allowed := classifyDanmakuRequest(r.Method, restPath)
+	if !allowed {
+		a.jsonErr(w, http.StatusForbidden, "不支持或已拦截的弹幕接口路径")
 		return
 	}
 
@@ -759,133 +861,18 @@ func (a *App) handleDanmakuProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	upstreamURL, err := buildDanmakuUpstreamURL(src.UpstreamURL, restPath, r.URL.RawQuery)
-	if err != nil {
-		a.jsonErr(w, http.StatusBadGateway, "弹幕源地址配置无效")
-		return
-	}
-
-	target, _, useEdge, err := a.resolveDanmakuEgress(src.EgressNodeID)
-	if err != nil {
-		a.jsonErr(w, http.StatusServiceUnavailable, "弹幕出口节点离线或不可用")
-		return
-	}
-
-	reqCtx, cancel := context.WithTimeout(r.Context(), danmakuProxyTimeout)
-	defer cancel()
-	if useEdge {
-		reqCtx = withEdgeEgressTarget(reqCtx, target)
-	}
-
-	var body io.Reader
-	if r.Body != nil && r.Method == http.MethodPost {
-		body = io.LimitReader(r.Body, danmakuMaxReqBodyBytes)
-	}
-	outReq, err := http.NewRequestWithContext(reqCtx, r.Method, upstreamURL, body) // #nosec G704 -- scheme and host come strictly from admin-configured danmaku_sources.upstream_url; only path suffix and query are appended.
-	if err != nil {
-		a.jsonErr(w, http.StatusBadGateway, "构造弹幕请求失败")
-		return
-	}
-	for _, h := range []string{"Accept", "Accept-Encoding", "Accept-Language", "Content-Type", "If-None-Match", "If-Modified-Since"} {
-		if v := r.Header.Get(h); v != "" {
-			outReq.Header.Set(h, v)
-		}
-	}
-	if ua := strings.TrimSpace(r.Header.Get("User-Agent")); ua != "" {
-		outReq.Header.Set("User-Agent", ua)
-	} else {
-		outReq.Header.Set("User-Agent", "Yundu-Danmaku/"+appVersion)
-	}
-
-	resp, err := a.newDanmakuClient(danmakuProxyTimeout, useEdge).Do(outReq) // #nosec G704 -- upstream URL is validated admin config and edge-pinned traffic flows exclusively over authenticated edge egress.
-	if err != nil {
-		a.jsonErr(w, http.StatusBadGateway, "弹幕上游连接失败")
-		return
-	}
-	defer resp.Body.Close()
-
-	maxBytes := danmakuMaxRespBodyBytes
-	if maxBytes <= 0 {
-		maxBytes = 16 << 20
-	}
-	noBodyStatus := resp.StatusCode == http.StatusNotModified || resp.StatusCode == http.StatusNoContent || (resp.StatusCode >= 100 && resp.StatusCode < 200)
-	if resp.ContentLength > maxBytes {
-		a.jsonErr(w, http.StatusBadGateway, "弹幕上游响应超出大小限制")
-		return
-	}
-
-	rawCT := strings.TrimSpace(resp.Header.Get("Content-Type"))
-	allowedCT, ctOK := isAllowedDanmakuMediaType(rawCT)
-	if rawCT != "" && !ctOK {
-		a.jsonErr(w, http.StatusBadGateway, "弹幕上游返回了不支持的内容类型")
-		return
-	}
-
-	// Stream directly when the upstream declared a valid Content-Type and a
-	// bounded Content-Length (avoids buffering multi-megabyte bodies in RAM).
-	streamDirect := r.Method != http.MethodHead && !noBodyStatus && rawCT != "" && resp.ContentLength >= 0 && resp.ContentLength <= maxBytes
-	var bodyBytes []byte
-	if r.Method != http.MethodHead && !noBodyStatus && !streamDirect {
-		limited, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-		if readErr != nil {
-			a.jsonErr(w, http.StatusBadGateway, "读取弹幕上游响应失败")
-			return
-		}
-		if int64(len(limited)) > maxBytes {
-			a.jsonErr(w, http.StatusBadGateway, "弹幕上游响应超出大小限制")
-			return
-		}
-		bodyBytes = limited
-		if rawCT == "" && len(bodyBytes) > 0 {
-			if strings.TrimSpace(resp.Header.Get("Content-Encoding")) != "" {
-				a.jsonErr(w, http.StatusBadGateway, "弹幕上游缺少响应类型")
-				return
-			}
-			sniffed := strings.ToLower(strings.TrimSpace(http.DetectContentType(bodyBytes)))
-			if strings.HasPrefix(sniffed, "text/plain") {
-				allowedCT = "text/plain; charset=utf-8"
-			} else {
-				a.jsonErr(w, http.StatusBadGateway, "弹幕上游返回了不支持的内容类型")
-				return
-			}
-		}
-	}
-
-	dstHeaders := w.Header()
-	// Copy only explicit allowlisted headers matching the exact payload sent to the client.
-	if allowedCT != "" {
-		dstHeaders.Set("Content-Type", allowedCT)
-	}
-	if ce := strings.TrimSpace(resp.Header.Get("Content-Encoding")); ce != "" && !resp.Uncompressed {
-		dstHeaders.Set("Content-Encoding", ce)
-	}
-	for _, name := range []string{"Cache-Control", "ETag", "Last-Modified", "Vary"} {
-		if vals := resp.Header.Values(name); len(vals) > 0 {
-			for _, v := range vals {
-				dstHeaders.Add(name, v)
-			}
-		}
-	}
-	if r.Method == http.MethodHead || streamDirect {
-		if resp.ContentLength >= 0 {
-			dstHeaders.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
-		}
-	} else if !noBodyStatus {
-		dstHeaders.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
-	}
-	setDanmakuSecurityHeaders(w)
-	setDanmakuCORSHeaders(w)
-	w.WriteHeader(resp.StatusCode)
-	var written int64
-	if r.Method != http.MethodHead && !noBodyStatus {
-		if streamDirect {
-			written, _ = io.Copy(w, io.LimitReader(resp.Body, resp.ContentLength))
-		} else if len(bodyBytes) > 0 {
-			n, _ := w.Write(bodyBytes) // #nosec G705 -- validated non-active danmaku payload served with CSP sandbox and nosniff.
-			written = int64(n)
-		}
-	}
-	if written > 0 && a.pm != nil && a.pm.shares != nil {
-		a.pm.shares.recordExternalTraffic(userID, "", written, false, 0, "", time.Now())
+	switch kind {
+	case dmRouteMatch:
+		a.handleDanmakuMatch(w, r, userID, sources, restPath)
+	case dmRouteSearchAnime, dmRouteSearchEpisodes:
+		a.handleDanmakuSearch(w, r, userID, sources, kind, restPath)
+	case dmRouteBangumi:
+		a.handleDanmakuBangumi(w, r, userID, sources, arg)
+	case dmRouteCommentByID:
+		a.handleDanmakuCommentByID(w, r, userID, sources, arg)
+	case dmRouteCommentByURL, dmRouteSegmentComment, dmRouteFongmi:
+		a.handleDanmakuFailover(w, r, userID, sources, kind, restPath)
+	default:
+		a.jsonErr(w, http.StatusForbidden, "不支持或已拦截的弹幕接口路径")
 	}
 }

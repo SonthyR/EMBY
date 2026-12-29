@@ -53,6 +53,7 @@ type ShareUser struct {
 	Sites            []ShareUserSite          `json:"sites"`
 	Sessions         []shareStoredSession     `json:"sessions,omitempty"`
 	DanmakuSourceIDs []int64                  `json:"danmaku_source_ids"`
+	DanmakuURL       string                   `json:"danmaku_url,omitempty"`
 	DanmakuSources   []shareSelfDanmakuSource `json:"danmaku_sources,omitempty"`
 	CreatedAt        string                   `json:"created_at"`
 	UpdatedAt        string                   `json:"updated_at"`
@@ -464,7 +465,8 @@ func (a *App) shareUserView(item *storedShareUser, includeSecrets bool, origin s
 			view.Password = password
 		}
 		if origin != "" {
-			if dm := a.buildShareUserDanmakuSources(item, origin); len(dm) > 0 {
+			if unifiedURL, dm := a.buildShareUserDanmakuView(item, origin); len(dm) > 0 {
+				view.DanmakuURL = unifiedURL
 				view.DanmakuSources = dm
 			}
 		}
