@@ -22,7 +22,7 @@ export function notifyUnauthorized() {
   onUnauthorized?.()
 }
 
-const AUTH_PATHS = ['/api/auth/login', '/api/auth/setup', '/api/auth/check', '/api/me/login']
+const AUTH_PATHS = ['/api/auth/login', '/api/auth/login/2fa', '/api/auth/setup', '/api/auth/check', '/api/me/login']
 
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { method, credentials: 'same-origin', headers: {} }

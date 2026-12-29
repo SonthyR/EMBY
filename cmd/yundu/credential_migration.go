@@ -159,5 +159,15 @@ func migrateStoredCredentialCiphertexts(db *DB) error {
 		`UPDATE edge_nodes SET token_ciphertext=? WHERE CAST(id AS TEXT)=?`); err != nil {
 		return err
 	}
+	if err := migrateSiteSecretColumn("admin_totp", "secret_ciphertext", "user_id",
+		`SELECT CAST(user_id AS TEXT), secret_ciphertext FROM admin_totp WHERE secret_ciphertext<>''`,
+		`UPDATE admin_totp SET secret_ciphertext=? WHERE CAST(user_id AS TEXT)=?`); err != nil {
+		return err
+	}
+	if err := migrateSiteSecretColumn("admin_totp", "pending_secret_ciphertext", "user_id",
+		`SELECT CAST(user_id AS TEXT), pending_secret_ciphertext FROM admin_totp WHERE pending_secret_ciphertext<>''`,
+		`UPDATE admin_totp SET pending_secret_ciphertext=? WHERE CAST(user_id AS TEXT)=?`); err != nil {
+		return err
+	}
 	return nil
 }

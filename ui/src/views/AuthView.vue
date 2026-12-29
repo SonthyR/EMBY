@@ -5,7 +5,7 @@ import { Eye, EyeOff } from '@lucide/vue'
 import UiButton from '@/components/ui/UiButton.vue'
 import UiField from '@/components/ui/UiField.vue'
 import { ApiError, redeemApi } from '@/api'
-import { checkSession, login, session, setup } from '@/stores/session'
+import { checkSession, complete2FALogin, login, session, setup } from '@/stores/session'
 import { toast } from '@/stores/toast'
 
 const isSetup = computed(() => session.phase === 'setup')
@@ -15,6 +15,10 @@ const showPassword = ref(false)
 const busy = ref(false)
 const error = ref('')
 const retryIn = ref(0)
+const mfaToken = ref('')
+const mfaUsername = ref('')
+const mfaCode = ref('')
+const useRecoveryCode = ref(false)
 let timer: ReturnType<typeof setInterval> | undefined
 
 function utf8Length(value: string) {
@@ -36,7 +40,47 @@ function setMode(register: boolean) {
   error.value = ''
 }
 
+function resetMFA() {
+  mfaToken.value = ''
+  mfaUsername.value = ''
+  mfaCode.value = ''
+  useRecoveryCode.value = false
+  error.value = ''
+}
+
+function toggleRecoveryMode() {
+  useRecoveryCode.value = !useRecoveryCode.value
+  mfaCode.value = ''
+  error.value = ''
+}
+
+async function submitMFA() {
+  error.value = ''
+  const raw = mfaCode.value.trim()
+  if (!raw) return (error.value = useRecoveryCode.value ? '请输入一次性恢复码' : '请输入 6 位动态验证码')
+  if (!useRecoveryCode.value && !/^\d{6}$/.test(raw.replace(/[\s-]/g, ''))) {
+    return (error.value = '动态验证码为 6 位数字')
+  }
+  busy.value = true
+  try {
+    const res = await complete2FALogin(
+      mfaToken.value,
+      useRecoveryCode.value ? { recovery_code: raw } : { code: raw },
+    )
+    if (res.used_recovery_code) {
+      toast.success(`已通过恢复码登录（剩余 ${res.recovery_codes_remaining ?? 0} 个恢复码）`)
+    }
+    resetMFA()
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 429 && err.retryAfter) startCountdown(err.retryAfter)
+    error.value = err instanceof Error ? err.message : '二次验证失败'
+  } finally {
+    busy.value = false
+  }
+}
+
 async function submit() {
+  if (mfaToken.value) return submitMFA()
   error.value = ''
   const username = form.username.trim()
   if (registerMode.value && !isSetup.value) {
@@ -69,7 +113,15 @@ async function submit() {
   busy.value = true
   try {
     if (isSetup.value) await setup(username, form.password, form.token.trim())
-    else await login(username, form.password)
+    else {
+      const result = await login(username, form.password)
+      if (result.mfaRequired && result.mfaToken) {
+        mfaToken.value = result.mfaToken
+        mfaUsername.value = result.username || username
+        mfaCode.value = ''
+        useRecoveryCode.value = false
+      }
+    }
   } catch (err) {
     if (err instanceof ApiError && err.status === 429 && err.retryAfter) startCountdown(err.retryAfter)
     error.value = err instanceof Error ? err.message : '登录失败'
@@ -95,6 +147,54 @@ async function submit() {
         <p>无法连接到服务，请确认程序正在运行。</p>
         <UiButton variant="primary" @click="checkSession">重试</UiButton>
       </div>
+
+      <form v-else-if="mfaToken" class="form" novalidate @submit.prevent="submitMFA">
+        <h2>两步验证</h2>
+        <p class="lead">正在验证管理员账号 <strong class="mono">{{ mfaUsername }}</strong></p>
+        <UiField
+          v-if="!useRecoveryCode"
+          label="6 位动态验证码"
+          for="auth-totp"
+          help="打开身份验证器 App 输入当前 6 位数字。"
+        >
+          <input
+            id="auth-totp"
+            v-model="mfaCode"
+            class="input mono totp-input"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            maxlength="8"
+            placeholder="000000"
+            autofocus
+          />
+        </UiField>
+        <UiField
+          v-else
+          label="一次性恢复码"
+          for="auth-recovery"
+          help="输入绑定两步验证时保存的 8 位恢复码（如 ABCD-EFGH）。"
+        >
+          <input
+            id="auth-recovery"
+            v-model="mfaCode"
+            class="input mono totp-input"
+            autocapitalize="characters"
+            autocomplete="off"
+            spellcheck="false"
+            maxlength="12"
+            placeholder="XXXX-XXXX"
+            autofocus
+          />
+        </UiField>
+        <p v-if="error" class="error" role="alert">{{ error }}<template v-if="retryIn">（{{ retryIn }} 秒后可重试）</template></p>
+        <UiButton type="submit" variant="primary" block :loading="busy" :disabled="retryIn > 0">验证并登录</UiButton>
+        <div class="mfa-links">
+          <button type="button" class="link-btn" @click="toggleRecoveryMode">
+            {{ useRecoveryCode ? '改用动态验证码' : '改用一次性恢复码' }}
+          </button>
+          <button type="button" class="link-btn" @click="resetMFA">返回上一步</button>
+        </div>
+      </form>
 
       <form v-else class="form" novalidate @submit.prevent="submit">
         <div v-if="!isSetup" class="seg" role="tablist" aria-label="登录方式">
@@ -166,5 +266,9 @@ async function submit() {
 .note { margin: 0; color: var(--warn); font-size: 12px; text-align: center; }
 .state { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; color: var(--text-2); }
 .state p { margin: 0; }
+.totp-input { text-align: center; font-size: 18px; letter-spacing: 0.16em; }
+.mfa-links { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.link-btn { border: 0; padding: 0; background: transparent; color: var(--text-2); font-size: 12.5px; cursor: pointer; }
+.link-btn:hover { color: var(--accent); }
 @media (max-width: 480px) { .card { padding: 24px 20px; } }
 </style>

@@ -588,6 +588,9 @@ func reencryptRestoredSecrets(path string, oldJWT, oldCredentialKey, oldHeaderKe
 	if err := reencryptEdgeNodeSecrets(tx, oldSecrets, newCredentialKey); err != nil {
 		return err
 	}
+	if err := reencryptAdminTOTPSecrets(tx, oldSecrets, newCredentialKey); err != nil {
+		return err
+	}
 	var telegramCiphertext string
 	err = tx.QueryRow("SELECT bot_token_ciphertext FROM telegram_report_settings WHERE id=1").Scan(&telegramCiphertext)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -728,6 +731,7 @@ func backupHasTelegramToken(database []byte) (bool, error) {
 		{"share_users", "password_ciphertext", "SELECT COUNT(*) FROM share_users WHERE password_ciphertext<>''"},
 		{"share_user_sessions", "token_ciphertext", "SELECT COUNT(*) FROM share_user_sessions WHERE token_ciphertext<>''"},
 		{"edge_nodes", "token_ciphertext", "SELECT COUNT(*) FROM edge_nodes WHERE token_ciphertext<>''"},
+		{"admin_totp", "secret_ciphertext", "SELECT COUNT(*) FROM admin_totp WHERE secret_ciphertext<>'' OR pending_secret_ciphertext<>''"},
 	}
 	for _, c := range checks {
 		found, err := hasNonEmptyRow(c.table, c.column, c.query)
@@ -1239,6 +1243,12 @@ func (a *App) handleBackupExport(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	_, actor, _ := a.authenticatedSession(r)
+	tlsLabel := "不含 TLS 证书"
+	if includeTLS {
+		tlsLabel = "含 TLS 证书"
+	}
+	a.recordAdminAudit(r, actor, "backup", "backup_exported", "system", tlsLabel, "success", "sensitive")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="meridian-backup-%s.mrbak"`, time.Now().Format("20060102-150405")))
 	w.Header().Set("Cache-Control", "no-store")
@@ -1376,6 +1386,8 @@ func (a *App) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	_, actor, _ := a.authenticatedSession(r)
+	a.recordAdminAudit(r, actor, "backup", "backup_restored", "system", fmt.Sprintf("重置入口站点: %d", resetIngressCount), "success", "sensitive")
 	a.clearSessionCookie(w, r)
 	message := "备份已通过校验，云渡正在重启并应用恢复数据"
 	if resetIngressCount > 0 {

@@ -2347,6 +2347,8 @@ func (a *App) handleEdgeNodes(w http.ResponseWriter, r *http.Request) {
 			cancel()
 		}
 		view, _ := a.buildEdgeNodeView(id, origin, true)
+		_, actor, _ := a.authenticatedSession(r)
+		a.recordAdminAudit(r, actor, "edge", "edge_node_created", input.Name, fmt.Sprintf("ID=%d", id), "success", "")
 		a.jsonResponse(w, http.StatusCreated, view)
 	default:
 		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -2589,6 +2591,8 @@ func (a *App) handleEdgeNodeByID(w http.ResponseWriter, r *http.Request) {
 			if cfRecordID != "" && a.edgeAutoHTTPS != nil {
 				a.edgeAutoHTTPS.deleteRecordAsync(cfRecordID)
 			}
+			_, actor, _ := a.authenticatedSession(r)
+			a.recordAdminAudit(r, actor, "edge", "edge_node_deleted", fmt.Sprintf("node:%d", id), "边缘节点已删除", "warning", "sensitive")
 			a.jsonOK(w, map[string]bool{"deleted": true})
 		default:
 			a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")

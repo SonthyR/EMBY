@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 var assetCacheBlockedExtensions = map[string]bool{
@@ -61,9 +63,16 @@ type assetCacheHit struct {
 	body []byte
 }
 
+type assetCacheFlight struct {
+	done chan struct{}
+	hit  *assetCacheHit
+}
+
 type assetCache struct {
-	dir string
-	mu  sync.Mutex
+	dir      string
+	mu       sync.Mutex
+	flightMu sync.Mutex
+	flights  map[string]*assetCacheFlight
 }
 
 type assetCacheContextKey struct{}
@@ -76,9 +85,12 @@ type assetCacheRequest struct {
 	bodyPath       string
 	method         string
 	sharedImage    bool
+	customPoster   bool
 	sharedKey      string
 	sharedMetaName string
 	sharedBodyName string
+	flightKey      string
+	flight         *assetCacheFlight
 }
 
 func newAssetCache(dir string) *assetCache {
@@ -86,7 +98,41 @@ func newAssetCache(dir string) *assetCache {
 	if dir == "" {
 		return nil
 	}
-	return &assetCache{dir: dir}
+	return &assetCache{
+		dir:     dir,
+		flights: make(map[string]*assetCacheFlight),
+	}
+}
+
+func (c *assetCache) beginFlight(req *assetCacheRequest) (*assetCacheFlight, bool) {
+	if c == nil || req == nil || req.method != http.MethodGet || req.flightKey == "" {
+		return nil, false
+	}
+	c.flightMu.Lock()
+	defer c.flightMu.Unlock()
+	if c.flights == nil {
+		c.flights = make(map[string]*assetCacheFlight)
+	}
+	if existing, ok := c.flights[req.flightKey]; ok {
+		return existing, false
+	}
+	f := &assetCacheFlight{done: make(chan struct{})}
+	c.flights[req.flightKey] = f
+	return f, true
+}
+
+func (c *assetCache) finishFlight(req *assetCacheRequest, hit *assetCacheHit) {
+	if c == nil || req == nil || req.flight == nil || req.flightKey == "" {
+		return
+	}
+	c.flightMu.Lock()
+	defer c.flightMu.Unlock()
+	if cur, ok := c.flights[req.flightKey]; !ok || cur != req.flight {
+		return
+	}
+	req.flight.hit = hit
+	delete(c.flights, req.flightKey)
+	close(req.flight.done)
 }
 
 func assetCacheTargetURL(r *http.Request, upstream *url.URL) *url.URL {
@@ -115,6 +161,70 @@ func isEmbySubtitlePath(rawPath string) bool {
 	return assetCacheSubtitleExtensions[ext]
 }
 
+var customEmbyPosterKinds = map[string]bool{
+	"primary": true, "backdrop": true, "fanart": true, "thumb": true,
+	"logo": true, "banner": true, "art": true, "clearart": true,
+	"clearlogo": true, "disc": true, "common": true, "cover": true,
+	"poster": true, "square": true, "screenshot": true, "chapter": true,
+	"box": true, "boxrear": true, "menu": true, "profile": true,
+}
+
+// normalizeCustomEmbyPosterPath validates non-standard Emby CDN/proxy poster
+// paths such as /img/i/primary/<id>, /img/c/common/<id>, or /emby/img/i/fanart/<id>.
+// User avatars (/img/u/...) and traversal/encoded slash segments are strictly rejected.
+func normalizeCustomEmbyPosterPath(rawPath string) (string, bool) {
+	if rawPath == "" || !strings.HasPrefix(rawPath, "/") {
+		return "", false
+	}
+	rawSegments := strings.Split(strings.TrimPrefix(rawPath, "/"), "/")
+	if len(rawSegments) != 4 && len(rawSegments) != 5 {
+		return "", false
+	}
+	segments := make([]string, len(rawSegments))
+	for i, raw := range rawSegments {
+		decoded, err := url.PathUnescape(raw)
+		if err != nil || decoded == "" || decoded == "." || decoded == ".." || !utf8.ValidString(decoded) || strings.ContainsAny(decoded, "/\\") || strings.IndexFunc(decoded, unicode.IsControl) >= 0 {
+			return "", false
+		}
+		segments[i] = decoded
+	}
+	base := 0
+	if len(segments) == 5 {
+		if !strings.EqualFold(segments[0], "emby") {
+			return "", false
+		}
+		segments[0] = "emby"
+		base = 1
+	}
+	if !strings.EqualFold(segments[base], "img") {
+		return "", false
+	}
+	scope := strings.ToLower(segments[base+1])
+	if scope != "i" && scope != "c" {
+		return "", false
+	}
+	kind := strings.ToLower(segments[base+2])
+	if !customEmbyPosterKinds[kind] {
+		return "", false
+	}
+	id := segments[base+3]
+	if len(id) < 6 {
+		return "", false
+	}
+	segments[base] = "img"
+	segments[base+1] = scope
+	segments[base+2] = kind
+	for i, seg := range segments {
+		segments[i] = url.PathEscape(seg)
+	}
+	return "/" + strings.Join(segments, "/"), true
+}
+
+func isCustomEmbyPosterPath(rawPath string) bool {
+	_, ok := normalizeCustomEmbyPosterPath(rawPath)
+	return ok
+}
+
 func assetCacheRequestEligible(site Site, r *http.Request, target *url.URL) bool {
 	if !site.AssetCacheEnabled || r == nil || target == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 		return false
@@ -126,7 +236,7 @@ func assetCacheRequestEligible(site Site, r *http.Request, target *url.URL) bool
 	if assetCacheBlockedExtensions[ext] {
 		return false
 	}
-	return assetCacheRuleMatches(site.AssetCacheRules, target) || isEmbySubtitlePath(target.Path)
+	return assetCacheRuleMatches(site.AssetCacheRules, target) || isEmbySubtitlePath(target.Path) || isCustomEmbyPosterPath(target.EscapedPath())
 }
 
 func assetCacheIdentity(r *http.Request) string {
@@ -222,18 +332,21 @@ func (c *assetCache) request(site Site, r *http.Request, target *url.URL) *asset
 	metaName := filepath.Join(relDir, key+".json")
 	bodyName := filepath.Join(relDir, key+".body")
 	req := &assetCacheRequest{
-		key:      key,
-		method:   r.Method,
-		metaName: metaName,
-		bodyName: bodyName,
-		metaPath: filepath.Join(c.dir, metaName),
-		bodyPath: filepath.Join(c.dir, bodyName),
+		key:       key,
+		method:    r.Method,
+		metaName:  metaName,
+		bodyName:  bodyName,
+		metaPath:  filepath.Join(c.dir, metaName),
+		bodyPath:  filepath.Join(c.dir, bodyName),
+		flightKey: "priv:" + key,
 	}
-	if isSharedTaggedEmbyItemImage(target) {
+	customPoster := isCustomEmbyPosterPath(target.EscapedPath())
+	if isSharedTaggedEmbyItemImage(target) || customPoster {
 		// Content-addressed Emby item posters/backdrops carrying a tag parameter
 		// may use the v2 site-shared cache slot only when upstream explicitly
 		// authorizes shared caching via Cache-Control: public or s-maxage.
-		// Responses without explicit public caching stay isolated in req.key.
+		// Non-standard content-addressed poster paths (/img/i/*, /img/c/*) are
+		// inherently immutable non-user media artwork and may share across users.
 		sharedRaw := strings.Join([]string{
 			strconv.FormatInt(site.ID, 10),
 			canonicalSharedEmbyImageURL(target),
@@ -245,9 +358,11 @@ func (c *assetCache) request(site Site, r *http.Request, target *url.URL) *asset
 		sharedKey := fmt.Sprintf("%x", sharedDigest[:])
 		sharedRelDir := filepath.Join(strconv.FormatInt(site.ID, 10), sharedKey[:2])
 		req.sharedImage = true
+		req.customPoster = customPoster
 		req.sharedKey = sharedKey
 		req.sharedMetaName = filepath.Join(sharedRelDir, sharedKey+".json")
 		req.sharedBodyName = filepath.Join(sharedRelDir, sharedKey+".body")
+		req.flightKey = "shared:" + sharedKey
 	}
 	return req
 }
@@ -467,14 +582,19 @@ func cacheableResponseHeaders(header http.Header) map[string][]string {
 }
 
 func (c *assetCache) write(site Site, req *assetCacheRequest, resp *http.Response, body []byte, now time.Time) error {
+	_, err := c.writeEntry(site, req, resp, body, now)
+	return err
+}
+
+func (c *assetCache) writeEntry(site Site, req *assetCacheRequest, resp *http.Response, body []byte, now time.Time) (*assetCacheHit, error) {
 	if c == nil || req == nil || !assetCacheResponseEligible(resp, body) {
-		return nil
+		return nil, nil
 	}
 	metaName := req.metaName
 	bodyName := req.bodyName
 	if req.sharedImage && req.sharedMetaName != "" && req.sharedBodyName != "" {
 		mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-		if strings.HasPrefix(strings.ToLower(mediaType), "image/") && assetCacheHasPublicDirective(resp.Header.Get("Cache-Control")) {
+		if strings.HasPrefix(strings.ToLower(mediaType), "image/") && (req.customPoster || assetCacheHasPublicDirective(resp.Header.Get("Cache-Control"))) {
 			metaName = req.sharedMetaName
 			bodyName = req.sharedBodyName
 		}
@@ -489,38 +609,42 @@ func (c *assetCache) write(site Site, req *assetCacheRequest, resp *http.Respons
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	root, err := c.openRoot(true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer root.Close()
 	if err := root.MkdirAll(filepath.Dir(bodyName), 0700); err != nil {
-		return err
+		return nil, err
 	}
 	bodyTmp := bodyName + ".tmp"
 	metaTmp := metaName + ".tmp"
 	if err := root.WriteFile(bodyTmp, body, 0600); err != nil {
-		return err
+		return nil, err
 	}
 	if err := root.WriteFile(metaTmp, metaBytes, 0600); err != nil {
 		_ = root.Remove(bodyTmp)
-		return err
+		return nil, err
 	}
 	if err := root.Rename(bodyTmp, bodyName); err != nil {
 		_ = root.Remove(bodyTmp)
 		_ = root.Remove(metaTmp)
-		return err
+		return nil, err
 	}
 	if err := root.Rename(metaTmp, metaName); err != nil {
 		_ = root.Remove(metaTmp)
 		_ = root.Remove(bodyName)
-		return err
+		return nil, err
 	}
-	return c.enforceBudgetLocked(root, site)
+	if err := c.enforceBudgetLocked(root, site); err != nil {
+		return nil, err
+	}
+	bodyCopy := append([]byte(nil), body...)
+	return &assetCacheHit{meta: meta, body: bodyCopy}, nil
 }
 
 type assetCacheFile struct {
@@ -612,7 +736,10 @@ func prepareAssetCacheResponse(resp *http.Response, cache *assetCache, site Site
 	resp.ContentLength = int64(len(body))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	if int64(len(body)) <= maxAssetCacheObject {
-		_ = cache.write(site, cacheReq, resp, body, time.Now())
+		hit, _ := cache.writeEntry(site, cacheReq, resp, body, time.Now())
+		if hit != nil {
+			cache.finishFlight(cacheReq, hit)
+		}
 	}
 	resp.Header.Set("X-Meridian-Cache", "MISS")
 	return nil

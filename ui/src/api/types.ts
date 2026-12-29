@@ -606,6 +606,56 @@ export interface ShareAlertSettings {
   quota_warning_pct: number
 }
 
+export interface AdminLoginResponse {
+  username?: string
+  mfa_required?: boolean
+  mfa_token?: string
+  used_recovery_code?: boolean
+  recovery_codes_remaining?: number
+}
+
+export interface AdminTOTPStatus {
+  enabled: boolean
+  enabled_at: string
+  recovery_codes_remaining: number
+}
+
+export interface AdminTOTPSetupResponse {
+  secret: string
+  otpauth_uri: string
+  qr_svg_data_uri: string
+  issuer: string
+  account: string
+}
+
+export interface AdminSecuritySettings {
+  tg_notify_login: boolean
+  tg_notify_login_failed: boolean
+  tg_notify_sensitive: boolean
+  telegram_configured: boolean
+}
+
+export interface AdminAuditLog {
+  id: number
+  actor: string
+  action: string
+  category: string
+  target: string
+  detail: string
+  status: 'success' | 'failed' | 'warning' | string
+  client_ip: string
+  client_region: string
+  user_agent: string
+  created_at_ms: number
+}
+
+export interface AdminAuditLogsResponse {
+  items: AdminAuditLog[]
+  total: number
+  limit: number
+  offset: number
+}
+
 export interface SpeedtestProvince {
   code: string
   label: string

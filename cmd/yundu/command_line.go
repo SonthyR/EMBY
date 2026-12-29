@@ -143,8 +143,39 @@ func runHealthcheckCommand() error {
 }
 
 func runAdminCommand(args []string, input io.Reader, output io.Writer) error {
-	if len(args) == 0 || args[0] != "reset-password" {
-		return errors.New("usage: meridian admin reset-password --db <path> --password-stdin")
+	if len(args) == 0 {
+		return errors.New("usage: meridian admin <reset-password|reset-2fa> --db <path> [--password-stdin]")
+	}
+	if args[0] == "reset-2fa" {
+		var dbPath string
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--db":
+				if dbPath != "" || i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+					return errors.New("--db requires exactly one non-empty path")
+				}
+				dbPath = args[i+1]
+				i++
+			default:
+				return errors.New("unknown reset-2fa argument")
+			}
+		}
+		if dbPath == "" {
+			return errors.New("usage: meridian admin reset-2fa --db <path>")
+		}
+		db, err := openDB(dbPath)
+		if err != nil {
+			return fmt.Errorf("open database: %w", err)
+		}
+		defer db.Close()
+		if err := db.ResetAdminTOTPByCLI(); err != nil {
+			return fmt.Errorf("reset administrator two-factor auth: %w", err)
+		}
+		_, err = fmt.Fprintln(output, "administrator two-factor auth disabled")
+		return err
+	}
+	if args[0] != "reset-password" {
+		return errors.New("usage: meridian admin <reset-password|reset-2fa> --db <path> [--password-stdin]")
 	}
 	var dbPath string
 	passwordStdin := false

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -510,8 +511,10 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"` // #nosec G117 -- request-only credential DTO; the value is never serialized or stored in plaintext.
+		Username     string `json:"username"`
+		Password     string `json:"password"` // #nosec G117 -- request-only credential DTO; the value is never serialized or stored in plaintext.
+		TOTPCode     string `json:"totp_code"`
+		RecoveryCode string `json:"recovery_code"`
 	}
 	client := requestClientKey(r, a.trustedProxies)
 	if allowed, retryAfter := a.limiter().allow(client, time.Now()); !allowed {
@@ -539,6 +542,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		blocked, retryAfter := a.limiter().recordFailure(client, time.Now())
 		if errors.Is(err, errInvalidCredentials) {
+			a.recordAdminAudit(r, username, "auth", "admin_login_failed", username, "管理员密码错误", "failed", loginFailedNotifyLevel(blocked))
 			if blocked {
 				a.authRateLimitErr(w, "too many login attempts; try again later", retryAfter)
 				return
@@ -553,11 +557,55 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusInternalServerError, "authentication unavailable")
 		return
 	}
+	totpEnabled, totpErr := a.db.AdminTOTPEnabled(id)
+	if totpErr != nil {
+		a.jsonErr(w, http.StatusInternalServerError, "authentication unavailable")
+		return
+	}
+	usedRecovery := false
+	remainingRecovery := 0
+	if totpEnabled {
+		if strings.TrimSpace(req.TOTPCode) == "" && strings.TrimSpace(req.RecoveryCode) == "" {
+			mfaToken, mfaErr := generateMFAChallengeToken(id, username, client)
+			if mfaErr != nil {
+				a.jsonErr(w, http.StatusInternalServerError, "authentication unavailable")
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			a.jsonOK(w, map[string]interface{}{
+				"mfa_required": true,
+				"mfa_token":    mfaToken,
+				"username":     username,
+			})
+			return
+		}
+		var verifyErr error
+		usedRecovery, remainingRecovery, verifyErr = a.db.VerifyAdminTOTPLogin(id, req.TOTPCode, req.RecoveryCode, time.Now())
+		if verifyErr != nil {
+			blocked, retryAfter := a.limiter().recordFailure(client, time.Now())
+			a.recordAdminAudit(r, username, "auth", "admin_login_failed", username, "两步验证失败", "failed", loginFailedNotifyLevel(blocked))
+			if blocked {
+				a.authRateLimitErr(w, "too many login attempts; try again later", retryAfter)
+				return
+			}
+			a.jsonErr(w, http.StatusUnauthorized, verifyErr.Error())
+			return
+		}
+	}
 	a.limiter().reset(client)
 	token, err := generateToken(id, username)
 	if err != nil {
 		a.jsonErr(w, 500, err.Error())
 		return
+	}
+	if usedRecovery {
+		a.recordAdminAudit(r, username, "auth", "admin_login", username, fmt.Sprintf("使用一次性恢复码登录（剩余 %d 个）", remainingRecovery), "warning", "recovery")
+	} else {
+		detail := "管理员登录成功"
+		if totpEnabled {
+			detail = "管理员登录成功（2FA 已验证）"
+		}
+		a.recordAdminAudit(r, username, "auth", "admin_login", username, detail, "success", "login")
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	a.setSessionCookie(w, r, token)
@@ -569,6 +617,9 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
+	}
+	if _, actor, err := a.authenticatedSession(r); err == nil {
+		a.recordAdminAudit(r, actor, "auth", "admin_logout", actor, "管理员退出登录", "success", "")
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	a.clearSessionCookie(w, r)
@@ -651,6 +702,11 @@ func (a *App) handleAccount(w http.ResponseWriter, r *http.Request) {
 			a.jsonErr(w, http.StatusInternalServerError, "unable to refresh session")
 			return
 		}
+		detail := "更新管理员用户名"
+		if req.NewPassword != "" {
+			detail = "修改管理员密码或用户名"
+		}
+		a.recordAdminAudit(r, account.Username, "security", "admin_account_updated", account.Username, detail, "success", "sensitive")
 		a.setSessionCookie(w, r, token)
 		a.jsonOK(w, account)
 	default:

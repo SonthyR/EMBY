@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -904,31 +905,54 @@ func (d *DB) pruneShareWatchHistoryForUser(userID int64) {
 	)
 }
 
+type seriesWatchAggregate struct {
+	playedCount  int
+	lastPlayedMS int64
+}
+
 // userWatchIndex provides O(1) cross-server matching of Emby response items
 // against a user's single unified watch history.
 type userWatchIndex struct {
-	byMediaKey      map[string]ShareWatchHistoryItem
-	bySiteItemID    map[string]ShareWatchHistoryItem
-	byMovieTMDB     map[string]ShareWatchHistoryItem
-	byMovieIMDB     map[string]ShareWatchHistoryItem
-	byMovieNameYear map[string]ShareWatchHistoryItem
-	byMovieName     map[string]ShareWatchHistoryItem
-	byEpSeriesName  map[string]ShareWatchHistoryItem
-	byEpTMDB        map[string]ShareWatchHistoryItem
-	byEpIMDB        map[string]ShareWatchHistoryItem
+	byMediaKey        map[string]ShareWatchHistoryItem
+	bySiteItemID      map[string]ShareWatchHistoryItem
+	byMovieTMDB       map[string]ShareWatchHistoryItem
+	byMovieIMDB       map[string]ShareWatchHistoryItem
+	byMovieNameYear   map[string]ShareWatchHistoryItem
+	byMovieName       map[string]ShareWatchHistoryItem
+	byEpSeriesName    map[string]ShareWatchHistoryItem
+	byEpTMDB          map[string]ShareWatchHistoryItem
+	byEpIMDB          map[string]ShareWatchHistoryItem
+	seriesBySiteID    map[string]*seriesWatchAggregate
+	seriesByKey       map[string]*seriesWatchAggregate
+	seriesKeyBySiteID map[string]string
+	seriesByTMDB      map[string]*seriesWatchAggregate
+	seriesByIMDB      map[string]*seriesWatchAggregate
+	seriesByName      map[string]*seriesWatchAggregate
+	seasonBySiteKey   map[string]*seriesWatchAggregate
+	seasonBySeriesKey map[string]*seriesWatchAggregate
+	seasonByName      map[string]*seriesWatchAggregate
 }
 
 func (d *DB) loadUserWatchIndexForSite(userID, siteID int64) (*userWatchIndex, error) {
 	idx := &userWatchIndex{
-		byMediaKey:      make(map[string]ShareWatchHistoryItem),
-		bySiteItemID:    make(map[string]ShareWatchHistoryItem),
-		byMovieTMDB:     make(map[string]ShareWatchHistoryItem),
-		byMovieIMDB:     make(map[string]ShareWatchHistoryItem),
-		byMovieNameYear: make(map[string]ShareWatchHistoryItem),
-		byMovieName:     make(map[string]ShareWatchHistoryItem),
-		byEpSeriesName:  make(map[string]ShareWatchHistoryItem),
-		byEpTMDB:        make(map[string]ShareWatchHistoryItem),
-		byEpIMDB:        make(map[string]ShareWatchHistoryItem),
+		byMediaKey:        make(map[string]ShareWatchHistoryItem),
+		bySiteItemID:      make(map[string]ShareWatchHistoryItem),
+		byMovieTMDB:       make(map[string]ShareWatchHistoryItem),
+		byMovieIMDB:       make(map[string]ShareWatchHistoryItem),
+		byMovieNameYear:   make(map[string]ShareWatchHistoryItem),
+		byMovieName:       make(map[string]ShareWatchHistoryItem),
+		byEpSeriesName:    make(map[string]ShareWatchHistoryItem),
+		byEpTMDB:          make(map[string]ShareWatchHistoryItem),
+		byEpIMDB:          make(map[string]ShareWatchHistoryItem),
+		seriesBySiteID:    make(map[string]*seriesWatchAggregate),
+		seriesByKey:       make(map[string]*seriesWatchAggregate),
+		seriesKeyBySiteID: make(map[string]string),
+		seriesByTMDB:      make(map[string]*seriesWatchAggregate),
+		seriesByIMDB:      make(map[string]*seriesWatchAggregate),
+		seriesByName:      make(map[string]*seriesWatchAggregate),
+		seasonBySiteKey:   make(map[string]*seriesWatchAggregate),
+		seasonBySeriesKey: make(map[string]*seriesWatchAggregate),
+		seasonByName:      make(map[string]*seriesWatchAggregate),
 	}
 	if d == nil || d.db == nil || userID <= 0 {
 		return idx, nil
@@ -946,6 +970,34 @@ func (d *DB) loadUserWatchIndexForSite(userID, siteID int64) (*userWatchIndex, e
 	)
 	if err != nil {
 		return nil, err
+	}
+	countedEpKeys := make(map[string]map[string]struct{})
+	addAgg := func(bucketName string, m map[string]*seriesWatchAggregate, k string, epToken string, played bool, lastMS int64) {
+		if k == "" {
+			return
+		}
+		agg := m[k]
+		if agg == nil {
+			agg = &seriesWatchAggregate{}
+			m[k] = agg
+		}
+		if lastMS > agg.lastPlayedMS {
+			agg.lastPlayedMS = lastMS
+		}
+		if !played {
+			return
+		}
+		ck := bucketName + "\x00" + k
+		seen := countedEpKeys[ck]
+		if seen == nil {
+			seen = make(map[string]struct{})
+			countedEpKeys[ck] = seen
+		}
+		if _, dup := seen[epToken]; dup {
+			return
+		}
+		seen[epToken] = struct{}{}
+		agg.playedCount++
 	}
 	for rows.Next() {
 		var item ShareWatchHistoryItem
@@ -978,10 +1030,46 @@ func (d *DB) loadUserWatchIndexForSite(userID, siteID int64) (*userWatchIndex, e
 			if item.IMDBID != "" {
 				idx.byEpIMDB[strings.ToLower(item.IMDBID)] = item
 			}
-			if normSeries := normalizeWatchKeyText(item.SeriesName); normSeries != "" && item.EpisodeNumber > 0 {
+			normSeries := normalizeWatchKeyText(item.SeriesName)
+			if normSeries != "" && item.EpisodeNumber > 0 {
 				epNameKey := fmt.Sprintf("%s:s%de%d", normSeries, max(0, item.SeasonNumber), item.EpisodeNumber)
 				if _, exists := idx.byEpSeriesName[epNameKey]; !exists {
 					idx.byEpSeriesName[epNameKey] = item
+				}
+			}
+			if item.Played || item.PositionTicks > 0 {
+				epToken := item.MediaKey
+				if epToken == "" {
+					epToken = fmt.Sprintf("site:%d:item:%s", item.SiteID, item.ItemID)
+				}
+				if item.SiteID == siteID && item.SeriesID != "" {
+					addAgg("s_site", idx.seriesBySiteID, item.SeriesID, epToken, item.Played, item.LastPlayedAtMS)
+					if item.SeriesKey != "" {
+						idx.seriesKeyBySiteID[item.SeriesID] = item.SeriesKey
+					}
+				}
+				if item.SeriesKey != "" {
+					addAgg("s_key", idx.seriesByKey, item.SeriesKey, epToken, item.Played, item.LastPlayedAtMS)
+				}
+				if item.SeriesTMDBID != "" {
+					addAgg("s_tmdb", idx.seriesByTMDB, item.SeriesTMDBID, epToken, item.Played, item.LastPlayedAtMS)
+				}
+				if item.SeriesIMDBID != "" {
+					addAgg("s_imdb", idx.seriesByIMDB, strings.ToLower(item.SeriesIMDBID), epToken, item.Played, item.LastPlayedAtMS)
+				}
+				if normSeries != "" {
+					addAgg("s_name", idx.seriesByName, normSeries, epToken, item.Played, item.LastPlayedAtMS)
+				}
+				if item.SeasonNumber >= 0 {
+					if item.SiteID == siteID && item.SeriesID != "" {
+						addAgg("se_site", idx.seasonBySiteKey, fmt.Sprintf("%s:s%d", item.SeriesID, item.SeasonNumber), epToken, item.Played, item.LastPlayedAtMS)
+					}
+					if item.SeriesKey != "" {
+						addAgg("se_key", idx.seasonBySeriesKey, fmt.Sprintf("%s:s%d", item.SeriesKey, item.SeasonNumber), epToken, item.Played, item.LastPlayedAtMS)
+					}
+					if normSeries != "" {
+						addAgg("se_name", idx.seasonByName, fmt.Sprintf("%s:s%d", normSeries, item.SeasonNumber), epToken, item.Played, item.LastPlayedAtMS)
+					}
 				}
 			}
 		} else {
@@ -1019,12 +1107,123 @@ func (d *DB) loadUserWatchIndexForSite(userID, siteID int64) (*userWatchIndex, e
 					if rec, ok := idx.byMediaKey[mk]; ok {
 						idx.bySiteItemID[iid] = rec
 					}
+					if strings.HasPrefix(mk, "series:") {
+						idx.seriesKeyBySiteID[iid] = mk
+						if agg, ok := idx.seriesByKey[mk]; ok {
+							idx.seriesBySiteID[iid] = agg
+						}
+					}
 				}
 			}
 			mRows.Close()
 		}
 	}
 	return idx, nil
+}
+
+func (idx *userWatchIndex) matchSeriesAggregate(item map[string]any) (*seriesWatchAggregate, string) {
+	if idx == nil {
+		return nil, ""
+	}
+	idStr, _ := item["Id"].(string)
+	if idStr != "" {
+		if agg, ok := idx.seriesBySiteID[idStr]; ok {
+			return agg, ""
+		}
+	}
+	tmdbID, imdbID := extractProviderIDsFromMap(item["ProviderIds"])
+	if tmdbID != "" {
+		if agg, ok := idx.seriesByTMDB[tmdbID]; ok {
+			return agg, "series:tmdb:" + tmdbID
+		}
+	}
+	if imdbID != "" {
+		if agg, ok := idx.seriesByIMDB[imdbID]; ok {
+			return agg, "series:imdb:" + imdbID
+		}
+	}
+	name, _ := item["Name"].(string)
+	if normName := normalizeWatchKeyText(name); normName != "" {
+		if agg, ok := idx.seriesByName[normName]; ok {
+			return agg, "series:name:" + normName
+		}
+	}
+	return nil, ""
+}
+
+func (idx *userWatchIndex) matchSeasonAggregate(item map[string]any) *seriesWatchAggregate {
+	if idx == nil {
+		return nil
+	}
+	if _, exists := item["IndexNumber"]; !exists || item["IndexNumber"] == nil {
+		return nil
+	}
+	seasonNum := jsonIntField(item["IndexNumber"])
+	if seasonNum < 0 {
+		return nil
+	}
+	seriesID, _ := item["SeriesId"].(string)
+	if seriesID != "" {
+		if agg, ok := idx.seasonBySiteKey[fmt.Sprintf("%s:s%d", seriesID, seasonNum)]; ok {
+			return agg
+		}
+		if sKey, ok := idx.seriesKeyBySiteID[seriesID]; ok && sKey != "" {
+			if agg, ok := idx.seasonBySeriesKey[fmt.Sprintf("%s:s%d", sKey, seasonNum)]; ok {
+				return agg
+			}
+		}
+	}
+	seriesName, _ := item["SeriesName"].(string)
+	if normSeries := normalizeWatchKeyText(seriesName); normSeries != "" {
+		if agg, ok := idx.seasonByName[fmt.Sprintf("%s:s%d", normSeries, seasonNum)]; ok {
+			return agg
+		}
+	}
+	return nil
+}
+
+func jsonFloatField(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case float32:
+		return float64(n)
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	default:
+		return 0
+	}
+}
+
+// inferContainerTotalEpisodes determines the total episode count for a Series
+// or Season without making extra upstream API calls. ChildCount is only valid
+// for Season items (for Series it represents the number of seasons, not episodes).
+func inferContainerTotalEpisodes(item map[string]any, ud map[string]any, isSeason bool) int {
+	if rc := jsonIntField(item["RecursiveItemCount"]); rc > 0 {
+		return rc
+	}
+	if isSeason {
+		if cc := jsonIntField(item["ChildCount"]); cc > 0 {
+			return cc
+		}
+	}
+	if ud != nil {
+		upUnplayed := jsonIntField(ud["UnplayedItemCount"])
+		upPlayed, _ := ud["Played"].(bool)
+		upPct := jsonFloatField(ud["PlayedPercentage"])
+		if !upPlayed && upPct <= 0.01 && upUnplayed > 0 {
+			return upUnplayed
+		}
+		if !upPlayed && upPct > 0.01 && upPct < 99.5 && upUnplayed > 0 {
+			inferred := int(math.Round(float64(upUnplayed) / (1.0 - upPct/100.0)))
+			if inferred >= upUnplayed {
+				return inferred
+			}
+		}
+	}
+	return 0
 }
 
 func (idx *userWatchIndex) matchEmbyItem(item map[string]any) (ShareWatchHistoryItem, bool, bool) {
@@ -3065,6 +3264,72 @@ func applyIsolatedUserDataToItem(item map[string]any, watchIdx *userWatchIndex, 
 	}
 	if isFav && newlyMappedFav && favRec.MediaKey != "" && (!hasRec || favRec.MediaKey != rec.MediaKey) {
 		mapEntries = append(mapEntries, watchSiteMapEntry{MediaKey: favRec.MediaKey, ItemID: idStr})
+	}
+
+	itemType, _ := item["Type"].(string)
+	typeLow := strings.ToLower(strings.TrimSpace(itemType))
+	if !hasRec && (typeLow == "series" || typeLow == "season") {
+		ud, hasUD := item["UserData"].(map[string]any)
+		// Infer total episodes BEFORE clearing upstream UserData fields.
+		totalEps := inferContainerTotalEpisodes(item, ud, typeLow == "season")
+		var agg *seriesWatchAggregate
+		if typeLow == "series" {
+			var mappedSeriesKey string
+			agg, mappedSeriesKey = watchIdx.matchSeriesAggregate(item)
+			if agg != nil && mappedSeriesKey != "" {
+				mapEntries = append(mapEntries, watchSiteMapEntry{MediaKey: mappedSeriesKey, ItemID: idStr})
+			}
+		} else {
+			agg = watchIdx.matchSeasonAggregate(item)
+		}
+		playedCount := 0
+		var lastPlayedMS int64
+		if agg != nil {
+			playedCount = agg.playedCount
+			lastPlayedMS = agg.lastPlayedMS
+		}
+		if !hasUD || ud == nil {
+			if !isFav && playedCount == 0 && lastPlayedMS == 0 {
+				return false, mapEntries
+			}
+			ud = map[string]any{
+				"PlaybackPositionTicks": int64(0),
+				"Played":                false,
+				"PlayCount":             0,
+				"IsFavorite":            isFav,
+				"Key":                   idStr,
+			}
+			item["UserData"] = ud
+		}
+		ud["IsFavorite"] = isFav
+		ud["PlaybackPositionTicks"] = int64(0)
+		ud["PlayCount"] = 0
+		if totalEps > 0 {
+			unplayed := max(0, totalEps-playedCount)
+			ud["UnplayedItemCount"] = unplayed
+			if unplayed == 0 && playedCount > 0 {
+				ud["Played"] = true
+				ud["PlayedPercentage"] = float64(100)
+				ud["PlayCount"] = 1
+			} else {
+				ud["Played"] = false
+				if playedCount > 0 {
+					ud["PlayedPercentage"] = float64(int((float64(playedCount)*100.0/float64(totalEps))*10+0.5)) / 10
+				} else {
+					delete(ud, "PlayedPercentage")
+				}
+			}
+		} else {
+			ud["Played"] = false
+			delete(ud, "PlayedPercentage")
+			delete(ud, "UnplayedItemCount")
+		}
+		if lastPlayedMS > 0 {
+			ud["LastPlayedDate"] = time.UnixMilli(lastPlayedMS).UTC().Format(time.RFC3339)
+		} else {
+			delete(ud, "LastPlayedDate")
+		}
+		return true, mapEntries
 	}
 
 	ud, ok := item["UserData"].(map[string]any)

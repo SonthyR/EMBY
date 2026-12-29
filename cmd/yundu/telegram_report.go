@@ -644,6 +644,12 @@ func (a *App) handleTelegramReport(w http.ResponseWriter, r *http.Request) {
 			a.jsonErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		_, actor, _ := a.authenticatedSession(r)
+		detail := "更新 Telegram 推送配置"
+		if replaceToken {
+			detail = "更新 Telegram Token 与推送配置"
+		}
+		a.recordAdminAudit(r, actor, "system", "telegram_settings_updated", "telegram", detail, "success", "sensitive")
 		fresh, err := a.db.telegramReportSettings()
 		if err != nil {
 			a.jsonErr(w, http.StatusInternalServerError, "failed to read Telegram report settings")

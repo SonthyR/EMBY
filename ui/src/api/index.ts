@@ -1,6 +1,11 @@
 import { api, notifyUnauthorized } from './client'
 import type {
   AdaptiveRouteScoresResponse,
+  AdminAuditLogsResponse,
+  AdminLoginResponse,
+  AdminSecuritySettings,
+  AdminTOTPSetupResponse,
+  AdminTOTPStatus,
   AuthCheck,
   ClientBrandingConfig,
   ClientBrandingScope,
@@ -51,10 +56,38 @@ const id = (value: number) => encodeURIComponent(String(value))
 
 export const authApi = {
   check: () => api.get<AuthCheck>('/api/auth/check'),
-  login: (username: string, password: string) => api.post<{ username: string }>('/api/auth/login', { username, password }),
+  login: (username: string, password: string, extra?: { totp_code?: string; recovery_code?: string }) =>
+    api.post<AdminLoginResponse>('/api/auth/login', { username, password, ...extra }),
+  login2FA: (mfaToken: string, payload: { code?: string; recovery_code?: string }) =>
+    api.post<AdminLoginResponse>('/api/auth/login/2fa', { mfa_token: mfaToken, ...payload }),
   setup: (username: string, password: string, setupToken: string) =>
     api.post<{ username: string }>('/api/auth/setup', { username, password, setup_token: setupToken }),
   logout: () => api.post<{ logged_out: boolean }>('/api/auth/logout'),
+}
+
+export const securityApi = {
+  totpStatus: () => api.get<AdminTOTPStatus>('/api/account/totp'),
+  totpSetup: (currentPassword: string) =>
+    api.post<AdminTOTPSetupResponse>('/api/account/totp/setup', { current_password: currentPassword }),
+  totpEnable: (code: string) =>
+    api.post<{ enabled: boolean; recovery_codes: string[] }>('/api/account/totp/enable', { code }),
+  totpDisable: (currentPassword: string, payload: { code?: string; recovery_code?: string }) =>
+    api.post<{ enabled: boolean }>('/api/account/totp/disable', { current_password: currentPassword, ...payload }),
+  totpRegenerateRecovery: (currentPassword: string, code: string) =>
+    api.post<{ recovery_codes: string[] }>('/api/account/totp/recovery-codes', { current_password: currentPassword, code }),
+  settings: () => api.get<AdminSecuritySettings>('/api/security/settings'),
+  saveSettings: (payload: Pick<AdminSecuritySettings, 'tg_notify_login' | 'tg_notify_login_failed' | 'tg_notify_sensitive'>) =>
+    api.put<AdminSecuritySettings>('/api/security/settings', payload),
+  auditLogs: (params?: { category?: string; status?: string; q?: string; limit?: number; offset?: number }) => {
+    const query = new URLSearchParams()
+    if (params?.category && params.category !== 'all') query.set('category', params.category)
+    if (params?.status && params.status !== 'all') query.set('status', params.status)
+    if (params?.q) query.set('q', params.q)
+    if (params?.limit) query.set('limit', String(params.limit))
+    if (params?.offset) query.set('offset', String(params.offset))
+    const qs = query.toString()
+    return api.get<AdminAuditLogsResponse>(qs ? `/api/security/audit-logs?${qs}` : '/api/security/audit-logs')
+  },
 }
 
 export interface IngressCapabilities {

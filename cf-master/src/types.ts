@@ -153,7 +153,7 @@ export interface KeepAliveSettingsRow {
   running_since: string
 }
 
-export const APP_DEFAULT_VERSION = 'v1.13.6'
+export const APP_DEFAULT_VERSION = 'v1.13.7'
 export const DEFAULT_HEARTBEAT_IDLE_SEC = 300
 export const DEFAULT_HEARTBEAT_ACTIVE_SEC = 60
 export const EDGE_EGRESS_PATH = '/_yundu/egress'

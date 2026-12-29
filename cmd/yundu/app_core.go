@@ -24,6 +24,10 @@ type App struct {
 	setupToken        string
 	loginLimiter      *loginRateLimiter
 	loginLimiterOnce  sync.Once
+	mfaUsedMu         sync.Mutex
+	mfaUsedJTI        map[string]time.Time
+	auditNotifyMu     sync.Mutex
+	auditFailNotifyAt map[string]time.Time
 	trustedProxies    []*net.IPNet
 	clientIPRegions   *clientIPRegionResolver
 	ip2region         *ip2regionManager

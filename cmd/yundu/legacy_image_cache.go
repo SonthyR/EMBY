@@ -633,6 +633,9 @@ func normalizeEmbyImageCachePath(requestURL *url.URL) (string, bool) {
 	if !strings.HasPrefix(escaped, "/") {
 		return "", false
 	}
+	if customNorm, ok := normalizeCustomEmbyPosterPath(escaped); ok {
+		return customNorm, true
+	}
 	rawSegments := strings.Split(strings.TrimPrefix(escaped, "/"), "/")
 	if len(rawSegments) < 4 {
 		return "", false
@@ -1084,14 +1087,53 @@ func serveImageCacheEntry(w http.ResponseWriter, r *http.Request, entry *imageCa
 	}
 }
 
+func sharedImageCacheKeyFor(site *imageCacheSite, primary *url.URL, r *http.Request) (imageCacheKey, bool, bool) {
+	baseKey, ok := imageCacheRequestKeyFor(site, primary, r)
+	if !ok {
+		return imageCacheKey{}, false, false
+	}
+	decodedRoute, err := url.PathUnescape(baseKey.canonicalPath)
+	if err != nil {
+		return imageCacheKey{}, false, false
+	}
+	isCustomPoster := isCustomEmbyPosterPath(baseKey.canonicalPath)
+	checkURL := &url.URL{Path: decodedRoute, RawPath: baseKey.canonicalPath, RawQuery: r.URL.RawQuery}
+	if !isCustomPoster && !isSharedTaggedEmbyItemImage(checkURL) {
+		return imageCacheKey{}, false, false
+	}
+	sharedKey := baseKey
+	sharedKey.credentialIdentity = deriveCacheCredentialKey(site.runtime.credentialKey[:], "shared-poster-v1")
+	return sharedKey, isCustomPoster, true
+}
+
 func (site *imageCacheSite) serve(w http.ResponseWriter, r *http.Request, primary *url.URL, next http.Handler) {
 	key, eligible := imageCacheRequestKeyFor(site, primary, r)
 	if !eligible {
 		next.ServeHTTP(w, r)
 		return
 	}
+	sharedKey, isCustomPoster, canShare := sharedImageCacheKeyFor(site, primary, r)
 	now := site.runtime.currentTime()
 	if r.Method == http.MethodHead {
+		if canShare {
+			if entry, flight, available := site.lookup(sharedKey, now); available {
+				if entry != nil {
+					serveImageCacheEntry(w, r, entry, now)
+					return
+				}
+				if flight != nil {
+					select {
+					case <-flight.done:
+						hitNow := site.runtime.currentTime()
+						if entry, _, available := site.lookup(sharedKey, hitNow); available && entry != nil {
+							serveImageCacheEntry(w, r, entry, hitNow)
+							return
+						}
+					case <-r.Context().Done():
+					}
+				}
+			}
+		}
 		entry, flight, available := site.lookup(key, now)
 		if !available {
 			next.ServeHTTP(w, r)
@@ -1114,6 +1156,64 @@ func (site *imageCacheSite) serve(w http.ResponseWriter, r *http.Request, primar
 		}
 		next.ServeHTTP(w, r)
 		return
+	}
+
+	if canShare {
+		if entry, _, available := site.lookup(sharedKey, now); available && entry != nil {
+			serveImageCacheEntry(w, r, entry, now)
+			return
+		}
+		// Check private cache slot before joining a shared flight (e.g., tagged image without public header).
+		if entry, _, available := site.lookup(key, now); available && entry != nil {
+			serveImageCacheEntry(w, r, entry, now)
+			return
+		}
+		entry, flight, leader, available := site.lookupOrBegin(sharedKey, now)
+		if available {
+			if entry != nil {
+				serveImageCacheEntry(w, r, entry, now)
+				return
+			}
+			if !leader {
+				select {
+				case <-flight.done:
+					hitNow := site.runtime.currentTime()
+					if entry, _, available := site.lookup(sharedKey, hitNow); available && entry != nil {
+						serveImageCacheEntry(w, r, entry, hitNow)
+						return
+					}
+				case <-r.Context().Done():
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+			var candidate *imageCacheEntry
+			defer func() {
+				finishNow := site.runtime.currentTime()
+				if candidate != nil && (isCustomPoster || assetCacheHasPublicDirective(candidate.header.Get("Cache-Control"))) {
+					site.finishFlight(sharedKey, flight, candidate, finishNow)
+					return
+				}
+				site.finishFlight(sharedKey, flight, nil, finishNow)
+				if candidate != nil {
+					site.runtime.mu.Lock()
+					if !site.closed {
+						_ = site.storeLocked(key, candidate, finishNow)
+					}
+					site.runtime.mu.Unlock()
+				}
+			}()
+			reservedBytes, captureAllowed := site.beginFlightCapture(sharedKey, flight)
+			if !captureAllowed {
+				next.ServeHTTP(w, r)
+				return
+			}
+			capture := newImageCacheCaptureWriter(w, site.runtime, reservedBytes, imageCacheKeyBytes(sharedKey))
+			next.ServeHTTP(capture, r)
+			candidate = capture.entry()
+			return
+		}
 	}
 
 	entry, flight, leader, available := site.lookupOrBegin(key, now)

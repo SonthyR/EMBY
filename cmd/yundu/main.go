@@ -35,7 +35,7 @@ const (
 var startTime = time.Now()
 
 // appVersion is overridable at build time via -ldflags "-X main.appVersion=vX.Y.Z".
-var appVersion = "v1.13.6"
+var appVersion = "v1.13.7"
 
 func main() {
 	if handled, err := runCommandLine(os.Args[1:], os.Stdin, os.Stdout); handled {
@@ -255,11 +255,19 @@ func main() {
 	mux.HandleFunc("/api/panel-ready", app.handlePanelReady)
 	mux.HandleFunc("/api/auth/setup", cors(app.csrfMiddleware(app.handleSetup)))
 	mux.HandleFunc("/api/auth/login", cors(app.csrfMiddleware(app.handleLogin)))
+	mux.HandleFunc("/api/auth/login/2fa", cors(app.csrfMiddleware(app.handleLogin2FA)))
 	mux.HandleFunc("/api/auth/logout", cors(app.csrfMiddleware(app.handleLogout)))
 	mux.HandleFunc("/api/auth/check", cors(app.handleAuthCheck))
 
 	// Protected routes
 	mux.HandleFunc("/api/account", cors(app.authMiddleware(app.handleAccount)))
+	mux.HandleFunc("/api/account/totp", cors(app.authMiddleware(app.handleAccountTOTP)))
+	mux.HandleFunc("/api/account/totp/setup", cors(app.authMiddleware(app.handleAccountTOTPSetup)))
+	mux.HandleFunc("/api/account/totp/enable", cors(app.authMiddleware(app.handleAccountTOTPEnable)))
+	mux.HandleFunc("/api/account/totp/disable", cors(app.authMiddleware(app.handleAccountTOTPDisable)))
+	mux.HandleFunc("/api/account/totp/recovery-codes", cors(app.authMiddleware(app.handleAccountTOTPRecoveryCodes)))
+	mux.HandleFunc("/api/security/audit-logs", cors(app.authMiddleware(app.handleSecurityAuditLogs)))
+	mux.HandleFunc("/api/security/settings", cors(app.authMiddleware(app.handleSecuritySettings)))
 	mux.HandleFunc("/api/dashboard", cors(app.authMiddleware(app.handleDashboard)))
 	mux.HandleFunc("/api/dashboard-insights", cors(app.authMiddleware(app.handleDashboardInsights)))
 	mux.HandleFunc("/api/dashboard-trends", cors(app.authMiddleware(app.handleDashboardTrends)))

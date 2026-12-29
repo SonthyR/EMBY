@@ -9,7 +9,7 @@ export const session = reactive({
   role: 'admin' as Role,
   username: '',
   ephemeralSecret: false,
-  appVersion: 'v1.13.6',
+  appVersion: 'v1.13.7',
 })
 
 export async function checkSession() {
@@ -41,21 +41,39 @@ export async function checkSession() {
   }
 }
 
+export interface LoginResult {
+  mfaRequired: boolean
+  mfaToken?: string
+  username?: string
+}
+
 /** One login form for both roles: share accounts first, then the administrator. */
-export async function login(username: string, password: string) {
+export async function login(username: string, password: string): Promise<LoginResult> {
   try {
     const result = await meApi.login(username, password)
     session.role = 'share'
     session.username = result.username || username
     session.phase = 'ready'
-    return
+    return { mfaRequired: false, username: session.username }
   } catch (error) {
     if (!(error instanceof ApiError) || error.status !== 404) throw error
   }
   const result = await authApi.login(username, password)
+  if (result.mfa_required && result.mfa_token) {
+    return { mfaRequired: true, mfaToken: result.mfa_token, username: result.username || username }
+  }
   session.role = 'admin'
   session.username = result.username || username
   session.phase = 'ready'
+  return { mfaRequired: false, username: session.username }
+}
+
+export async function complete2FALogin(mfaToken: string, payload: { code?: string; recovery_code?: string }) {
+  const result = await authApi.login2FA(mfaToken, payload)
+  session.role = 'admin'
+  session.username = result.username || ''
+  session.phase = 'ready'
+  return result
 }
 
 export async function setup(username: string, password: string, token: string) {

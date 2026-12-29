@@ -42,7 +42,7 @@ func normalizeAssetCacheConfig(site *Site) error {
 		site.AssetCacheMaxBytes = defaultAssetCacheMax
 	}
 	if strings.TrimSpace(site.AssetCacheRules) == "" {
-		site.AssetCacheRules = "*/file/*\n*/emby/Items/*/Images/*"
+		site.AssetCacheRules = "*/file/*\n*/emby/Items/*/Images/*\n*/Items/*/Images/*\n*/img/i/*\n*/img/c/*"
 	}
 	if site.AssetCacheTTLSec < minAssetCacheTTLSec || site.AssetCacheTTLSec > maxAssetCacheTTLSec {
 		return fmt.Errorf("asset_cache_ttl_sec must be between %d and %d", minAssetCacheTTLSec, maxAssetCacheTTLSec)

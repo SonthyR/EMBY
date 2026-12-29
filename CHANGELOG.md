@@ -1,5 +1,21 @@
 # 更新记录
 
+## v1.13.7
+
+- **分享端 Emby 安全权限墙（防篡改总账号与危险管理接口）**：
+  - 对已认证分享账号请求实施最小权限拦截：严格阻断修改总账号密码/配置/头像、删除设备/媒体库/合集/播放列表、`/System/Shutdown`、`/System/Restart`、`/Library/Refresh`、`/Users/New`、`/Users/{uid}/Policy`、`/Plugins`、`/ScheduledTasks` 等危险 `POST / PUT / PATCH / DELETE` 请求，以及 `/Users`、`/System/Configuration`、`/System/Logs`、`/Auth/Keys`、`/Devices` 等管理类只读接口（同时拦截 `X-HTTP-Method-Override` / `_method` 方法重写与编码路径穿越），直接返回 `403` 且零回源。
+  - 正常观影与客户端握手接口（`PlaybackInfo`、`Capabilities`、`Sessions/Playing*`、`DELETE /Videos/ActiveEncodings` 以及云渡本地隔离的观影进度/收藏夹写入）完全不受影响。
+- **管理员 TOTP 两步验证（2FA）、安全审计日志与 Telegram 实时告警**：
+  - **零依赖 TOTP 双因素认证**：内置纯 Go ISO/IEC 18004 二维码 SVG 生成器与 RFC 6238 TOTP 验证（防重放 `last_used_step` + 8 个盐值哈希一次性恢复码 + 短时一次性绑定 IP 的 `mfa_token`），密钥使用 `MERIDIAN_SECRET_KEY` 加密落库并完整纳入凭据迁移与备份恢复；同时新增 CLI 应急命令 `meridian admin reset-2fa --db <path>`。
+  - **管理安全审计日志**：持久化记录最近 2000 条管理员登录（成功/失败 + IP + 归属地）、退出、改密、开关 2FA、重置恢复码、备份导出/恢复及站点/分享账号/边缘节点增删与 Telegram 配置变更，支持在「账户」页按分类筛选与翻页查看。
+  - **Telegram 实时安全告警**：新增登录成功、登录失败（同 IP 60 秒合并防刷、触发锁定立即告警）与敏感操作推送开关；使用一次性恢复码登录强制告警。
+- **海报墙秒开加速（适配非标图床 + 跨用户共享缓存 + SingleFlight 并发合并）**：
+  - **支持非标内容寻址海报路径**：磁盘资源缓存（`asset_cache`）与内存图片缓存（`legacy_image_cache`）均新增识别 `/img/i/<kind>/<id>`、`/img/c/<kind>/<id>` 及 `/emby/img/...` 等常见自定义图床路径（严格排除 `/img/u/*` 用户头像与目录穿越字符），已有站点无需改规则即可自动生效，新站点默认规则同步补齐。
+  - **跨用户共享 + SingleFlight 并发合并**：不可变海报路径及显式允许公共缓存（`Cache-Control: public / s-maxage`）的带 `tag` Emby 海报统一进入跨用户共享缓存槽；多人同时滑到同一张海报时自动合并为 **1 次回源请求**，大幅减少 TV / 手机端跨境拉图 `499` 与延迟。
+- **剧集 / 季封面恢复「个人未看集数 & 已看完角标」（零额外上游请求）**：
+  - 开启独立观影进度后，`userWatchIndex` 在内存中按 `series_key` / `TMDB` / `IMDB` / `剧名` 及季号自动聚合该用户的已看集数与最近播放时间，并在返回 `Series` / `Season` JSON 时结合 `RecursiveItemCount`（季封面支持 `ChildCount`，或由上游 `UnplayedItemCount + PlayedPercentage` 反推总集数）实时计算专属 `UnplayedItemCount`、`Played`、`PlayedPercentage` 与 `LastPlayedDate`。
+  - 彻底隔离总账号已看角标，且绝不误将 `Series` 的 `ChildCount`（季数）当成总集数。
+
 ## v1.13.6
 
 - **TV 端独立观影记录全接口隔离、进度即时刷新与首页片库横排短缓存**：

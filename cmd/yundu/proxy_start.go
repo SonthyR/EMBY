@@ -661,6 +661,11 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				return
 			}
 		}
+		if pm.shares != nil && shareLogin == nil && (shareUser != nil || shareSessionHash != "") {
+			if pm.shares.enforceEmbySecurityGuard(w, r, site, shareUser, requestLogEntry.ClientIP) {
+				return
+			}
+		}
 		if isReservedDynamicRoute(r.URL.Path) {
 			var rw http.ResponseWriter
 			if speedLimitBytes > 0 {
@@ -750,16 +755,39 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			cacheTarget = target
 		}
 		if cacheReq := pm.assetCache.request(site, r, assetCacheTargetURL(r, cacheTarget)); cacheReq != nil {
-			if hit, err := pm.assetCache.read(cacheReq, time.Now()); err == nil && hit != nil {
-				var cacheWriter http.ResponseWriter
+			makeCacheWriter := func() http.ResponseWriter {
+				var cw http.ResponseWriter
 				if speedLimitBytes > 0 {
-					cacheWriter = &rateLimitedWriter{ResponseWriter: w, bytesPerSec: speedLimitBytes, written: &inst.bytesOut, cumulative: &inst.cumulativeBytesOut, start: time.Now(), ctx: r.Context(), meter: trafficMeter, quota: inst.quota}
+					cw = &rateLimitedWriter{ResponseWriter: w, bytesPerSec: speedLimitBytes, written: &inst.bytesOut, cumulative: &inst.cumulativeBytesOut, start: time.Now(), ctx: r.Context(), meter: trafficMeter, quota: inst.quota}
 				} else {
-					cacheWriter = &meteredWriter{ResponseWriter: w, written: &inst.bytesOut, cumulative: &inst.cumulativeBytesOut, meter: trafficMeter, quota: inst.quota}
+					cw = &meteredWriter{ResponseWriter: w, written: &inst.bytesOut, cumulative: &inst.cumulativeBytesOut, meter: trafficMeter, quota: inst.quota}
 				}
-				cacheWriter = pm.shares.wrapWriter(cacheWriter, r, shareUser, site.ID, shareSessionHash)
-				serveAssetCacheHit(cacheWriter, r, hit)
+				return pm.shares.wrapWriter(cw, r, shareUser, site.ID, shareSessionHash)
+			}
+			if hit, err := pm.assetCache.read(cacheReq, time.Now()); err == nil && hit != nil {
+				serveAssetCacheHit(makeCacheWriter(), r, hit)
 				return
+			}
+			if r.Method == http.MethodGet {
+				flight, isLeader := pm.assetCache.beginFlight(cacheReq)
+				if !isLeader && flight != nil {
+					select {
+					case <-flight.done:
+						if flight.hit != nil {
+							serveAssetCacheHit(makeCacheWriter(), r, flight.hit)
+							return
+						}
+						if hit, err := pm.assetCache.read(cacheReq, time.Now()); err == nil && hit != nil {
+							serveAssetCacheHit(makeCacheWriter(), r, hit)
+							return
+						}
+					case <-r.Context().Done():
+						return
+					}
+				} else if isLeader && flight != nil {
+					cacheReq.flight = flight
+					defer pm.assetCache.finishFlight(cacheReq, nil)
+				}
 			}
 			r = r.WithContext(context.WithValue(r.Context(), assetCacheContextKey{}, cacheReq))
 		}

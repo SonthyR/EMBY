@@ -421,6 +421,8 @@ func (a *App) handleSites(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		a.reloadShareUsers()
+		_, actor, _ := a.authenticatedSession(r)
+		a.recordAdminAudit(r, actor, "site", "site_created", site.Name, fmt.Sprintf("ID=%d", site.ID), "success", "")
 		a.jsonResponse(w, http.StatusCreated, site)
 
 	default:
@@ -1190,6 +1192,8 @@ func (a *App) handleSiteByID(w http.ResponseWriter, r *http.Request) {
 		if err := a.pm.ClearSiteAssetCache(id); err != nil {
 			log.Printf("[%d] site asset cache cleanup failed: %v", id, err)
 		}
+		_, actor, _ := a.authenticatedSession(r)
+		a.recordAdminAudit(r, actor, "site", "site_deleted", fmt.Sprintf("site:%d", id), "站点已删除", "warning", "sensitive")
 		a.jsonOK(w, map[string]string{"status": "deleted"})
 
 	default:

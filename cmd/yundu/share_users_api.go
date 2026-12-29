@@ -689,6 +689,8 @@ func (a *App) handleShareUsers(w http.ResponseWriter, r *http.Request) {
 			a.jsonErr(w, http.StatusInternalServerError, "分享账号读取失败")
 			return
 		}
+		_, actor, _ := a.authenticatedSession(r)
+		a.recordAdminAudit(r, actor, "share", "share_user_created", item.Username, fmt.Sprintf("ID=%d", item.ID), "success", "")
 		a.jsonResponse(w, http.StatusCreated, a.shareUserView(item, true, a.shareTextOrigin(r)))
 	default:
 		a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -868,6 +870,8 @@ func (a *App) handleShareUserByID(w http.ResponseWriter, r *http.Request) {
 				_, _ = a.pm.edges.adaptive.clearScores(id, -1)
 			}
 			a.reloadShareUsers()
+			_, actor, _ := a.authenticatedSession(r)
+			a.recordAdminAudit(r, actor, "share", "share_user_deleted", item.Username, fmt.Sprintf("ID=%d", id), "warning", "sensitive")
 			a.jsonOK(w, map[string]bool{"deleted": true})
 		default:
 			a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
