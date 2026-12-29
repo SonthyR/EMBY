@@ -1140,6 +1140,8 @@ func (a *App) handleSiteByID(w http.ResponseWriter, r *http.Request) {
 			a.jsonErr(w, 500, err.Error())
 			return
 		}
+		_, actor, _ := a.authenticatedSession(r)
+		a.recordAdminAudit(r, actor, "site", "site_updated", site.Name, fmt.Sprintf("ID=%d", site.ID), "success", "")
 		a.jsonOK(w, site)
 
 	case action == "" && r.Method == "DELETE":

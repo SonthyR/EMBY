@@ -849,7 +849,7 @@ func (a *App) handleEdgeAutoHTTPS(w http.ResponseWriter, r *http.Request) {
 
 		rawToken := strings.TrimSpace(req.CFAPIToken)
 		if rawToken != "" {
-			if jwtSecretEphemeral {
+			if !storedCredentialSecretStable() {
 				a.jsonErr(w, http.StatusConflict, "当前 JWT_SECRET 不是持久密钥，无法安全保存 Cloudflare API Token")
 				return
 			}

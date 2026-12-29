@@ -243,6 +243,10 @@ const SCHEMA_STATEMENTS: string[] = [
     first_failure_ms INTEGER NOT NULL DEFAULT 0,
     blocked_until_ms INTEGER NOT NULL DEFAULT 0
   )`,
+  `CREATE TABLE IF NOT EXISTS edge_revoked_sessions (
+    token_hash TEXT PRIMARY KEY,
+    revoked_at_ms INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS share_favorites (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     share_user_id INTEGER NOT NULL,

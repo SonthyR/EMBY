@@ -225,5 +225,11 @@ export default {
   async scheduled(_event: unknown, env: Env, ctx: ExecutionContextLike): Promise<void> {
     await ensureSchema(env.DB)
     ctx.waitUntil(runScheduledKeepAlive(env))
+    ctx.waitUntil(
+      env.DB.batch([
+        env.DB.prepare('DELETE FROM edge_revoked_sessions WHERE revoked_at_ms<?').bind(Date.now() - 6 * 3600 * 1000),
+        env.DB.prepare('DELETE FROM edge_traffic_batches WHERE created_at<?').bind(Math.floor(Date.now() / 1000) - 7 * 86400),
+      ]).catch(() => {}),
+    )
   },
 }

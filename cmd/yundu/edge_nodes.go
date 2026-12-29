@@ -3541,7 +3541,7 @@ func (a *App) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		var nodeBytesDelta, nodeInDelta, nodeOutDelta int64
 		sessionBytesOut := make(map[string]int64)
 		for _, report := range req.TrafficReports {
-			if report.BytesIn < 0 || report.BytesOut < 0 {
+			if report.BytesIn < 0 || report.BytesOut < 0 || report.Requests < 0 {
 				continue
 			}
 			billed := trafficBillableBytes(billingMode, report.BytesIn, report.BytesOut)

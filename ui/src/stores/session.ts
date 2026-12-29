@@ -7,9 +7,10 @@ type Role = 'admin' | 'share'
 export const session = reactive({
   phase: 'checking' as Phase,
   role: 'admin' as Role,
+  mode: 'single_admin' as string,
   username: '',
   ephemeralSecret: false,
-  appVersion: 'v1.13.7',
+  appVersion: 'v1.13.8',
 })
 
 export async function checkSession() {
@@ -17,6 +18,7 @@ export async function checkSession() {
   try {
     const status = await authApi.check()
     session.ephemeralSecret = !!status.jwt_secret_ephemeral
+    if (status.mode) session.mode = status.mode
     if (status.app_version) session.appVersion = status.app_version
     if (status.needs_setup) {
       session.phase = 'setup'

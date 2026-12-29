@@ -129,6 +129,93 @@ function matchesClientFilter(req: Request, cfg: { mode?: string; rules?: string[
   return mode === 'whitelist' ? matched : !matched
 }
 
+export function isShareEmbyRequestAllowed(method: string, rawPath: string, headers: Headers, searchParams: URLSearchParams): boolean {
+  for (const h of ['X-HTTP-Method-Override', 'X-Method-Override', 'X-HTTP-Method']) {
+    if ((headers.get(h) || '').trim() !== '') return false
+  }
+  for (const [k, v] of searchParams.entries()) {
+    const lk = k.trim().toLowerCase()
+    if ((lk === '_method' || lk === 'x-http-method-override') && v.trim() !== '') return false
+  }
+  const lowerRaw = rawPath.toLowerCase()
+  if (lowerRaw.includes('%2f') || lowerRaw.includes('%5c') || lowerRaw.includes('%2e') || rawPath.includes('\\') || rawPath.includes('..') || rawPath.includes('\0')) {
+    return false
+  }
+  const segs: string[] = []
+  for (const part of rawPath.split('/')) {
+    if (!part || part === '.') continue
+    if (part === '..') return false
+    segs.push(part.toLowerCase())
+  }
+  let prefixCount = 0
+  while (segs.length > 0 && (segs[0] === 'emby' || segs[0] === 'jellyfin')) {
+    prefixCount++
+    if (prefixCount > 1) return false
+    segs.shift()
+  }
+  const norm = '/' + segs.join('/')
+  const upperMethod = method.toUpperCase()
+  if (upperMethod === 'GET' || upperMethod === 'HEAD' || upperMethod === 'OPTIONS') {
+    if (norm === '/users' || norm === '/users/query' || norm === '/sessions') return false
+    const adminPrefixes = [
+      '/system/configuration',
+      '/system/logs',
+      '/system/activitylog',
+      '/system/endpoint',
+      '/system/storage',
+      '/library/virtualfolders',
+      '/library/physicalpaths',
+      '/library/mediafolders',
+      '/auth/keys',
+      '/auth/providers',
+      '/apikeys',
+      '/environment',
+      '/scheduledtasks',
+      '/plugins',
+      '/devices',
+      '/backup',
+      '/packages',
+      '/connect',
+      '/dlna',
+      '/encoding',
+      '/transcoding',
+    ]
+    for (const prefix of adminPrefixes) {
+      if (norm === prefix || norm.startsWith(prefix + '/')) return false
+    }
+    return true
+  }
+  if (upperMethod === 'POST') {
+    const allowedPost = new Set([
+      '/sessions/capabilities',
+      '/sessions/capabilities/full',
+      '/sessions/playing',
+      '/sessions/playing/progress',
+      '/sessions/playing/stopped',
+      '/sessions/playing/ping',
+      '/videos/activeencodings/ping',
+      '/hls/ping',
+      '/livestreams/open',
+      '/livestreams/close',
+    ])
+    if (allowedPost.has(norm)) return true
+    if (segs.length === 3 && segs[0] === 'items' && segs[2] === 'playbackinfo') return true
+    if (segs.length === 5 && segs[0] === 'users' && segs[2] === 'items' && segs[4] === 'playbackinfo') return true
+    return false
+  }
+  if (upperMethod === 'DELETE') {
+    return norm === '/videos/activeencodings'
+  }
+  return false
+}
+
+function isPublicShareReadPath(method: string, rawPath: string): boolean {
+  const m = method.toUpperCase()
+  if (m !== 'GET' && m !== 'HEAD') return false
+  const lower = rawPath.toLowerCase().replace(/^\/(?:emby|jellyfin)(?=\/|$)/, '').replace(/\/+$/, '') || '/'
+  return lower === '/system/info/public' || lower === '/users/public' || lower.startsWith('/branding/') || lower === '/system/ping'
+}
+
 export async function tryHandleEmbyProxy(
   req: WorkerRequest,
   env: Env,
@@ -138,7 +225,8 @@ export async function tryHandleEmbyProxy(
   const pathname = url.pathname
 
   // 1. Match personal share route (/alice/...) or direct site path (/emby/...)
-  const seg = '/' + pathname.split('/').filter(Boolean)[0]
+  const firstSeg = pathname.split('/').filter(Boolean)[0]
+  const seg = firstSeg ? '/' + firstSeg : ''
   if (!seg || seg === '/api' || seg === '/dm' || seg === '/assets' || seg === '/app') return null
 
   let site: SiteRow | null = null
@@ -187,7 +275,7 @@ export async function tryHandleEmbyProxy(
       .first<SiteRow>()
     if (!matchedSite) return null
     site = matchedSite
-    if (site.path_prefix && pathname.startsWith(site.path_prefix)) {
+    if (site.path_prefix && (pathname === site.path_prefix || pathname.startsWith(site.path_prefix + '/'))) {
       strippedPath = pathname.slice(site.path_prefix.length) || '/'
     }
   }
@@ -237,6 +325,16 @@ export async function tryHandleEmbyProxy(
   let lockedNodeId = site.edge_pinned_node_id
   let upstreamToken = clientToken
   const isLoginRequest = req.method === 'POST' && strippedPath.toLowerCase().endsWith('/users/authenticatebyname')
+
+  if (shareUser && !isLoginRequest) {
+    if (!clientTokenHash) {
+      if (!isPublicShareReadPath(req.method, strippedPath)) {
+        return jsonErr(401, '请先登录分享账号')
+      }
+    } else if (!isShareEmbyRequestAllowed(req.method, strippedPath, req.headers, url.searchParams)) {
+      return jsonErr(403, '分享账号禁止执行该修改或管理操作')
+    }
+  }
 
   if (shareUser && clientTokenHash && !isLoginRequest) {
     // Bind session strictly to the active site_id so switching sites can NEVER leak
@@ -427,6 +525,9 @@ export async function tryHandleEmbyProxy(
   })
   forwardHeaders.set(EDGE_EGRESS_TICKET_HEADER, egressTicket)
 
+  if (overrideBody !== undefined) {
+    forwardHeaders.delete('content-length')
+  }
   const egressResp = await fetch(`${edge.publicURL.replace(/\/+$/, '')}${EDGE_EGRESS_PATH}`, {
     method: req.method,
     headers: forwardHeaders,
@@ -482,6 +583,8 @@ export async function tryHandleEmbyProxy(
     }
     const respHeaders = new Headers(egressResp.headers)
     respHeaders.delete(EDGE_EGRESS_MARKER_HEADER)
+    respHeaders.delete('Set-Cookie')
+    respHeaders.delete('Set-Cookie2')
     respHeaders.delete('Content-Encoding')
     respHeaders.delete('Content-Length')
     const loginRewritten = rewriteBrandingJsonText(rawText, strippedPath, branding, true)
@@ -490,7 +593,13 @@ export async function tryHandleEmbyProxy(
 
   const respHeaders = new Headers(egressResp.headers)
   respHeaders.delete(EDGE_EGRESS_MARKER_HEADER)
-  if (wantBrandingMetadata && egressResp.status === 200 && (respHeaders.get('Content-Type') || '').toLowerCase().includes('json')) {
+  respHeaders.delete('Set-Cookie')
+  respHeaders.delete('Set-Cookie2')
+  const respCT = (respHeaders.get('Content-Type') || '').toLowerCase()
+  if (respCT.includes('text/html') || respCT.includes('svg+xml')) {
+    respHeaders.set('Content-Security-Policy', "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'")
+  }
+  if (wantBrandingMetadata && egressResp.status === 200 && respCT.includes('json')) {
     const rawText = await egressResp.text()
     const rewritten = rewriteBrandingJsonText(rawText, strippedPath, branding, isShareScoped)
     if (rewritten.changed) {

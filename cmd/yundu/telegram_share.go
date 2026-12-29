@@ -190,8 +190,8 @@ func (b *telegramBot) acceptShareCreateInput(ctx context.Context, chatID int64, 
 			}
 			pass = gen
 		}
-		if len(pass) < 4 || len(pass) > 128 {
-			return fmt.Errorf("密码长度应为 4–128 位")
+		if len([]rune(pass)) < 4 || len(pass) > 72 {
+			return fmt.Errorf("密码长度应为 4–72 字节")
 		}
 		s.Draft["password"] = pass
 		return b.prompt(ctx, chatID, s, "share_days",

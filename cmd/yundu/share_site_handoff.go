@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -225,16 +226,12 @@ func (rt *shareUserRuntime) sessionUIDPair(tokenHash string) (clientUID, upstrea
 }
 
 func isEmbySystemInfoPath(pathValue string) bool {
-	p := strings.ToLower(strings.TrimRight(pathValue, "/"))
-	p = strings.TrimPrefix(p, "/emby")
-	p = strings.TrimPrefix(p, "/jellyfin")
+	p := normalizeEmbyRelativePath(pathValue)
 	return p == "/system/info" || p == "/system/info/public"
 }
 
 func isEmbyUserIdentityPath(pathValue string) bool {
-	p := strings.ToLower(strings.TrimRight(pathValue, "/"))
-	p = strings.TrimPrefix(p, "/emby")
-	p = strings.TrimPrefix(p, "/jellyfin")
+	p := normalizeEmbyRelativePath(pathValue)
 	if p == "/users/me" || p == "/sessions" {
 		return true
 	}
@@ -636,9 +633,18 @@ func (rt *shareUserRuntime) commitPersonalRouteSiteHandoff(ctx context.Context, 
 
 	now := time.Now()
 	rt.mu.Lock()
+	if prev, hadPrev := rt.sessions[tokenHash]; hadPrev && prev.hasDivergedUpstreamToken() {
+		delete(rt.upstreamTokens, shareTokenHash(prev.upstreamToken))
+	}
 	next.lastHandoffAt = now
 	next.lastSiteSwitchAt = now
 	rt.sessions[tokenHash] = next
+	if next.hasDivergedUpstreamToken() {
+		if rt.upstreamTokens == nil {
+			rt.upstreamTokens = make(map[string]string)
+		}
+		rt.upstreamTokens[shareTokenHash(next.upstreamToken)] = tokenHash
+	}
 		if act := rt.activity[tokenHash]; act != nil {
 			act.draining = false
 			act.drainingSince = time.Time{}
@@ -840,10 +846,27 @@ func (rt *shareUserRuntime) isRecentSiteSwitchSession(tokenHash string, now time
 }
 
 func normalizeEmbyRelativePath(pathValue string) string {
-	p := strings.ToLower(strings.TrimRight(pathValue, "/"))
-	p = strings.TrimPrefix(p, "/emby")
-	p = strings.TrimPrefix(p, "/jellyfin")
-	return p
+	p := strings.ReplaceAll(pathValue, "\\", "/")
+	p = path.Clean("/" + p)
+	p = strings.ToLower(p)
+	if p != "/" {
+		p = strings.TrimRight(p, "/")
+	}
+	for {
+		switch {
+		case p == "/emby" || p == "/jellyfin":
+			return "/"
+		case strings.HasPrefix(p, "/emby/"):
+			p = strings.TrimPrefix(p, "/emby")
+		case strings.HasPrefix(p, "/jellyfin/"):
+			p = strings.TrimPrefix(p, "/jellyfin")
+		default:
+			return p
+		}
+		if p != "/" {
+			p = strings.TrimRight(p, "/")
+		}
+	}
 }
 
 func hasStaleEmbyIDQueryParam(rawQuery string) bool {

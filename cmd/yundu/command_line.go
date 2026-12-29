@@ -144,7 +144,7 @@ func runHealthcheckCommand() error {
 
 func runAdminCommand(args []string, input io.Reader, output io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: meridian admin <reset-password|reset-2fa> --db <path> [--password-stdin]")
+		return errors.New("usage: meridian admin reset-password --db <path> --password-stdin | meridian admin reset-2fa --db <path>")
 	}
 	if args[0] == "reset-2fa" {
 		var dbPath string
@@ -175,7 +175,7 @@ func runAdminCommand(args []string, input io.Reader, output io.Writer) error {
 		return err
 	}
 	if args[0] != "reset-password" {
-		return errors.New("usage: meridian admin <reset-password|reset-2fa> --db <path> [--password-stdin]")
+		return errors.New("usage: meridian admin reset-password --db <path> --password-stdin | meridian admin reset-2fa --db <path>")
 	}
 	var dbPath string
 	passwordStdin := false

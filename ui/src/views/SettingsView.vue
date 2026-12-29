@@ -286,7 +286,7 @@ async function doRestore() {
     </div>
 
     <Transition name="bar">
-      <div v-if="dirty" class="savebar">
+      <div v-if="dirty && (section === 'general' || section === 'logs')" class="savebar">
         <span>有未保存的更改</span>
         <UiButton size="sm" variant="ghost" @click="reset">放弃</UiButton>
         <UiButton size="sm" variant="primary" :loading="saving" @click="save">保存</UiButton>

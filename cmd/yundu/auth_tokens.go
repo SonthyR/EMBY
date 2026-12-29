@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -19,10 +20,16 @@ var jwtSecretEphemeral bool
 var meridianSecretKey []byte
 var meridianSecretKeyConfigured bool
 var sessionGeneration atomic.Uint64
+var (
+	revokedAdminTokensMu sync.Mutex
+	revokedAdminTokens   = make(map[[32]byte]time.Time)
+)
 
 const (
-	sessionCookieName = "meridian_session"
-	sessionDuration   = 72 * time.Hour
+	sessionCookieName      = "meridian_session"
+	sessionDuration        = 72 * time.Hour
+	adminSessionPurpose    = "admin_session"
+	revokedAdminTokensCap  = 4096
 )
 
 func init() {
@@ -55,18 +62,66 @@ func resolveJWTSecret(value string) ([]byte, bool, error) {
 	return secret, true, nil
 }
 
+func revokeAdminToken(token string) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	now := time.Now()
+	hash := sha256.Sum256([]byte(token))
+	revokedAdminTokensMu.Lock()
+	defer revokedAdminTokensMu.Unlock()
+	for k, exp := range revokedAdminTokens {
+		if now.After(exp) {
+			delete(revokedAdminTokens, k)
+		}
+	}
+	if len(revokedAdminTokens) >= revokedAdminTokensCap {
+		var oldestKey [32]byte
+		var oldestExp time.Time
+		for k, exp := range revokedAdminTokens {
+			if oldestExp.IsZero() || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+			}
+		}
+		if !oldestExp.IsZero() {
+			delete(revokedAdminTokens, oldestKey)
+		}
+	}
+	revokedAdminTokens[hash] = now.Add(sessionDuration)
+}
+
+func isAdminTokenRevoked(token string) bool {
+	hash := sha256.Sum256([]byte(token))
+	now := time.Now()
+	revokedAdminTokensMu.Lock()
+	defer revokedAdminTokensMu.Unlock()
+	exp, ok := revokedAdminTokens[hash]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(revokedAdminTokens, hash)
+		return false
+	}
+	return true
+}
+
 func generateToken(userID int64, username string) (string, error) {
 	header := jwtHeaderEncoded
 	payload, err := json.Marshal(struct {
-		Sub  int64  `json:"sub"`
-		Name string `json:"name"`
-		Exp  int64  `json:"exp"`
-		Ver  uint64 `json:"ver"`
+		Sub     int64  `json:"sub"`
+		Name    string `json:"name"`
+		Purpose string `json:"purpose"`
+		Exp     int64  `json:"exp"`
+		Ver     uint64 `json:"ver"`
 	}{
-		Sub:  userID,
-		Name: username,
-		Exp:  time.Now().Add(72 * time.Hour).Unix(),
-		Ver:  sessionGeneration.Load(),
+		Sub:     userID,
+		Name:    username,
+		Purpose: adminSessionPurpose,
+		Exp:     time.Now().Add(sessionDuration).Unix(),
+		Ver:     sessionGeneration.Load(),
 	})
 	if err != nil {
 		return "", err
@@ -88,18 +143,25 @@ func validateToken(token string) (int64, string, error) {
 	if !hmac.Equal([]byte(parts[2]), []byte(expectedSig)) {
 		return 0, "", fmt.Errorf("invalid signature")
 	}
+	if isAdminTokenRevoked(token) {
+		return 0, "", fmt.Errorf("session revoked")
+	}
 	payload, err := base64urlDecode(parts[1])
 	if err != nil {
 		return 0, "", err
 	}
 	var claims struct {
-		Sub  int64  `json:"sub"`
-		Name string `json:"name"`
-		Exp  int64  `json:"exp"`
-		Ver  uint64 `json:"ver"`
+		Sub     int64  `json:"sub"`
+		Name    string `json:"name"`
+		Purpose string `json:"purpose"`
+		Exp     int64  `json:"exp"`
+		Ver     uint64 `json:"ver"`
 	}
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return 0, "", err
+	}
+	if claims.Purpose != "" && claims.Purpose != adminSessionPurpose {
+		return 0, "", fmt.Errorf("invalid token purpose")
 	}
 	if time.Now().Unix() > claims.Exp {
 		return 0, "", fmt.Errorf("token expired")

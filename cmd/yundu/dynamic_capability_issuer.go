@@ -194,7 +194,16 @@ func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracke
 	if previous != nil && (strings.EqualFold(previous.Scheme, "http") || strings.EqualFold(previous.Scheme, "https")) {
 		previousScheme = strings.ToLower(previous.Scheme)
 	}
+	edgeCtx := edgeRequestContextFrom(ctx)
+	var shareUserID int64
+	if edgeCtx.shareUser != nil {
+		shareUserID = edgeCtx.shareUser.id
+	}
+	shareTokenHash := edgeCtx.shareTokenHash
 	cacheKey := dynamicCapabilityCacheKeyWithRequiredHeaders(source, kind, depth, previousScheme, claimTarget, template, templateFixed, requiredHeaders)
+	if shareUserID > 0 || shareTokenHash != "" {
+		cacheKey += "\x00su=" + strconv.FormatInt(shareUserID, 10) + "\x00st=" + shareTokenHash
+	}
 	if token, exists := i.state.reuseCapability(cacheKey, time.Now()); exists {
 		reservation.rollback()
 		i.observe(source, dynamicObservationDecisionAllowed, dynamicObservationReasonCandidateAllowed, authority)
@@ -213,6 +222,8 @@ func (i *dynamicCapabilityIssuer) mintValidatedResourceWithRequiredHeadersTracke
 		Template:        append([]string(nil), template...),
 		TemplateFixed:   append([]string(nil), templateFixed...),
 		RequiredHeaders: append([]dynamicCapabilityHeaderClaim(nil), requiredHeaders...),
+		ShareUserID:     shareUserID,
+		ShareTokenHash:  shareTokenHash,
 	}
 	if previousScheme != "" {
 		claims.PreviousScheme = previousScheme

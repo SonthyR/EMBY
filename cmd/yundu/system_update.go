@@ -164,6 +164,8 @@ func (a *App) handleSystemUpdate(w http.ResponseWriter, r *http.Request) {
 			a.jsonErr(w, 409, err.Error())
 			return
 		}
+		_, actor, _ := a.authenticatedSession(r)
+		a.recordAdminAudit(r, actor, "system", "system_update_started", request.Version, "启动 Docker 在线更新", "warning", "sensitive")
 		a.jsonOK(w, job)
 		return
 	}
@@ -173,6 +175,8 @@ func (a *App) handleSystemUpdate(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, 409, err.Error())
 		return
 	}
+	_, actor, _ := a.authenticatedSession(r)
+	a.recordAdminAudit(r, actor, "system", "system_update_started", request.Version, "启动主控在线更新", "warning", "sensitive")
 	a.jsonOK(w, job)
 }
 func (a *App) handleSystemUpdateCheck(w http.ResponseWriter, r *http.Request) {

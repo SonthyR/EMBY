@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { X } from '@lucide/vue'
+import { isTopModal, popModal, pushModal } from '@/stores/modalStack'
 
 const props = withDefaults(
   defineProps<{ open: boolean; title?: string; width?: number; dismissible?: boolean; sheet?: boolean }>(),
@@ -8,13 +9,14 @@ const props = withDefaults(
 )
 const emit = defineEmits<{ close: [] }>()
 const panel = ref<HTMLElement | null>(null)
+const modalId = Symbol('UiDialog')
 let previousFocus: Element | null = null
 
 function close() {
   emit('close')
 }
 function onKey(event: KeyboardEvent) {
-  if (!props.open) return
+  if (!props.open || !isTopModal(modalId)) return
   if (event.key === 'Escape' && props.dismissible) {
     event.stopPropagation()
     close()
@@ -38,17 +40,17 @@ function onKey(event: KeyboardEvent) {
 
 watch(
   () => props.open,
-  async open => {
+  async (open, wasOpen) => {
     if (open) {
       previousFocus = document.activeElement
+      pushModal(modalId)
       document.addEventListener('keydown', onKey)
-      document.body.style.overflow = 'hidden'
       await nextTick()
       const autofocus = panel.value?.querySelector<HTMLElement>('[autofocus]')
       ;(autofocus || panel.value)?.focus({ preventScroll: true })
-    } else {
+    } else if (wasOpen) {
       document.removeEventListener('keydown', onKey)
-      document.body.style.overflow = ''
+      popModal(modalId)
       if (previousFocus instanceof HTMLElement) previousFocus.focus({ preventScroll: true })
     }
   },
@@ -56,7 +58,7 @@ watch(
 )
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', onKey)
-  document.body.style.overflow = ''
+  if (props.open) popModal(modalId)
 })
 </script>
 

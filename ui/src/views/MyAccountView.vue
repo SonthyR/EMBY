@@ -600,7 +600,7 @@ async function submitRedeem() {
 async function changePassword() {
   pw.error = ''
   if (!pw.current) return (pw.error = '请输入当前密码')
-  if ([...pw.next].length < 4) return (pw.error = '新密码至少 4 个字符')
+  if ([...pw.next].length < 4 || new TextEncoder().encode(pw.next).length > 72) return (pw.error = '新密码需要 4–72 个字节')
   pw.busy = true
   try {
     await meApi.password(pw.current, pw.next)

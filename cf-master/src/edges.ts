@@ -277,6 +277,10 @@ export async function handleEdgeNodeByID(req: WorkerRequest, env: Env, id: numbe
     if (req.method === 'DELETE') {
       await env.DB.batch([
         env.DB.prepare('DELETE FROM isp_route_rules WHERE node_id=?').bind(id),
+        env.DB.prepare('UPDATE sites SET edge_pinned_node_id=0 WHERE edge_pinned_node_id=?').bind(id),
+        env.DB.prepare('UPDATE danmaku_sources SET egress_node_id=0 WHERE egress_node_id=?').bind(id),
+        env.DB.prepare('DELETE FROM user_node_quality WHERE node_id=?').bind(id),
+        env.DB.prepare('DELETE FROM edge_traffic_batches WHERE node_id=?').bind(id),
         env.DB.prepare('DELETE FROM edge_nodes WHERE id=?').bind(id),
       ])
       return jsonOK({ deleted: true })
@@ -464,13 +468,18 @@ export async function handleAgentHeartbeat(req: WorkerRequest, env: Env): Promis
   }>()
   const speedMap: Record<number, number> = {}
   for (const r of limits.results) speedMap[r.id] = r.speed_limit
+  const revokeCutoffMs = Date.now() - 6 * 3600 * 1000
+  const revokedRows = await env.DB.prepare('SELECT token_hash FROM edge_revoked_sessions WHERE revoked_at_ms>=?')
+    .bind(revokeCutoffMs)
+    .all<{ token_hash: string }>()
+    .catch(() => ({ results: [] as { token_hash: string }[] }))
 
   return jsonOK(
     {
       ok: true,
       node_enabled: node.enabled === 1,
       blocked_users: blocked.results.map(r => r.id),
-      revoked_hashes: [],
+      revoked_hashes: revokedRows.results.map(r => r.token_hash),
       user_speed_limits: speedMap,
       traffic_batch_ack_supported: true,
       ack_traffic_batch_id: ackBatchId,

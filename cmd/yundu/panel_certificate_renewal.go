@@ -70,7 +70,7 @@ func renewPanelCertificateIfDue(ctx context.Context, db *DB, manager *panelCerti
 	if settings.ACMEStaging {
 		return errors.New("旧配置使用 ACME 测试环境；请在面板申请正式证书后启用自动续签")
 	}
-	if jwtSecretEphemeral || strings.TrimSpace(settings.ACMEEmail) == "" || strings.TrimSpace(settings.ACMETokenCiphertext) == "" {
+	if !storedCredentialSecretStable() || strings.TrimSpace(settings.ACMEEmail) == "" || strings.TrimSpace(settings.ACMETokenCiphertext) == "" {
 		return errors.New("自动续签缺少有效邮箱、DNS Token 或持久密钥")
 	}
 	pair, loadErr := manager.maintenanceCertificate()

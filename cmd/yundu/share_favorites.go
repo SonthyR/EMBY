@@ -1112,6 +1112,11 @@ func (rt *shareUserRuntime) handleIsolatedFavoriteWrite(w http.ResponseWriter, r
 
 	siteID := inst.Site.ID
 	isolated := rt.isWatchHistoryIsolated(user.id)
+	if !isolated {
+		if allowed, _ := isShareEmbyRequestAllowed(r); !allowed {
+			return false
+		}
+	}
 	rt.mu.RLock()
 	sessEntry := rt.sessions[tokenHash]
 	rt.mu.RUnlock()

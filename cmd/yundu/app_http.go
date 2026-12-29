@@ -201,6 +201,27 @@ func stateChangingMethod(method string) bool {
 	}
 }
 
+func (a *App) corsFor(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			if !originMatchesRequestFor(origin, r, a.trustedProxies) {
+				http.Error(w, "cross-origin request denied", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next(w, r)
+	}
+}
+
 func cors(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
@@ -499,6 +520,7 @@ func (a *App) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.setupToken = ""
+	a.recordAdminAudit(r, req.Username, "security", "admin_setup", req.Username, "初始化创建管理员账号", "success", "sensitive")
 	w.Header().Set("Cache-Control", "no-store")
 	a.setSessionCookie(w, r, token)
 	a.jsonOK(w, map[string]interface{}{"username": req.Username})
@@ -571,6 +593,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 				a.jsonErr(w, http.StatusInternalServerError, "authentication unavailable")
 				return
 			}
+			a.recordAdminAudit(r, username, "auth", "admin_login_mfa_challenge", username, "密码验证通过，等待二次验证", "success", "")
 			w.Header().Set("Cache-Control", "no-store")
 			a.jsonOK(w, map[string]interface{}{
 				"mfa_required": true,
@@ -588,7 +611,11 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 				a.authRateLimitErr(w, "too many login attempts; try again later", retryAfter)
 				return
 			}
-			a.jsonErr(w, http.StatusUnauthorized, verifyErr.Error())
+			if errors.Is(verifyErr, errTOTPInvalidCode) || errors.Is(verifyErr, errTOTPRecoveryNeeded) {
+				a.jsonErr(w, http.StatusUnauthorized, verifyErr.Error())
+				return
+			}
+			a.jsonErr(w, http.StatusInternalServerError, "two-factor verification unavailable")
 			return
 		}
 	}
@@ -620,6 +647,11 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, actor, err := a.authenticatedSession(r); err == nil {
 		a.recordAdminAudit(r, actor, "auth", "admin_logout", actor, "管理员退出登录", "success", "")
+	}
+	for _, cookie := range r.Cookies() {
+		if cookie.Name == sessionCookieName && cookie.Value != "" {
+			revokeAdminToken(cookie.Value)
+		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	a.clearSessionCookie(w, r)
@@ -676,6 +708,12 @@ func (a *App) handleAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		a.jsonOK(w, account)
 	case http.MethodPut:
+		credKey := "cred|" + requestClientKey(r, a.trustedProxies)
+		now := time.Now()
+		if allowed, retryAfter := a.limiter().allow(credKey, now); !allowed {
+			a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+			return
+		}
 		var req struct {
 			Username        string `json:"username"`
 			CurrentPassword string `json:"current_password"` // #nosec G117 -- request-only credential DTO; the value is never serialized or stored in plaintext.
@@ -689,6 +727,12 @@ func (a *App) handleAccount(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			switch {
 			case errors.Is(err, errInvalidCredentials):
+				blocked, retryAfter := a.limiter().recordFailure(credKey, now)
+				a.recordAdminAudit(r, req.Username, "security", "admin_account_update_failed", req.Username, "当前密码校验失败", "failed", loginFailedNotifyLevel(blocked))
+				if blocked {
+					a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+					return
+				}
 				a.jsonErr(w, http.StatusForbidden, "current password is incorrect")
 			case errors.Is(err, errInvalidAdminUsername), errors.Is(err, errInvalidAdminPassword), errors.Is(err, errNoAccountChanges), errors.Is(err, errAdminUsernameConflictsShare):
 				a.jsonErr(w, http.StatusBadRequest, err.Error())
@@ -697,6 +741,7 @@ func (a *App) handleAccount(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		a.limiter().reset(credKey)
 		token, err := generateToken(userID, account.Username)
 		if err != nil {
 			a.jsonErr(w, http.StatusInternalServerError, "unable to refresh session")

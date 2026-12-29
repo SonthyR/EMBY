@@ -28,13 +28,26 @@ func normalizeShareEmbyGuardPath(r *http.Request) (string, bool) {
 	if cleaned != "/" {
 		cleaned = strings.TrimRight(cleaned, "/")
 	}
-	for i := 0; i < 4; i++ {
+	prefixCount := 0
+	for {
 		switch {
 		case cleaned == "/emby" || cleaned == "/jellyfin":
+			prefixCount++
+			if prefixCount > 1 {
+				return "", true
+			}
 			return "/", false
 		case strings.HasPrefix(cleaned, "/emby/"):
+			prefixCount++
+			if prefixCount > 1 {
+				return "", true
+			}
 			cleaned = strings.TrimPrefix(cleaned, "/emby")
 		case strings.HasPrefix(cleaned, "/jellyfin/"):
+			prefixCount++
+			if prefixCount > 1 {
+				return "", true
+			}
 			cleaned = strings.TrimPrefix(cleaned, "/jellyfin")
 		default:
 			return cleaned, false
@@ -43,7 +56,6 @@ func normalizeShareEmbyGuardPath(r *http.Request) (string, bool) {
 			cleaned = strings.TrimRight(cleaned, "/")
 		}
 	}
-	return cleaned, false
 }
 
 // hasMethodOverrideAttempt detects headers or query parameters that could ask
@@ -73,7 +85,7 @@ func hasMethodOverrideAttempt(r *http.Request) bool {
 }
 
 func isAdminOnlyEmbyReadPath(norm string) bool {
-	if norm == "/users" {
+	if norm == "/users" || norm == "/users/query" || norm == "/sessions" {
 		return true
 	}
 	adminPrefixes := []string{
@@ -81,7 +93,12 @@ func isAdminOnlyEmbyReadPath(norm string) bool {
 		"/system/logs",
 		"/system/activitylog",
 		"/system/endpoint",
+		"/system/storage",
+		"/library/virtualfolders",
+		"/library/physicalpaths",
+		"/library/mediafolders",
 		"/auth/keys",
+		"/auth/providers",
 		"/apikeys",
 		"/environment",
 		"/scheduledtasks",
@@ -89,6 +106,10 @@ func isAdminOnlyEmbyReadPath(norm string) bool {
 		"/devices",
 		"/backup",
 		"/packages",
+		"/connect",
+		"/dlna",
+		"/encoding",
+		"/transcoding",
 	}
 	for _, prefix := range adminPrefixes {
 		if norm == prefix || strings.HasPrefix(norm, prefix+"/") {
@@ -133,6 +154,28 @@ func isAllowedShareEmbyPostPath(norm string) bool {
 // share-user proxy requests so a shared account cannot mutate or destroy the
 // upstream Emby account or server.
 func isShareEmbyRequestAllowed(r *http.Request) (bool, string) {
+	return isShareEmbyRequestAllowedForDevice(r, "")
+}
+
+func requestEmbyDeviceID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if r.URL != nil {
+		for k, vals := range r.URL.Query() {
+			if strings.EqualFold(strings.TrimSpace(k), "deviceid") {
+				for _, v := range vals {
+					if s := strings.TrimSpace(v); s != "" {
+						return s
+					}
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(embyRequestAuthorizationAttribute(r, "DeviceId"))
+}
+
+func isShareEmbyRequestAllowedForDevice(r *http.Request, sessionDeviceID string) (bool, string) {
 	if r == nil {
 		return false, "suspicious_path"
 	}
@@ -156,6 +199,12 @@ func isShareEmbyRequestAllowed(r *http.Request) (bool, string) {
 		return false, "blocked_write"
 	case http.MethodDelete:
 		if norm == "/videos/activeencodings" {
+			if sessionDeviceID != "" {
+				reqDev := requestEmbyDeviceID(r)
+				if reqDev == "" || !strings.EqualFold(reqDev, sessionDeviceID) {
+					return false, "cross_device_delete"
+				}
+			}
 			return true, ""
 		}
 		return false, "blocked_delete"
@@ -164,8 +213,14 @@ func isShareEmbyRequestAllowed(r *http.Request) (bool, string) {
 	}
 }
 
-func (rt *shareUserRuntime) enforceEmbySecurityGuard(w http.ResponseWriter, r *http.Request, site Site, shareUser *shareUserState, clientIP string) bool {
-	if allowed, reason := isShareEmbyRequestAllowed(r); allowed {
+func (rt *shareUserRuntime) enforceEmbySecurityGuard(w http.ResponseWriter, r *http.Request, site Site, shareUser *shareUserState, sessionHash, clientIP string) bool {
+	sessionDeviceID := ""
+	if rt != nil && sessionHash != "" {
+		rt.mu.RLock()
+		sessionDeviceID = rt.sessions[sessionHash].deviceID
+		rt.mu.RUnlock()
+	}
+	if allowed, reason := isShareEmbyRequestAllowedForDevice(r, sessionDeviceID); allowed {
 		return false
 	} else {
 		username := ""

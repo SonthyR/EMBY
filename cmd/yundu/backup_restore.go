@@ -402,7 +402,7 @@ func parseBackupArchive(plain []byte) (backupManifest, map[string][]byte, error)
 	}
 	if !manifestIncludesTLS(manifest) {
 		for name := range entries {
-			if strings.HasPrefix(name, "tls/") {
+			if isBackupTLSEntry(name) {
 				return manifest, nil, errors.New("备份清单声明不包含 TLS，但压缩包中存在 TLS 文件")
 			}
 		}
@@ -1401,9 +1401,5 @@ func (a *App) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
-	if a.restartCh != nil {
-		a.restartOnce.Do(func() {
-			time.AfterFunc(500*time.Millisecond, func() { close(a.restartCh) })
-		})
-	}
+	a.requestRestart()
 }

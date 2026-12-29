@@ -15,3 +15,7 @@ func activeStoredCredentialSecret() []byte {
 	}
 	return jwtSecret
 }
+
+func storedCredentialSecretStable() bool {
+	return meridianSecretKeyConfigured || !jwtSecretEphemeral
+}

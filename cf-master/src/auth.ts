@@ -63,9 +63,15 @@ export function requireJwtSecret(env: Env): string {
 export async function getAdminClaims(req: Request, env: Env): Promise<JwtClaims | null> {
   const secret = (env.JWT_SECRET || '').trim()
   if (!secret) return null
-  const cookies = parseCookies(req)
-  const bearer = req.headers.get('Authorization')?.replace(/^Bearer\s+/i, '').trim()
-  const token = cookies[ADMIN_COOKIE_NAME] || bearer || ''
+  const authHeader = (req.headers.get('Authorization') || '').trim()
+  let token = ''
+  if (/^Bearer\s+/i.test(authHeader)) {
+    // When Bearer auth is supplied (which relaxes cookie CSRF checks), never fall back to cookies.
+    token = authHeader.replace(/^Bearer\s+/i, '').trim()
+  } else {
+    const cookies = parseCookies(req)
+    token = cookies[ADMIN_COOKIE_NAME] || ''
+  }
   if (!token) return null
   const claims = await verifyJwt(token, secret)
   if (!claims || claims.role !== 'admin') return null
@@ -73,10 +79,8 @@ export async function getAdminClaims(req: Request, env: Env): Promise<JwtClaims 
     .bind(claims.sub)
     .first<{ username: string; password_hash: string }>()
   if (!user) return null
-  if (claims.fp) {
-    const expectedFp = await passwordHashFingerprint(user.password_hash)
-    if (!timingSafeEqualString(claims.fp, expectedFp)) return null
-  }
+  const expectedFp = await passwordHashFingerprint(user.password_hash)
+  if (!claims.fp || !timingSafeEqualString(claims.fp, expectedFp)) return null
   return claims
 }
 
@@ -92,10 +96,8 @@ export async function getShareClaims(req: Request, env: Env): Promise<JwtClaims 
     .bind(claims.uid)
     .first<{ password_hash: string }>()
   if (!user) return null
-  if (claims.fp) {
-    const expectedFp = await passwordHashFingerprint(user.password_hash)
-    if (!timingSafeEqualString(claims.fp, expectedFp)) return null
-  }
+  const expectedFp = await passwordHashFingerprint(user.password_hash)
+  if (!claims.fp || !timingSafeEqualString(claims.fp, expectedFp)) return null
   return claims
 }
 
@@ -168,7 +170,13 @@ export async function handleLogin(req: WorkerRequest, env: Env): Promise<Respons
     username: string
     password_hash: string
   }>()
-  if (!user || !(await verifyPassword(password, user.password_hash))) {
+  if (!user) {
+    await hashPassword(password)
+    const fail = await recordAuthFailure(env, rlKey)
+    if (fail.blocked) return jsonOK({ error: '登录失败次数过多，请稍后再试', retry_after_seconds: fail.retryAfterSec }, 429)
+    return jsonErr(401, '用户名或密码错误')
+  }
+  if (!(await verifyPassword(password, user.password_hash))) {
     const fail = await recordAuthFailure(env, rlKey)
     if (fail.blocked) return jsonOK({ error: '登录失败次数过多，请稍后再试', retry_after_seconds: fail.retryAfterSec }, 429)
     return jsonErr(401, '用户名或密码错误')
@@ -193,14 +201,20 @@ export async function handleAccount(req: Request, env: Env, claims: JwtClaims): 
     return jsonOK({ username: claims.sub })
   }
   if (req.method !== 'PUT') return jsonErr(405, 'method not allowed')
+  const rlKey = `admin_cred|${clientIPFromRequest(req)}`
+  const rl = await checkAuthRateLimit(env, rlKey)
+  if (!rl.allowed) return jsonOK({ error: '尝试次数过多，请稍后再试', retry_after_seconds: rl.retryAfterSec }, 429)
   const body = await readJsonBody<{ current_password?: string; new_password?: string; username?: string }>(req)
   const user = await env.DB.prepare('SELECT id, username, password_hash FROM users WHERE username=?')
     .bind(claims.sub)
     .first<{ id: number; username: string; password_hash: string }>()
   if (!user) return jsonErr(404, '管理员账号不存在')
   if (!(await verifyPassword(body.current_password || '', user.password_hash))) {
-    return jsonErr(401, '当前密码不正确')
+    const fail = await recordAuthFailure(env, rlKey)
+    if (fail.blocked) return jsonOK({ error: '尝试次数过多，请稍后再试', retry_after_seconds: fail.retryAfterSec }, 429)
+    return jsonErr(403, '当前密码不正确')
   }
+  await resetAuthRateLimit(env, rlKey)
   const nextUser = (body.username || '').trim() || user.username
   if (body.new_password && (body.new_password.length < 6 || body.new_password.length > 128)) {
     return jsonErr(400, '新密码长度应为 6–128 位')

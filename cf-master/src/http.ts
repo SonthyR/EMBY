@@ -126,12 +126,94 @@ export function withSecurityHeaders(resp: Response, req: Request): Response {
   return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers })
 }
 
+function parseIPv4Octets(host: string): [number, number, number, number] | null {
+  const parts = host.split('.')
+  if (parts.length !== 4) return null
+  const out: number[] = []
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null
+    const n = Number(part)
+    if (n < 0 || n > 255) return null
+    out.push(n)
+  }
+  return [out[0], out[1], out[2], out[3]]
+}
+
+function isBlockedIPv4(octets: [number, number, number, number]): boolean {
+  const [a, b, c] = octets
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 192 && b === 0 && c === 0) return true
+  if (a >= 224) return true
+  return false
+}
+
+function expandIPv6Groups(raw: string): number[] | null {
+  let addr = raw.toLowerCase()
+  const zoneIdx = addr.indexOf('%')
+  if (zoneIdx >= 0) addr = addr.slice(0, zoneIdx)
+  // Handle IPv4-mapped suffix like ::ffff:127.0.0.1
+  if (addr.includes('.')) {
+    const lastColon = addr.lastIndexOf(':')
+    if (lastColon < 0) return null
+    const v4 = parseIPv4Octets(addr.slice(lastColon + 1))
+    if (!v4) return null
+    addr = `${addr.slice(0, lastColon)}:${((v4[0] << 8) | v4[1]).toString(16)}:${((v4[2] << 8) | v4[3]).toString(16)}`
+  }
+  const halves = addr.split('::')
+  if (halves.length > 2) return null
+  const left = halves[0] ? halves[0].split(':') : []
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : []
+  const missing = 8 - (left.length + right.length)
+  if ((halves.length === 1 && missing !== 0) || (halves.length === 2 && missing < 0)) return null
+  const parts = halves.length === 2 ? [...left, ...Array(missing).fill('0'), ...right] : left
+  if (parts.length !== 8) return null
+  const groups: number[] = []
+  for (const p of parts) {
+    if (!/^[0-9a-f]{1,4}$/.test(p)) return null
+    groups.push(parseInt(p, 16))
+  }
+  return groups
+}
+
 export function isBlockedInternalHostname(host: string): boolean {
-  const h = (host || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+  let h = (host || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
   if (!h) return true
-  if (h === 'localhost' || h.endsWith('.localhost') || h === '0.0.0.0' || h === '::' || h === '::1') return true
-  if (h.startsWith('127.') || h.startsWith('169.254.') || h.startsWith('fe80:') || h.startsWith('0.')) return true
-  if (h === 'metadata.google.internal' || h === 'metadata.goog') return true
+  if (h === 'localhost' || h.endsWith('.localhost') || h === 'metadata.google.internal' || h === 'metadata.goog') return true
+  // Canonicalize alternate IPv4 encodings (e.g. decimal 2130706433, hex 0x7f000001, octal 0177.0.0.1) via URL parser
+  try {
+    const parsed = new URL(h.includes(':') ? `http://[${h}]/` : `http://${h}/`)
+    h = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  } catch {
+    return true
+  }
+  if (h === 'localhost' || h.endsWith('.localhost') || h === 'metadata.google.internal' || h === 'metadata.goog') return true
+  const v4 = parseIPv4Octets(h)
+  if (v4) return isBlockedIPv4(v4)
+  if (h.includes(':')) {
+    const g = expandIPv6Groups(h)
+    if (!g) return true
+    const allZero = g.every(x => x === 0)
+    const isLoopback = g.slice(0, 7).every(x => x === 0) && g[7] === 1
+    if (allZero || isLoopback) return true
+    // IPv4-mapped ::ffff:a.b.c.d
+    if (g.slice(0, 5).every(x => x === 0) && g[5] === 0xffff) {
+      return isBlockedIPv4([(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff])
+    }
+    // IPv4-compatible ::a.b.c.d
+    if (g.slice(0, 6).every(x => x === 0)) {
+      return isBlockedIPv4([(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff])
+    }
+    // Unique local fc00::/7 (includes fd00:ec2::254 AWS IMDS)
+    if ((g[0] & 0xfe00) === 0xfc00) return true
+    // Link-local fe80::/10
+    if ((g[0] & 0xffc0) === 0xfe80) return true
+    // Multicast ff00::/8
+    if ((g[0] & 0xff00) === 0xff00) return true
+  }
   return false
 }
 
@@ -141,10 +223,17 @@ export function normalizeEdgeHost(raw: string): string {
   if (/[\s/\\?#]/.test(trimmed) || trimmed.includes('://')) {
     throw new Error('从机地址只能填写主机名或 IP，不能包含协议或路径')
   }
-  if (isBlockedInternalHostname(trimmed)) {
-    throw new Error('从机地址不能使用本地回环或元数据地址')
+  let canonical = ''
+  try {
+    const parsed = new URL(trimmed.includes(':') && !trimmed.startsWith('[') ? `http://[${trimmed}]/` : `http://${trimmed}/`)
+    canonical = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  } catch {
+    throw new Error('主机名或 IP 格式无效')
   }
-  return trimmed
+  if (!canonical || isBlockedInternalHostname(canonical)) {
+    throw new Error('从机地址不能使用本地回环、内网或元数据地址')
+  }
+  return canonical
 }
 
 export function normalizePathPrefix(raw: string): string {
@@ -173,11 +262,14 @@ export function normalizeTargetUrl(raw: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('目标地址仅支持 http 或 https')
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('目标地址不允许包含内嵌用户名或密码')
+  }
   if (!parsed.hostname) {
     throw new Error('目标地址缺少主机名')
   }
   if (isBlockedInternalHostname(parsed.hostname)) {
-    throw new Error('目标地址不能使用本地回环或云元数据地址')
+    throw new Error('目标地址不能使用本地回环、内网或云元数据地址')
   }
   return parsed.toString().replace(/\/+$/, '')
 }

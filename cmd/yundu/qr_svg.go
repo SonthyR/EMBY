@@ -33,6 +33,10 @@ var qrLevelMSpecs = []qrVersionSpec{
 	{version: 8, ecPerBlock: 22, g1Blocks: 2, g1Data: 38, g2Blocks: 2, g2Data: 39, align: []int{6, 24, 42}, maxBytes: 152, remainder: 0},
 	{version: 9, ecPerBlock: 22, g1Blocks: 3, g1Data: 36, g2Blocks: 2, g2Data: 37, align: []int{6, 26, 46}, maxBytes: 180, remainder: 0},
 	{version: 10, ecPerBlock: 26, g1Blocks: 4, g1Data: 43, g2Blocks: 1, g2Data: 44, align: []int{6, 28, 50}, maxBytes: 213, remainder: 0},
+	{version: 11, ecPerBlock: 30, g1Blocks: 1, g1Data: 50, g2Blocks: 4, g2Data: 51, align: []int{6, 30, 54}, maxBytes: 251, remainder: 0},
+	{version: 12, ecPerBlock: 22, g1Blocks: 6, g1Data: 36, g2Blocks: 2, g2Data: 37, align: []int{6, 32, 58}, maxBytes: 287, remainder: 0},
+	{version: 13, ecPerBlock: 22, g1Blocks: 8, g1Data: 37, g2Blocks: 1, g2Data: 38, align: []int{6, 34, 62}, maxBytes: 331, remainder: 0},
+	{version: 14, ecPerBlock: 24, g1Blocks: 4, g1Data: 40, g2Blocks: 5, g2Data: 41, align: []int{6, 26, 46, 66}, maxBytes: 361, remainder: 3},
 }
 
 // gf256Mul multiplies two elements in GF(2^8) with primitive polynomial 0x11D.
@@ -116,7 +120,7 @@ func encodeQRDataCodewords(payload []byte, spec qrVersionSpec) []byte {
 	if spec.version >= 10 {
 		charCountBits = 16
 	}
-	bb.appendBits(uint32(len(payload)), charCountBits)
+	bb.appendBits(uint32(len(payload)), charCountBits) // #nosec G115 -- payload length is bounded to [1..361] by pickQRSpec.
 	for _, b := range payload {
 		bb.appendBits(uint32(b), 8)
 	}
@@ -276,7 +280,7 @@ func (m *qrMatrix) drawFunctionPatterns(spec qrVersionSpec) {
 
 func qrFormatBitsForMask(mask int) uint32 {
 	// Error correction level M = 00
-	data := uint32((0b00 << 3) | (mask & 7))
+	data := uint32((0b00 << 3) | (mask & 7)) // #nosec G115 -- masked to [0..7].
 	rem := data
 	for i := 0; i < 10; i++ {
 		rem = (rem << 1) ^ (((rem >> 9) & 1) * 0x537)
@@ -308,11 +312,12 @@ func (m *qrMatrix) drawFormatBits(mask int) {
 }
 
 func (m *qrMatrix) drawVersionBits(version int) {
-	rem := uint32(version)
+	v := uint32(version & 0x3f) // #nosec G115 -- QR version is bounded to [7..14].
+	rem := v
 	for i := 0; i < 12; i++ {
 		rem = (rem << 1) ^ (((rem >> 11) & 1) * 0x1F25)
 	}
-	bits := (uint32(version) << 12) | rem
+	bits := (v << 12) | rem
 	for i := 0; i < 18; i++ {
 		dark := ((bits >> uint(i)) & 1) != 0
 		a := m.size - 11 + i%3

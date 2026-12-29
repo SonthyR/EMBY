@@ -474,5 +474,8 @@ func (a *App) handleSiteDataImport(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, 400, "请先处理预览中的错误，或跳过对应记录")
 		return
 	}
-	a.jsonOK(w, a.applySiteImport(r.Context(), preview))
+	res := a.applySiteImport(r.Context(), preview)
+	_, actor, _ := a.authenticatedSession(r)
+	a.recordAdminAudit(r, actor, "backup", "site_data_imported", "sites", "导入站点与账号数据", "success", "sensitive")
+	a.jsonOK(w, res)
 }

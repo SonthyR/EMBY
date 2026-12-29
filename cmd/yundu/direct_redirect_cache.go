@@ -41,7 +41,10 @@ func isEmbyDownloadRequest(r *http.Request) bool {
 		return false
 	}
 	p := normalizeEmbyRelativePath(r.URL.Path)
-	if strings.HasPrefix(p, "/items/") && strings.HasSuffix(p, "/download") {
+	if strings.HasPrefix(p, "/items/") && (strings.HasSuffix(p, "/download") || strings.HasSuffix(p, "/file")) {
+		return true
+	}
+	if strings.HasPrefix(p, "/sync/jobitems/") && strings.HasSuffix(p, "/file") {
 		return true
 	}
 	if strings.HasPrefix(p, "/items/") || strings.HasPrefix(p, "/videos/") {

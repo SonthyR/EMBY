@@ -300,6 +300,11 @@ func canonicalSharedEmbyImageURL(target *url.URL) string {
 }
 
 func assetCacheHasPublicDirective(cacheControl string) bool {
+	if strings.Contains(strings.ToLower(cacheControl), "private") ||
+		strings.Contains(strings.ToLower(cacheControl), "no-store") ||
+		strings.Contains(strings.ToLower(cacheControl), "no-cache") {
+		return false
+	}
 	for _, part := range strings.Split(strings.ToLower(cacheControl), ",") {
 		directive := strings.TrimSpace(part)
 		if directive == "" {
@@ -544,11 +549,11 @@ func assetCacheResponseEligible(resp *http.Response, body []byte) bool {
 	if resp == nil || resp.StatusCode != http.StatusOK || len(body) == 0 || int64(len(body)) > maxAssetCacheObject || len(resp.Header.Values("Set-Cookie")) > 0 {
 		return false
 	}
-	cacheControl := strings.ToLower(resp.Header.Get("Cache-Control"))
+	cacheControl := strings.ToLower(strings.Join(resp.Header.Values("Cache-Control"), ","))
 	if strings.Contains(cacheControl, "no-store") || strings.Contains(cacheControl, "no-cache") || strings.Contains(cacheControl, "private") {
 		return false
 	}
-	vary := strings.ToLower(resp.Header.Get("Vary"))
+	vary := strings.ToLower(strings.Join(resp.Header.Values("Vary"), ","))
 	for _, name := range strings.Split(vary, ",") {
 		name = strings.TrimSpace(name)
 		if name != "" && name != "accept" && name != "accept-encoding" {
@@ -582,21 +587,24 @@ func cacheableResponseHeaders(header http.Header) map[string][]string {
 }
 
 func (c *assetCache) write(site Site, req *assetCacheRequest, resp *http.Response, body []byte, now time.Time) error {
-	_, err := c.writeEntry(site, req, resp, body, now)
+	_, _, err := c.writeEntry(site, req, resp, body, now)
 	return err
 }
 
-func (c *assetCache) writeEntry(site Site, req *assetCacheRequest, resp *http.Response, body []byte, now time.Time) (*assetCacheHit, error) {
+func (c *assetCache) writeEntry(site Site, req *assetCacheRequest, resp *http.Response, body []byte, now time.Time) (*assetCacheHit, bool, error) {
 	if c == nil || req == nil || !assetCacheResponseEligible(resp, body) {
-		return nil, nil
+		return nil, false, nil
 	}
 	metaName := req.metaName
 	bodyName := req.bodyName
+	storedShared := false
 	if req.sharedImage && req.sharedMetaName != "" && req.sharedBodyName != "" {
 		mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-		if strings.HasPrefix(strings.ToLower(mediaType), "image/") && (req.customPoster || assetCacheHasPublicDirective(resp.Header.Get("Cache-Control"))) {
+		allCC := strings.Join(resp.Header.Values("Cache-Control"), ",")
+		if strings.HasPrefix(strings.ToLower(mediaType), "image/") && (req.customPoster || assetCacheHasPublicDirective(allCC)) {
 			metaName = req.sharedMetaName
 			bodyName = req.sharedBodyName
+			storedShared = true
 		}
 	}
 	meta := assetCacheMeta{
@@ -609,42 +617,42 @@ func (c *assetCache) writeEntry(site Site, req *assetCacheRequest, resp *http.Re
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	root, err := c.openRoot(true)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer root.Close()
 	if err := root.MkdirAll(filepath.Dir(bodyName), 0700); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	bodyTmp := bodyName + ".tmp"
 	metaTmp := metaName + ".tmp"
 	if err := root.WriteFile(bodyTmp, body, 0600); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := root.WriteFile(metaTmp, metaBytes, 0600); err != nil {
 		_ = root.Remove(bodyTmp)
-		return nil, err
+		return nil, false, err
 	}
 	if err := root.Rename(bodyTmp, bodyName); err != nil {
 		_ = root.Remove(bodyTmp)
 		_ = root.Remove(metaTmp)
-		return nil, err
+		return nil, false, err
 	}
 	if err := root.Rename(metaTmp, metaName); err != nil {
 		_ = root.Remove(metaTmp)
 		_ = root.Remove(bodyName)
-		return nil, err
+		return nil, false, err
 	}
 	if err := c.enforceBudgetLocked(root, site); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	bodyCopy := append([]byte(nil), body...)
-	return &assetCacheHit{meta: meta, body: bodyCopy}, nil
+	return &assetCacheHit{meta: meta, body: bodyCopy}, storedShared, nil
 }
 
 type assetCacheFile struct {
@@ -711,15 +719,18 @@ func prepareAssetCacheResponse(resp *http.Response, cache *assetCache, site Site
 		return nil
 	}
 	if resp.ContentLength > maxAssetCacheObject {
+		cache.finishFlight(cacheReq, nil)
 		resp.Header.Set("X-Meridian-Cache", "BYPASS")
 		return nil
 	}
 	originalBody := resp.Body
 	body, err := io.ReadAll(io.LimitReader(originalBody, maxAssetCacheObject+1))
 	if err != nil {
+		cache.finishFlight(cacheReq, nil)
 		return err
 	}
 	if int64(len(body)) > maxAssetCacheObject {
+		cache.finishFlight(cacheReq, nil)
 		// Unknown-length/chunked responses may still be cacheable. If the body is
 		// larger than the object limit, put the bytes already read back in front
 		// of the unread stream and preserve originalBody.Close() so upstream
@@ -736,10 +747,14 @@ func prepareAssetCacheResponse(resp *http.Response, cache *assetCache, site Site
 	resp.ContentLength = int64(len(body))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	if int64(len(body)) <= maxAssetCacheObject {
-		hit, _ := cache.writeEntry(site, cacheReq, resp, body, time.Now())
-		if hit != nil {
+		hit, storedShared, _ := cache.writeEntry(site, cacheReq, resp, body, time.Now())
+		if hit != nil && (!cacheReq.sharedImage || storedShared) {
 			cache.finishFlight(cacheReq, hit)
+		} else {
+			cache.finishFlight(cacheReq, nil)
 		}
+	} else {
+		cache.finishFlight(cacheReq, nil)
 	}
 	resp.Header.Set("X-Meridian-Cache", "MISS")
 	return nil

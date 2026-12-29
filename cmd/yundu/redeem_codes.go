@@ -538,6 +538,7 @@ func (a *App) handleShareSelfRedeem(w http.ResponseWriter, r *http.Request, user
 	}
 	nextQuota := curQuota
 	nextUsed := curUsed
+	resetUsed := false
 	nextResetDay := curResetDay
 	nextResetPeriod := curResetPeriod
 	if c.TrafficQuota > 0 {
@@ -554,6 +555,7 @@ func (a *App) handleShareSelfRedeem(w http.ResponseWriter, r *http.Request, user
 		}
 		if curQuota > 0 && liveUsed >= curQuota {
 			nextUsed = 0
+			resetUsed = true
 		}
 		summaryParts = append(summaryParts, fmt.Sprintf("流量额度更新为 %s", formatBytesForAlert(nextQuota)))
 	}
@@ -604,7 +606,7 @@ func (a *App) handleShareSelfRedeem(w http.ResponseWriter, r *http.Request, user
 		a.jsonErr(w, http.StatusInternalServerError, "兑换提交失败")
 		return
 	}
-	if nextUsed == 0 && a.pm != nil && a.pm.shares != nil {
+	if resetUsed && a.pm != nil && a.pm.shares != nil {
 		a.pm.shares.mu.RLock()
 		if st := a.pm.shares.users[user.ID]; st != nil {
 			st.pending.Store(0)

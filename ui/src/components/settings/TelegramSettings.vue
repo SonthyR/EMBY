@@ -47,14 +47,19 @@ async function load() {
   }
 }
 let timer: ReturnType<typeof setInterval> | undefined
+let polling = false
 onMounted(() => {
   load()
   timer = setInterval(async () => {
+    if (document.visibilityState !== 'visible' || polling) return
+    polling = true
     try {
       const s = await api.get<any>('/api/telegram-report')
       status.value = { state: s.bot?.status || 'disabled', message: s.bot?.enabled ? s.bot?.status_message || '' : '' }
     } catch {
       /* ignore */
+    } finally {
+      polling = false
     }
   }, 10000)
 })

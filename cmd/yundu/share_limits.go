@@ -96,6 +96,30 @@ func (rt *shareUserRuntime) capabilityOwner(requestPath string, siteID int64) (i
 	return owner.userID, owner.tokenHash, true
 }
 
+// capabilityOwnerFromSignedToken verifies signed capability claims directly
+// when the volatile in-memory map misses (e.g., after restart or eviction).
+func (rt *shareUserRuntime) capabilityOwnerFromSignedToken(requestPath string, siteID int64, key []byte) (int64, string, bool) {
+	if rt == nil || len(key) == 0 {
+		return 0, "", false
+	}
+	normalized := normalizeDynamicCapabilityPath(requestPath)
+	if normalized == "" {
+		return 0, "", false
+	}
+	token, _, _ := strings.Cut(strings.TrimPrefix(normalized, dynamicRoutePrefix), "/")
+	if token == "" {
+		return 0, "", false
+	}
+	claims, err := openDynamicCapability(key, token)
+	if err != nil || claims.SiteID != siteID {
+		return 0, "", false
+	}
+	if claims.ShareUserID <= 0 && claims.ShareTokenHash == "" {
+		return 0, "", false
+	}
+	return claims.ShareUserID, claims.ShareTokenHash, true
+}
+
 // shareRateLimiter is a token bucket shared by every request of one user.
 type shareRateLimiter struct {
 	mu          sync.Mutex

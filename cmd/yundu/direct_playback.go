@@ -122,7 +122,7 @@ func rewriteDivergedDirectPlaybackURLs(value any, base *url.URL, ingressPrefix, 
 			if strings.EqualFold(key, "RequiredHttpHeaders") {
 				continue
 			}
-			if strings.EqualFold(key, "DirectStreamUrl") || strings.EqualFold(key, "TranscodingUrl") {
+			if strings.EqualFold(key, "DirectStreamUrl") || strings.EqualFold(key, "TranscodingUrl") || strings.EqualFold(key, "DeliveryUrl") {
 				if raw, ok := child.(string); ok && raw != "" && !strings.ContainsAny(raw, "\\\r\n") {
 					if rewritten, changed := rewriteDivergedDirectURL(raw, base, ingressPrefix, upstreamToken, clientToken); changed {
 						item[key] = rewritten
@@ -137,6 +137,61 @@ func rewriteDivergedDirectPlaybackURLs(value any, base *url.URL, ingressPrefix, 
 			rewriteDivergedDirectPlaybackURLs(child, base, ingressPrefix, upstreamToken, clientToken, depth+1)
 		}
 	}
+}
+
+func isDivergedTokenScrubPath(p string) bool {
+	lp := strings.ToLower(p)
+	return strings.Contains(lp, "/playbackinfo") ||
+		strings.HasSuffix(lp, ".m3u8") ||
+		strings.HasSuffix(lp, ".mpd") ||
+		strings.Contains(lp, "/subtitles") ||
+		strings.Contains(lp, "/videos/")
+}
+
+func scrubDivergedTokenFromProxyResponse(resp *http.Response, upstreamToken, clientToken string) {
+	if resp == nil || upstreamToken == "" || clientToken == "" || upstreamToken == clientToken {
+		return
+	}
+	if locValues := resp.Header.Values("Location"); len(locValues) > 0 {
+		resp.Header.Del("Location")
+		for _, loc := range locValues {
+			resp.Header.Add("Location", strings.ReplaceAll(loc, upstreamToken, clientToken))
+		}
+	}
+	if resp.Body == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+	if ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding"))); ce != "" && ce != "identity" {
+		return
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	isJSON := strings.Contains(ct, "json")
+	isManifest := strings.Contains(ct, "mpegurl") || strings.Contains(ct, "dash+xml")
+	isPlayback := resp.Request != nil && resp.Request.URL != nil && isDivergedTokenScrubPath(resp.Request.URL.Path)
+	if !(isJSON || isManifest) || !(isPlayback || isManifest) {
+		return
+	}
+	const limit = 16 << 20
+	origBody := resp.Body
+	body, err := io.ReadAll(io.LimitReader(origBody, limit+1))
+	if err != nil {
+		return
+	}
+	if len(body) > limit {
+		resp.Body = &replayBody{Reader: io.MultiReader(bytes.NewReader(body), origBody), closer: origBody}
+		return
+	}
+	_ = origBody.Close()
+	if !bytes.Contains(body, []byte(upstreamToken)) {
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		return
+	}
+	replaced := bytes.ReplaceAll(body, []byte(upstreamToken), []byte(clientToken))
+	resp.Body = io.NopCloser(bytes.NewReader(replaced))
+	resp.ContentLength = int64(len(replaced))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(replaced)))
+	resp.Header.Del("ETag")
+	resp.Header.Del("Content-MD5")
 }
 
 func rewriteDivergedDirectURL(raw string, base *url.URL, ingressPrefix, upstreamToken, clientToken string) (string, bool) {

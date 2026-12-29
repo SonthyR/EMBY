@@ -742,8 +742,17 @@ func (rt *shareUserRuntime) commitEdgeFullHandoff(tokenHash string, prior shareS
 		cur.clientIP = clientIP
 	}
 	cur.ispGroup = ispGroup
+	if prev, hadPrev := rt.sessions[tokenHash]; hadPrev && prev.hasDivergedUpstreamToken() {
+		delete(rt.upstreamTokens, shareTokenHash(prev.upstreamToken))
+	}
 	cur.lastHandoffAt = time.Now()
 	rt.sessions[tokenHash] = cur
+	if cur.hasDivergedUpstreamToken() {
+		if rt.upstreamTokens == nil {
+			rt.upstreamTokens = make(map[string]string)
+		}
+		rt.upstreamTokens[shareTokenHash(cur.upstreamToken)] = tokenHash
+	}
 	delete(rt.dirtyClientIP, tokenHash)
 	if act := rt.activity[tokenHash]; act != nil {
 		act.lastNodeName = nodeName

@@ -1101,16 +1101,35 @@ func (d *DB) loadUserWatchIndexForSite(userID, siteID int64) (*userWatchIndex, e
 			siteID,
 		)
 		if err == nil {
+			seriesPriority := func(mk string) int {
+				switch {
+				case strings.HasPrefix(mk, "series:tmdb:"):
+					return 3
+				case strings.HasPrefix(mk, "series:imdb:"):
+					return 2
+				case strings.HasPrefix(mk, "series:name:"):
+					return 1
+				default:
+					return 0
+				}
+			}
+			siteSeriesPri := make(map[string]int)
 			for mRows.Next() {
 				var mk, iid string
 				if mRows.Scan(&mk, &iid) == nil {
 					if rec, ok := idx.byMediaKey[mk]; ok {
 						idx.bySiteItemID[iid] = rec
 					}
-					if strings.HasPrefix(mk, "series:") {
-						idx.seriesKeyBySiteID[iid] = mk
-						if agg, ok := idx.seriesByKey[mk]; ok {
-							idx.seriesBySiteID[iid] = agg
+					if pri := seriesPriority(mk); pri > 0 {
+						if pri >= siteSeriesPri[iid] {
+							if agg, ok := idx.seriesByKey[mk]; ok {
+								idx.seriesKeyBySiteID[iid] = mk
+								idx.seriesBySiteID[iid] = agg
+								siteSeriesPri[iid] = pri
+							} else if _, hasKey := idx.seriesKeyBySiteID[iid]; !hasKey {
+								idx.seriesKeyBySiteID[iid] = mk
+								siteSeriesPri[iid] = pri
+							}
 						}
 					}
 				}
@@ -1164,9 +1183,6 @@ func (idx *userWatchIndex) matchSeasonAggregate(item map[string]any) *seriesWatc
 	}
 	seriesID, _ := item["SeriesId"].(string)
 	if seriesID != "" {
-		if agg, ok := idx.seasonBySiteKey[fmt.Sprintf("%s:s%d", seriesID, seasonNum)]; ok {
-			return agg
-		}
 		if sKey, ok := idx.seriesKeyBySiteID[seriesID]; ok && sKey != "" {
 			if agg, ok := idx.seasonBySeriesKey[fmt.Sprintf("%s:s%d", sKey, seasonNum)]; ok {
 				return agg
@@ -1176,6 +1192,11 @@ func (idx *userWatchIndex) matchSeasonAggregate(item map[string]any) *seriesWatc
 	seriesName, _ := item["SeriesName"].(string)
 	if normSeries := normalizeWatchKeyText(seriesName); normSeries != "" {
 		if agg, ok := idx.seasonByName[fmt.Sprintf("%s:s%d", normSeries, seasonNum)]; ok {
+			return agg
+		}
+	}
+	if seriesID != "" {
+		if agg, ok := idx.seasonBySiteKey[fmt.Sprintf("%s:s%d", seriesID, seasonNum)]; ok {
 			return agg
 		}
 	}
@@ -2669,6 +2690,11 @@ func (rt *shareUserRuntime) handleIsolatedWatchWrite(w http.ResponseWriter, r *h
 	rt.mu.RUnlock()
 	watchCtx := withWatchClientHeadersContext(r.Context(), r, sessEntry)
 
+	if !isolated {
+		if allowed, _ := isShareEmbyRequestAllowed(r); !allowed {
+			return false
+		}
+	}
 	// 1. PlayedItems mark/unmark: POST/DELETE /Users/{uid}/PlayedItems/{itemId}
 	if (r.Method == http.MethodPost || r.Method == http.MethodDelete) && strings.Contains(strings.ToLower(r.URL.Path), "/playeditems/") {
 		if itemID, ok := parseEmbyPlayedItemsPath(r.URL.Path); ok && !isShareSwitchAnyVirtualID(itemID) && !isShareProfileAnyVirtualID(itemID) {
@@ -3268,7 +3294,7 @@ func applyIsolatedUserDataToItem(item map[string]any, watchIdx *userWatchIndex, 
 
 	itemType, _ := item["Type"].(string)
 	typeLow := strings.ToLower(strings.TrimSpace(itemType))
-	if !hasRec && (typeLow == "series" || typeLow == "season") {
+	if typeLow == "series" || typeLow == "season" {
 		ud, hasUD := item["UserData"].(map[string]any)
 		// Infer total episodes BEFORE clearing upstream UserData fields.
 		totalEps := inferContainerTotalEpisodes(item, ud, typeLow == "season")
@@ -3288,8 +3314,11 @@ func applyIsolatedUserDataToItem(item map[string]any, watchIdx *userWatchIndex, 
 			playedCount = agg.playedCount
 			lastPlayedMS = agg.lastPlayedMS
 		}
+		if hasRec && rec.LastPlayedAtMS > lastPlayedMS {
+			lastPlayedMS = rec.LastPlayedAtMS
+		}
 		if !hasUD || ud == nil {
-			if !isFav && playedCount == 0 && lastPlayedMS == 0 {
+			if !isFav && !hasRec && playedCount == 0 && lastPlayedMS == 0 {
 				return false, mapEntries
 			}
 			ud = map[string]any{
@@ -3304,7 +3333,12 @@ func applyIsolatedUserDataToItem(item map[string]any, watchIdx *userWatchIndex, 
 		ud["IsFavorite"] = isFav
 		ud["PlaybackPositionTicks"] = int64(0)
 		ud["PlayCount"] = 0
-		if totalEps > 0 {
+		if hasRec && rec.Played {
+			ud["Played"] = true
+			ud["PlayedPercentage"] = float64(100)
+			ud["UnplayedItemCount"] = 0
+			ud["PlayCount"] = max(1, rec.PlayCount)
+		} else if totalEps > 0 {
 			unplayed := max(0, totalEps-playedCount)
 			ud["UnplayedItemCount"] = unplayed
 			if unplayed == 0 && playedCount > 0 {

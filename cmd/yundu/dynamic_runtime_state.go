@@ -493,6 +493,8 @@ type dynamicCapabilityClaims struct {
 	Template        []string                       `json:"x,omitempty"`
 	TemplateFixed   []string                       `json:"f,omitempty"`
 	RequiredHeaders []dynamicCapabilityHeaderClaim `json:"h,omitempty"`
+	ShareUserID     int64                          `json:"su,omitempty"`
+	ShareTokenHash  string                         `json:"st,omitempty"`
 }
 
 func normalizeExtremeRequiredHeaderName(value string) (string, error) {

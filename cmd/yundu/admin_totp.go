@@ -587,6 +587,12 @@ func reencryptAdminTOTPSecrets(tx *sql.Tx, oldSecrets [][]byte, newCredentialKey
 // ---------------------------------------------------------------------------
 // Short-lived signed MFA challenge tokens
 
+func mfaChallengeSigningKey() []byte {
+	h := hmac.New(sha256.New, jwtSecret)
+	h.Write([]byte("yundu-admin-mfa:v1"))
+	return h.Sum(nil)
+}
+
 func generateMFAChallengeToken(userID int64, username, clientIP string) (string, error) {
 	jtiRaw := make([]byte, 16)
 	if _, err := rand.Read(jtiRaw); err != nil {
@@ -614,7 +620,7 @@ func generateMFAChallengeToken(userID int64, username, clientIP string) (string,
 		return "", err
 	}
 	payloadEnc := base64url(payload)
-	sig := hmacSHA256(header+"."+payloadEnc, jwtSecret)
+	sig := hmacSHA256(header+"."+payloadEnc, mfaChallengeSigningKey())
 	return header + "." + payloadEnc + "." + sig, nil
 }
 
@@ -623,7 +629,7 @@ func validateMFAChallengeToken(token, clientIP string) (int64, string, string, e
 	if len(parts) != 3 || parts[0] != jwtHeaderEncoded {
 		return 0, "", "", errMFAChallengeFailed
 	}
-	expectedSig := hmacSHA256(parts[0]+"."+parts[1], jwtSecret)
+	expectedSig := hmacSHA256(parts[0]+"."+parts[1], mfaChallengeSigningKey())
 	if !hmac.Equal([]byte(parts[2]), []byte(expectedSig)) {
 		return 0, "", "", errMFAChallengeFailed
 	}
@@ -746,7 +752,7 @@ func (a *App) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		blocked, retryAfter := a.limiter().recordFailure(client, now)
 		detail := "两步验证失败"
-		if usedRecovery {
+		if strings.TrimSpace(req.Code) == "" && strings.TrimSpace(req.RecoveryCode) != "" {
 			detail = "恢复码校验失败"
 		}
 		a.recordAdminAudit(r, username, "auth", "admin_login_failed", username, detail, "failed", loginFailedNotifyLevel(blocked))
@@ -825,6 +831,16 @@ func (a *App) handleAccountTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if !storedCredentialSecretStable() {
+		a.jsonErr(w, http.StatusConflict, "当前未使用持久密钥（JWT_SECRET / MERIDIAN_SECRET_KEY），重启后无法解密两步验证密钥，请先配置稳定密钥")
+		return
+	}
+	credKey := "cred|" + requestClientKey(r, a.trustedProxies)
+	now := time.Now()
+	if allowed, retryAfter := a.limiter().allow(credKey, now); !allowed {
+		a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+		return
+	}
 	var req struct {
 		CurrentPassword string `json:"current_password"` // #nosec G117 -- request-only credential DTO.
 	}
@@ -833,16 +849,35 @@ func (a *App) handleAccountTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.CurrentPassword == "" || len(req.CurrentPassword) > 72 {
+		blocked, retryAfter := a.limiter().recordFailure(credKey, now)
+		a.recordAdminAudit(r, username, "security", "admin_totp_setup_failed", username, "当前密码校验失败", "failed", loginFailedNotifyLevel(blocked))
+		if blocked {
+			a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+			return
+		}
 		a.jsonErr(w, http.StatusForbidden, "当前密码不正确")
 		return
 	}
 	if verifiedID, err := a.db.VerifyUser(username, req.CurrentPassword); err != nil || verifiedID != userID {
+		blocked, retryAfter := a.limiter().recordFailure(credKey, now)
+		a.recordAdminAudit(r, username, "security", "admin_totp_setup_failed", username, "当前密码校验失败", "failed", loginFailedNotifyLevel(blocked))
+		if blocked {
+			a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+			return
+		}
 		a.jsonErr(w, http.StatusForbidden, "当前密码不正确")
 		return
 	}
+	a.limiter().reset(credKey)
 	secret, err := generateTOTPSecret()
 	if err != nil {
 		a.jsonErr(w, http.StatusInternalServerError, "无法生成两步验证密钥")
+		return
+	}
+	otpAuthURI := buildTOTPAuthURI(totpIssuer, username, secret)
+	qrDataURI, err := encodeQRSVGDataURI(otpAuthURI)
+	if err != nil {
+		a.jsonErr(w, http.StatusInternalServerError, "无法生成二维码")
 		return
 	}
 	if err := a.db.SaveAdminTOTPPending(userID, secret); err != nil {
@@ -851,12 +886,6 @@ func (a *App) handleAccountTOTPSetup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.jsonErr(w, http.StatusInternalServerError, "无法保存待绑定密钥")
-		return
-	}
-	otpAuthURI := buildTOTPAuthURI(totpIssuer, username, secret)
-	qrDataURI, err := encodeQRSVGDataURI(otpAuthURI)
-	if err != nil {
-		a.jsonErr(w, http.StatusInternalServerError, "无法生成二维码")
 		return
 	}
 	a.jsonOK(w, map[string]interface{}{
@@ -881,6 +910,16 @@ func (a *App) handleAccountTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if !storedCredentialSecretStable() {
+		a.jsonErr(w, http.StatusConflict, "当前未使用持久密钥（JWT_SECRET / MERIDIAN_SECRET_KEY），重启后无法解密两步验证密钥，请先配置稳定密钥")
+		return
+	}
+	credKey := "cred|" + requestClientKey(r, a.trustedProxies)
+	now := time.Now()
+	if allowed, retryAfter := a.limiter().allow(credKey, now); !allowed {
+		a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -888,10 +927,18 @@ func (a *App) handleAccountTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	codes, err := a.db.EnableAdminTOTP(userID, req.Code, time.Now())
+	codes, err := a.db.EnableAdminTOTP(userID, req.Code, now)
 	if err != nil {
 		switch {
-		case errors.Is(err, errTOTPInvalidCode), errors.Is(err, errTOTPNoPending):
+		case errors.Is(err, errTOTPInvalidCode):
+			blocked, retryAfter := a.limiter().recordFailure(credKey, now)
+			a.recordAdminAudit(r, username, "security", "admin_totp_enable_failed", username, "绑定动态验证码校验失败", "failed", loginFailedNotifyLevel(blocked))
+			if blocked {
+				a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+				return
+			}
+			a.jsonErr(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, errTOTPNoPending):
 			a.jsonErr(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, errTOTPAlreadyEnabled):
 			a.jsonErr(w, http.StatusConflict, err.Error())
@@ -900,6 +947,7 @@ func (a *App) handleAccountTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	a.limiter().reset(credKey)
 	token, err := generateToken(userID, username)
 	if err == nil {
 		a.setSessionCookie(w, r, token)
@@ -924,6 +972,12 @@ func (a *App) handleAccountTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	credKey := "cred|" + requestClientKey(r, a.trustedProxies)
+	now := time.Now()
+	if allowed, retryAfter := a.limiter().allow(credKey, now); !allowed {
+		a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+		return
+	}
 	var req struct {
 		CurrentPassword string `json:"current_password"` // #nosec G117 -- request-only credential DTO.
 		Code            string `json:"code"`
@@ -934,23 +988,44 @@ func (a *App) handleAccountTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.CurrentPassword == "" || len(req.CurrentPassword) > 72 {
+		blocked, retryAfter := a.limiter().recordFailure(credKey, now)
+		a.recordAdminAudit(r, username, "security", "admin_totp_disable_failed", username, "当前密码校验失败", "failed", loginFailedNotifyLevel(blocked))
+		if blocked {
+			a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+			return
+		}
 		a.jsonErr(w, http.StatusForbidden, "当前密码不正确")
 		return
 	}
 	if verifiedID, err := a.db.VerifyUser(username, req.CurrentPassword); err != nil || verifiedID != userID {
+		blocked, retryAfter := a.limiter().recordFailure(credKey, now)
+		a.recordAdminAudit(r, username, "security", "admin_totp_disable_failed", username, "当前密码校验失败", "failed", loginFailedNotifyLevel(blocked))
+		if blocked {
+			a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+			return
+		}
 		a.jsonErr(w, http.StatusForbidden, "当前密码不正确")
 		return
 	}
-	usedRecovery, err := a.db.DisableAdminTOTP(userID, req.Code, req.RecoveryCode, time.Now())
+	usedRecovery, err := a.db.DisableAdminTOTP(userID, req.Code, req.RecoveryCode, now)
 	if err != nil {
 		switch {
-		case errors.Is(err, errTOTPInvalidCode), errors.Is(err, errTOTPRecoveryNeeded), errors.Is(err, errTOTPNotEnabled):
+		case errors.Is(err, errTOTPInvalidCode), errors.Is(err, errTOTPRecoveryNeeded):
+			blocked, retryAfter := a.limiter().recordFailure(credKey, now)
+			a.recordAdminAudit(r, username, "security", "admin_totp_disable_failed", username, "动态验证码或恢复码校验失败", "failed", loginFailedNotifyLevel(blocked))
+			if blocked {
+				a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+				return
+			}
+			a.jsonErr(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, errTOTPNotEnabled):
 			a.jsonErr(w, http.StatusBadRequest, err.Error())
 		default:
 			a.jsonErr(w, http.StatusInternalServerError, "关闭两步验证失败")
 		}
 		return
 	}
+	a.limiter().reset(credKey)
 	token, err := generateToken(userID, username)
 	if err == nil {
 		a.setSessionCookie(w, r, token)
@@ -976,6 +1051,12 @@ func (a *App) handleAccountTOTPRecoveryCodes(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	credKey := "cred|" + requestClientKey(r, a.trustedProxies)
+	now := time.Now()
+	if allowed, retryAfter := a.limiter().allow(credKey, now); !allowed {
+		a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+		return
+	}
 	var req struct {
 		CurrentPassword string `json:"current_password"` // #nosec G117 -- request-only credential DTO.
 		Code            string `json:"code"`
@@ -985,23 +1066,44 @@ func (a *App) handleAccountTOTPRecoveryCodes(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if req.CurrentPassword == "" || len(req.CurrentPassword) > 72 {
+		blocked, retryAfter := a.limiter().recordFailure(credKey, now)
+		a.recordAdminAudit(r, username, "security", "admin_totp_recovery_failed", username, "当前密码校验失败", "failed", loginFailedNotifyLevel(blocked))
+		if blocked {
+			a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+			return
+		}
 		a.jsonErr(w, http.StatusForbidden, "当前密码不正确")
 		return
 	}
 	if verifiedID, err := a.db.VerifyUser(username, req.CurrentPassword); err != nil || verifiedID != userID {
+		blocked, retryAfter := a.limiter().recordFailure(credKey, now)
+		a.recordAdminAudit(r, username, "security", "admin_totp_recovery_failed", username, "当前密码校验失败", "failed", loginFailedNotifyLevel(blocked))
+		if blocked {
+			a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+			return
+		}
 		a.jsonErr(w, http.StatusForbidden, "当前密码不正确")
 		return
 	}
-	codes, err := a.db.RegenerateAdminRecoveryCodes(userID, req.Code, time.Now())
+	codes, err := a.db.RegenerateAdminRecoveryCodes(userID, req.Code, now)
 	if err != nil {
 		switch {
-		case errors.Is(err, errTOTPInvalidCode), errors.Is(err, errTOTPNotEnabled):
+		case errors.Is(err, errTOTPInvalidCode):
+			blocked, retryAfter := a.limiter().recordFailure(credKey, now)
+			a.recordAdminAudit(r, username, "security", "admin_totp_recovery_failed", username, "动态验证码校验失败", "failed", loginFailedNotifyLevel(blocked))
+			if blocked {
+				a.authRateLimitErr(w, "too many verification attempts; try again later", retryAfter)
+				return
+			}
+			a.jsonErr(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, errTOTPNotEnabled):
 			a.jsonErr(w, http.StatusBadRequest, err.Error())
 		default:
 			a.jsonErr(w, http.StatusInternalServerError, "重新生成恢复码失败")
 		}
 		return
 	}
+	a.limiter().reset(credKey)
 	a.recordAdminAudit(r, username, "security", "admin_totp_recovery_regenerated", username, "已重新生成 8 个一次性恢复码", "success", "sensitive")
 	a.jsonOK(w, map[string]interface{}{"recovery_codes": codes})
 }

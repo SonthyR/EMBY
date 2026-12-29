@@ -189,6 +189,8 @@ func (a *App) handleSiteDataExport(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, 400, err.Error())
 		return
 	}
+	_, actor, _ := a.authenticatedSession(r)
+	a.recordAdminAudit(r, actor, "backup", "site_data_exported", format, "导出站点与账号数据", "warning", "sensitive")
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	_, _ = w.Write(data)

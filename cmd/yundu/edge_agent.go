@@ -2145,7 +2145,8 @@ func edgeHostAllPublicIPs(ctx context.Context, resolver dynamicIPResolver, host 
 		ipAddrs, err = net.DefaultResolver.LookupIPAddr(lookupCtx, host)
 	}
 	if err != nil || len(ipAddrs) == 0 {
-		return false
+		// Fail closed on transient DNS errors so redirects still enforce public-IP checks.
+		return true
 	}
 	for _, ipa := range ipAddrs {
 		addr, ok := netip.AddrFromSlice(ipa.IP)
@@ -2614,7 +2615,7 @@ func (a *edgeAgent) handleEgressWebSocket(w http.ResponseWriter, r *http.Request
 			port = "80"
 		}
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	hostPort := net.JoinHostPort(target.Hostname(), port)
 	var upstreamConn net.Conn
 	var err error
@@ -2694,6 +2695,12 @@ func (a *edgeAgent) handleEgressWebSocket(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer clientConn.Close()
+	enableTCPKeepAlive(clientConn)
+	stopCancel := context.AfterFunc(r.Context(), func() {
+		_ = clientConn.Close()
+		_ = upstreamConn.Close()
+	})
+	defer stopCancel()
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 101 Switching Protocols\r\n"); err != nil {
 		return
 	}

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { X } from '@lucide/vue'
+import { isTopModal, popModal, pushModal } from '@/stores/modalStack'
 
 // Side sheet on desktop, bottom sheet on phones. Used for details and forms so
 // the list stays in view and context is never lost behind a centered modal.
@@ -10,9 +11,11 @@ const props = withDefaults(defineProps<{ open: boolean; title?: string; subtitle
 })
 const emit = defineEmits<{ close: [] }>()
 const panel = ref<HTMLElement | null>(null)
+const modalId = Symbol('UiDrawer')
 let previous: Element | null = null
 
 function onKey(event: KeyboardEvent) {
+  if (!props.open || !isTopModal(modalId)) return
   if (event.key === 'Escape' && props.dismissible) {
     event.stopPropagation()
     emit('close')
@@ -20,20 +23,25 @@ function onKey(event: KeyboardEvent) {
 }
 watch(
   () => props.open,
-  async open => {
+  async (open, wasOpen) => {
     if (open) {
       previous = document.activeElement
+      pushModal(modalId)
       document.addEventListener('keydown', onKey)
       await nextTick()
       ;(panel.value?.querySelector<HTMLElement>('[autofocus]') || panel.value)?.focus({ preventScroll: true })
-    } else {
+    } else if (wasOpen) {
       document.removeEventListener('keydown', onKey)
+      popModal(modalId)
       if (previous instanceof HTMLElement) previous.focus({ preventScroll: true })
     }
   },
   { immediate: true },
 )
-onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onKey)
+  if (props.open) popModal(modalId)
+})
 </script>
 
 <template>

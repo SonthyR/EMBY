@@ -199,7 +199,7 @@ func (a *App) panelCertificateStatus(settings PanelSettings) panelCertificateSta
 	active := a.panelCertificates.maintenanceSettings(settings)
 	status.Renewal = a.db.panelRenewalStatus(active)
 	status.Renewal.Pending = !samePanelCertificateBinding(active, settings) || !samePanelEndpoint(active, settings)
-	status.AutoRenewEnabled = active.TLSEnabled && active.CertificateSource == "acme" && !active.ACMEStaging && !jwtSecretEphemeral && active.ACMEEmail != "" && active.ACMETokenCiphertext != ""
+	status.AutoRenewEnabled = active.TLSEnabled && active.CertificateSource == "acme" && !active.ACMEStaging && storedCredentialSecretStable() && active.ACMEEmail != "" && active.ACMETokenCiphertext != ""
 	if active.ACMETokenCiphertext == "" {
 		return status
 	}
@@ -273,7 +273,7 @@ func (a *App) handlePanelCertificateIssue(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	if jwtSecretEphemeral {
+	if !storedCredentialSecretStable() {
 		a.jsonErr(w, http.StatusConflict, "当前 JWT_SECRET 不是持久密钥，无法安全保存自动续签凭据；请先配置稳定密钥")
 		return
 	}
@@ -389,6 +389,8 @@ func (a *App) handleSystemRestart(w http.ResponseWriter, r *http.Request) {
 		a.panelEndpointValidationError(w, validation, true)
 		return
 	}
+	_, actor, _ := a.authenticatedSession(r)
+	a.recordAdminAudit(r, actor, "system", "system_restarted", "panel", "手动重启面板服务", "warning", "sensitive")
 	a.requestRestart()
 	a.jsonOK(w, map[string]interface{}{
 		"restarting":   true,

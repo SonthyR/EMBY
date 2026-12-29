@@ -1,5 +1,5 @@
 import { encryptSecret } from './crypto.ts'
-import { jsonErr, jsonOK, normalizePathPrefix, normalizeTargetUrl, readJsonBody } from './http.ts'
+import { jsonErr, jsonOK, normalizeEdgeHost, normalizePathPrefix, normalizeTargetUrl, readJsonBody } from './http.ts'
 import type { Env, SiteRow, WorkerRequest } from './types.ts'
 import { handleSiteKeepAlive } from './keepalive.ts'
 
@@ -58,7 +58,12 @@ export async function handleSites(req: WorkerRequest, env: Env): Promise<Respons
     } catch (err) {
       return jsonErr(400, err instanceof Error ? err.message : '站点配置无效')
     }
-    const publicHost = String(body.public_host || '').trim().toLowerCase()
+    let publicHost = ''
+    try {
+      publicHost = normalizeEdgeHost(String(body.public_host || ''))
+    } catch (err) {
+      return jsonErr(400, err instanceof Error ? err.message : '访问域名无效')
+    }
     if (!pathPrefix && !publicHost) {
       return jsonErr(400, 'CF 主控模式下站点必须配置路径前缀（如 /emby）或访问域名')
     }
@@ -182,7 +187,14 @@ export async function handleSiteByID(req: WorkerRequest, env: Env, id: number, t
     } catch (err) {
       return jsonErr(400, err instanceof Error ? err.message : '站点配置无效')
     }
-    const publicHost = body.public_host !== undefined ? String(body.public_host).trim().toLowerCase() : site.public_host
+    let publicHost = site.public_host
+    if (body.public_host !== undefined) {
+      try {
+        publicHost = normalizeEdgeHost(String(body.public_host || ''))
+      } catch (err) {
+        return jsonErr(400, err instanceof Error ? err.message : '访问域名无效')
+      }
+    }
     if (!pathPrefix && !publicHost) {
       return jsonErr(400, 'CF 主控模式下站点必须配置路径前缀（如 /emby）或访问域名')
     }
@@ -225,13 +237,23 @@ export async function handleSiteByID(req: WorkerRequest, env: Env, id: number, t
     return jsonOK(formatSiteView(updated, Number(cnt?.cnt || 0)))
   }
   if (req.method === 'DELETE') {
-    await env.DB.batch([
+    const stale = await env.DB.prepare('SELECT token_hash FROM share_user_sessions WHERE site_id=?')
+      .bind(id)
+      .all<{ token_hash: string }>()
+    const nowMs = Date.now()
+    const stmts = [
+      ...stale.results.map(s =>
+        env.DB.prepare('INSERT OR REPLACE INTO edge_revoked_sessions(token_hash, revoked_at_ms) VALUES(?, ?)').bind(s.token_hash, nowMs),
+      ),
+      env.DB.prepare('DELETE FROM share_user_sessions WHERE site_id=?').bind(id),
+      env.DB.prepare('DELETE FROM traffic_daily WHERE site_id=?').bind(id),
       env.DB.prepare('DELETE FROM site_accounts WHERE site_id=?').bind(id),
       env.DB.prepare('DELETE FROM site_keepalive_settings WHERE site_id=?').bind(id),
       env.DB.prepare('DELETE FROM site_keepalive_accounts WHERE site_id=?').bind(id),
       env.DB.prepare('DELETE FROM share_user_sites WHERE site_id=?').bind(id),
       env.DB.prepare('DELETE FROM sites WHERE id=?').bind(id),
-    ])
+    ]
+    await env.DB.batch(stmts)
     return jsonOK({ deleted: true })
   }
   return jsonErr(405, 'method not allowed')

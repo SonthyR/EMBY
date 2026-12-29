@@ -322,8 +322,9 @@ type shareUserRuntime struct {
 	users      map[int64]*shareUserState
 	byName     map[string]int64
 	byRoute    map[string]int64 // normalized route prefix (e.g. "/ws") -> user ID
-	sessions   map[string]shareSessionEntry
-	revoked    map[string]int64 // token hash -> site ID
+	sessions       map[string]shareSessionEntry
+	upstreamTokens map[string]string // sha256(diverged upstreamToken) -> client token hash
+	revoked        map[string]int64  // token hash -> site ID
 	lastSeen      map[string]time.Time
 	dirtyClientIP map[string]string
 	activity      map[string]*shareSessionActivity
@@ -606,6 +607,13 @@ func (rt *shareUserRuntime) reload() error {
 		}
 	}
 	rt.sessions = sessions
+	upstreamTokens := make(map[string]string)
+	for hash, entry := range sessions {
+		if entry.hasDivergedUpstreamToken() {
+			upstreamTokens[shareTokenHash(entry.upstreamToken)] = hash
+		}
+	}
+	rt.upstreamTokens = upstreamTokens
 	for hash := range rt.lastSeen {
 		if _, ok := sessions[hash]; !ok {
 			delete(rt.lastSeen, hash)
@@ -706,6 +714,75 @@ func embyRequestAuthorizationAttribute(r *http.Request, name string) string {
 	return ""
 }
 
+func extractEmbyAuthHeaderTokens(value string) []string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	offset := 0
+	for offset < len(value) && isEmbyAuthToken(value[offset]) {
+		offset++
+	}
+	scheme := value[:offset]
+	if !strings.EqualFold(scheme, "MediaBrowser") && !strings.EqualFold(scheme, "Emby") {
+		return nil
+	}
+	var out []string
+	n := len(value)
+	for offset < n {
+		for offset < n && (isEmbyAuthWhitespace(value[offset]) || value[offset] == ',') {
+			offset++
+		}
+		if offset >= n {
+			break
+		}
+		keyStart := offset
+		for offset < n && isEmbyAuthToken(value[offset]) {
+			offset++
+		}
+		key := value[keyStart:offset]
+		for offset < n && isEmbyAuthWhitespace(value[offset]) {
+			offset++
+		}
+		if offset >= n || value[offset] != '=' {
+			for offset < n && value[offset] != ',' {
+				offset++
+			}
+			continue
+		}
+		offset++
+		for offset < n && isEmbyAuthWhitespace(value[offset]) {
+			offset++
+		}
+		var val string
+		if offset < n && value[offset] == '"' {
+			offset++
+			var sb strings.Builder
+			for offset < n && value[offset] != '"' {
+				if value[offset] == '\\' && offset+1 < n {
+					offset++
+				}
+				sb.WriteByte(value[offset])
+				offset++
+			}
+			if offset < n && value[offset] == '"' {
+				offset++
+			}
+			val = sb.String()
+		} else {
+			valStart := offset
+			for offset < n && value[offset] != ',' && !isEmbyAuthWhitespace(value[offset]) {
+				offset++
+			}
+			val = value[valStart:offset]
+		}
+		if strings.EqualFold(key, "Token") && strings.TrimSpace(val) != "" {
+			out = append(out, strings.TrimSpace(val))
+		}
+	}
+	return out
+}
+
 // embyRequestTokens returns every access token candidate the request carries.
 func embyRequestTokens(r *http.Request) []string {
 	if r == nil {
@@ -724,9 +801,26 @@ func embyRequestTokens(r *http.Request) []string {
 		}
 		tokens = append(tokens, value)
 	}
-	add(r.Header.Get("X-Emby-Token"))
-	add(r.Header.Get("X-MediaBrowser-Token"))
-	add(embyRequestAuthorizationAttribute(r, "Token"))
+	for _, hdr := range []string{"X-Emby-Token", "X-MediaBrowser-Token"} {
+		for _, raw := range r.Header.Values(hdr) {
+			add(raw)
+			if strings.Contains(raw, ",") {
+				for _, part := range strings.Split(raw, ",") {
+					add(part)
+				}
+			}
+		}
+	}
+	for _, hdr := range []string{"X-Emby-Authorization", "Authorization"} {
+		for _, raw := range r.Header.Values(hdr) {
+			if found := embyAuthorizationAttribute(raw, "Token"); found != "" {
+				add(found)
+			}
+			for _, found := range extractEmbyAuthHeaderTokens(raw) {
+				add(found)
+			}
+		}
+	}
 	if r.URL != nil && r.URL.RawQuery != "" {
 		for key, values := range r.URL.Query() {
 			switch strings.ToLower(key) {
@@ -1515,15 +1609,24 @@ func (rt *shareUserRuntime) intercept(w http.ResponseWriter, r *http.Request, si
 		hash := shareTokenHash(token)
 		rt.mu.RLock()
 		entry, ok := rt.sessions[hash]
-		revokedSite, revoked := rt.revoked[hash]
-		if !ok && revoked && (revokedSite == 0 || revokedSite == site.ID) {
+		_, revoked := rt.revoked[hash]
+		if !ok {
+			_, isDivergedUpstream := rt.upstreamTokens[hash]
 			rt.mu.RUnlock()
-			writeShareJSONError(w, http.StatusUnauthorized, "登录已失效，请重新登录")
-			return r, nil, nil, "", noop, true
-		}
-		if !ok || entry.siteID != site.ID {
-			rt.mu.RUnlock()
+			if revoked {
+				writeShareJSONError(w, http.StatusUnauthorized, "登录已失效，请重新登录")
+				return r, nil, nil, "", noop, true
+			}
+			if isDivergedUpstream {
+				writeShareJSONError(w, http.StatusUnauthorized, "会话令牌已更新，请重新登录")
+				return r, nil, nil, "", noop, true
+			}
 			continue
+		}
+		if entry.siteID != site.ID {
+			rt.mu.RUnlock()
+			writeShareJSONError(w, http.StatusUnauthorized, "登录会话与当前服务器不匹配，请重新登录")
+			return r, nil, nil, "", noop, true
 		}
 		state := rt.users[entry.userID]
 		reason := state.blockReasonLocked(now)
@@ -2311,6 +2414,9 @@ func (rt *shareUserRuntime) registerSession(pending *shareLoginPending, token st
 		return err
 	}
 	rt.mu.Lock()
+	if prev, hadPrev := rt.sessions[hash]; hadPrev && prev.hasDivergedUpstreamToken() {
+		delete(rt.upstreamTokens, shareTokenHash(prev.upstreamToken))
+	}
 	delete(rt.revoked, hash)
 	delete(rt.dirtyClientIP, hash)
 	rt.loginGeneration++
@@ -2782,6 +2888,9 @@ func (rt *shareUserRuntime) revokeSessionLocked(tokenHash string) (shareStoredSe
 		return session, err
 	}
 	rt.mu.Lock()
+	if prev, hadPrev := rt.sessions[tokenHash]; hadPrev && prev.hasDivergedUpstreamToken() {
+		delete(rt.upstreamTokens, shareTokenHash(prev.upstreamToken))
+	}
 	delete(rt.sessions, tokenHash)
 	delete(rt.lastSeen, tokenHash)
 	delete(rt.dirtyClientIP, tokenHash)

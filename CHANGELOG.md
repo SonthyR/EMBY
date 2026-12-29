@@ -1,5 +1,24 @@
 # 更新记录
 
+## v1.13.8
+
+- **修复 `v1.13.7` CI 失败与全栈安全审计漏洞（Go 主控/从机 + Vue 3 前端 + Cloudflare Workers 主控）**：
+  - **CI 修复**：修复 `qr_svg.go` 4 处 `gosec` `G115` 告警（并将二维码编码扩展至 **V14 / 361 字节**，完整兼容长中文管理员用户名）；恢复 `meridian admin` CLI 帮助提示中的 `usage: meridian admin reset-password` 兼容文案以通过 `docker_entrypoint_test.sh`。
+  - **严重漏洞修复（Go 主控）**：
+    - **修复 2FA `mfa_token` JWT 类型混淆绕过**：MFA 挑战令牌改用域分离密钥（`HMAC-SHA256(jwtSecret, "yundu-admin-mfa:v1")`）签名，并在正式会话 `validateToken` 中校验 `purpose` 与服务端登出撤销表。
+    - **修复分享端 Emby 安全墙绕过**：`embyRequestTokens` 改为遍历全部 `Header.Values`、拆分逗号并兼容无引号/转义 `Authorization: MediaBrowser Token=...` 格式；`isPersonalRoute` 下未带 Token 的危险请求强制拦截；拒绝跨站重放分享 Token 与已撤销 Token（不限站点）。
+    - **修复切服/切节点分叉后 `upstreamToken` 泄露与绕过**：维护 `upstreamTokens` 二级索引（拦截裸传旧上游 Token 返回 `401`），并在反代与直连响应（`DirectStreamUrl`、`TranscodingUrl`、`DeliveryUrl`、`Location` 与播放列表）中全量替换回 `clientToken`。
+  - **高/中危加固（Go 主控/从机）**：
+    - **`asset_cache` SingleFlight 隐私保护**：非 `public` 带 `tag` 图片落盘私有槽时不再通过共享 `flight` 分发给并发等待用户；多行 `Cache-Control` / `Vary` 全量校验；BYPASS/超大对象/错误立即释放等待队列。
+    - **路径规范化与下载拦截统一**：`normalizeEmbyRelativePath` 补齐 `path.Clean` 与循环剥离前缀，`isEmbyDownloadRequest` 补齐 `/Items/*/File` 与 `/Sync/JobItems/*/File`；安全墙拒绝重复 `/emby/emby/` 前缀、扩充管理只读拦截（`/Users/Query`、`/Sessions`、`/Library/VirtualFolders` 等）并校验 `DELETE /Videos/ActiveEncodings` 的 `DeviceId` 归属。
+    - **动态能力 URL 持久化归属**：`dynamicCapabilityClaims` 内嵌签名 `ShareUserID` / `ShareTokenHash`，重启或内存映射淘汰后仍严格执行封禁、配额与限速。
+    - **2FA 与审计加固**：临时密钥下禁止开启 2FA 防重启锁死（新增 `storedCredentialSecretStable()` 统一修复仅配 `MERIDIAN_SECRET_KEY` 时的 TG / ACME 校验）；补齐 `/api/account/totp/*`、`PUT /api/account`、`/api/me/password` 防爆破限流与失败审计；关闭 TG 告警开关强制触发告警；审计 `LIKE` 查询转义通配符、限制 `limit` 并改为有界异步推送队列。
+    - **剧集/季未看集数聚合与可靠性修复**：跨服季已看数优先走 `seasonBySeriesKey`、手动标记整部剧/季不再泄露上游 `UnplayedItemCount`、`series:*` 映射按 `tmdb > imdb > name` 优先合并；修复 `redeem_codes` 误清未落盘流量、`site_keepalive` DNS-Pinning 解包、`edge_agent` DNS 失败 fail-closed 与 WS KeepAlive/取消、`Views` >1 MiB 截断、`backup_restore` 补检 `edge-tls/` 与 `requestRestart()`。
+  - **Cloudflare Workers 主控加固**：
+    - 同步移植分享端 Emby 安全权限墙并收紧专属入口无 Token 请求；`/dm/*` 限 `GET/HEAD` 并与反代统一剥离 `Set-Cookie` + 加 `CSP: sandbox`；补齐数值化 IPv4/IPv6 SSRF 防护（RFC1918、`100.64.0.0/10`、`fc00::/7`、`::ffff:127.0.0.1` 等）；修复改密错误返回 `403` 防误登出、管理员登录不再被 `/api/me/login` 404 锁死、`/api/me/redeem` 限流、强制校验 JWT `fp` 与 Bearer 独占鉴权、用户名/专属前缀冲突校验与 `edge_revoked_sessions` 撤销同步。
+  - **Vue 3 前端修复**：
+    - 新增共享 `modalStack` 协调多层 `UiDialog` / `UiDrawer` 滚动锁与顶层 `Escape`；`AccountView` 恢复码展示步骤禁用误触关闭、关闭弹窗清空密码与密钥、`<UiSwitch>` 改用 `@update:model-value`、识别 `cf-master` 模式提示不支持项；`AuthView` 卡密开号直切 `share` 身份并清空密码；补齐空值保护、后台轮询可见性检查、发布链接 `https://` 校验、72 字节密码上限及悬浮保存栏显示范围。
+
 ## v1.13.7
 
 - **分享端 Emby 安全权限墙（防篡改总账号与危险管理接口）**：

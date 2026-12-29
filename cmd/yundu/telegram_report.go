@@ -223,7 +223,7 @@ func (d *DB) telegramReportSettings() (telegramReportStoredSettings, error) {
 	stored.Bot = &bot
 	stored.Enabled = enabled == 1
 	stored.Configured = stored.BotTokenCiphertext != "" && stored.ChatID != ""
-	stored.SecretStable = !jwtSecretEphemeral
+	stored.SecretStable = storedCredentialSecretStable()
 	stored.TelegramReportSettings, err = normalizeTelegramReportSettings(stored.TelegramReportSettings)
 	return stored, err
 }
@@ -590,7 +590,7 @@ func (a *App) handleTelegramReport(w http.ResponseWriter, r *http.Request) {
 			ciphertext, replaceToken = "", true
 		}
 		if strings.TrimSpace(input.BotToken) != "" {
-			if jwtSecretEphemeral {
+			if !storedCredentialSecretStable() {
 				a.jsonErr(w, http.StatusConflict, "当前 JWT_SECRET 不是持久密钥，无法安全保存 Telegram Bot Token；请先配置稳定密钥")
 				return
 			}

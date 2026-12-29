@@ -359,6 +359,11 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			stripPanelSessionSetCookies(resp.Header)
 			prefixPathIngressResponse(resp, effectivePrefix, target.Path)
 			if resp.Request != nil {
+				if diverged, ok := shareDivergedTokenPairFromContext(resp.Request.Context()); ok && diverged.upstreamToken != "" && diverged.clientToken != "" {
+					scrubDivergedTokenFromProxyResponse(resp, diverged.upstreamToken, diverged.clientToken)
+				}
+			}
+			if resp.Request != nil {
 				if capture, _ := resp.Request.Context().Value(shareLoginCaptureKey{}).(*shareLoginCapture); capture != nil && resp.StatusCode == http.StatusOK && resp.Body != nil {
 					resp.Body = &shareLoginLimitedBody{
 						rc:      resp.Body,
@@ -630,12 +635,18 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				edgeFullSession.rewriteUpstreamUserID(r)
 				if edgeFullSession.hasDivergedUpstreamToken() {
 					r = r.WithContext(withShareDivergedTokenPair(r.Context(), edgeFullSession.clientToken, edgeFullSession.upstreamToken))
+					if isDivergedTokenScrubPath(r.URL.Path) {
+						r.Header.Set("Accept-Encoding", "identity")
+					}
 				}
 			} else {
 				pm.shares.applyUpstreamToken(r, shareSessionHash)
 				pm.shares.applyUpstreamUserID(r, shareSessionHash)
 				if cTok, uTok, diverged := pm.shares.sessionDivergedTokenPair(shareSessionHash); diverged {
 					r = r.WithContext(withShareDivergedTokenPair(r.Context(), cTok, uTok))
+					if isDivergedTokenScrubPath(r.URL.Path) {
+						r.Header.Set("Accept-Encoding", "identity")
+					}
 				}
 			}
 			if observe := pm.shares.preparePlaybackTitleReport(inst, shareSessionHash, r); observe != nil {
@@ -661,12 +672,51 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				return
 			}
 		}
-		if pm.shares != nil && shareLogin == nil && (shareUser != nil || shareSessionHash != "") {
-			if pm.shares.enforceEmbySecurityGuard(w, r, site, shareUser, requestLogEntry.ClientIP) {
-				return
+		if pm.shares != nil && shareLogin == nil {
+			_, isPersonalRoute := shareRouteUserFromContext(r.Context())
+			if shareUser != nil || shareSessionHash != "" || isPersonalRoute {
+				if pm.shares.enforceEmbySecurityGuard(w, r, site, shareUser, shareSessionHash, requestLogEntry.ClientIP) {
+					return
+				}
 			}
 		}
 		if isReservedDynamicRoute(r.URL.Path) {
+			if shareUser == nil && pm.shares != nil && dynamicIssuer != nil {
+				if uid, tokHash, ok := pm.shares.capabilityOwnerFromSignedToken(r.URL.Path, site.ID, dynamicIssuer.key); ok {
+					now := time.Now()
+					pm.shares.mu.RLock()
+					st := pm.shares.users[uid]
+					reason := ""
+					if st == nil {
+						reason = "revoked"
+					} else {
+						reason = st.blockReasonLocked(now)
+					}
+					if reason == "" && tokHash != "" {
+						entry, exists := pm.shares.sessions[tokHash]
+						if !exists || entry.userID != uid || entry.siteID != site.ID {
+							reason = "revoked"
+						}
+					}
+					if reason == "" && st != nil {
+						if _, allowed := st.sites[site.ID]; !allowed {
+							reason = "site"
+						}
+					}
+					pm.shares.mu.RUnlock()
+					if reason != "" {
+						msg := shareBlockMessage(reason)
+						if reason == "revoked" {
+							msg = "登录已失效，请重新登录"
+						}
+						writeShareJSONError(w, http.StatusUnauthorized, msg)
+						return
+					}
+					shareUser = st
+					shareSessionHash = tokHash
+					trafficMeter.setShareUser(shareUser)
+				}
+			}
 			var rw http.ResponseWriter
 			if speedLimitBytes > 0 {
 				rw = &rateLimitedWriter{
@@ -747,10 +797,6 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			r = r.WithContext(context.WithValue(r.Context(), pingCacheRequestContextKey{}, route))
 		}
 		cacheTarget := upstreamTargetForRequest(r, target, playbackTarget)
-		if isRedirectMode {
-			cacheTarget = target
-		}
-
 		if isRedirectMode {
 			cacheTarget = target
 		}

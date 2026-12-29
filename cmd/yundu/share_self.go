@@ -445,6 +445,12 @@ func (a *App) handleShareSelf(w http.ResponseWriter, r *http.Request) {
 			a.jsonErr(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		pwKey := "me_pw|" + requestClientKey(r, a.trustedProxies)
+		now := time.Now()
+		if allowed, retryAfter := a.limiter().allow(pwKey, now); !allowed {
+			a.authRateLimitErr(w, "尝试次数过多，请稍后再试", retryAfter)
+			return
+		}
 		var req struct {
 			Current string `json:"current_password"` // #nosec G117 -- request-only credential DTO.
 			Next    string `json:"new_password"`     // #nosec G117 -- request-only credential DTO.
@@ -455,9 +461,14 @@ func (a *App) handleShareSelf(w http.ResponseWriter, r *http.Request) {
 		}
 		var hash string
 		if err := a.db.db.QueryRow(`SELECT password_hash FROM share_users WHERE id=?`, user.ID).Scan(&hash); err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Current)) != nil {
+			if blocked, retryAfter := a.limiter().recordFailure(pwKey, now); blocked {
+				a.authRateLimitErr(w, "尝试次数过多，请稍后再试", retryAfter)
+				return
+			}
 			a.jsonErr(w, http.StatusBadRequest, "当前密码不正确")
 			return
 		}
+		a.limiter().reset(pwKey)
 		if len([]rune(req.Next)) < 4 || len(req.Next) > 72 {
 			a.jsonErr(w, http.StatusBadRequest, "新密码需要 4–72 个字符")
 			return

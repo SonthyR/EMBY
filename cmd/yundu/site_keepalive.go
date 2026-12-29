@@ -2127,6 +2127,13 @@ func (m *siteKeepAliveManager) openKeepAliveStream(
 		var pinnedTr *http.Transport
 		var resp *http.Response
 		_, isStdTransport := client.Transport.(*http.Transport)
+		if !isStdTransport {
+			if et, ok := client.Transport.(*edgeEgressTransport); ok && et != nil {
+				if _, hasEdgeTarget := ctx.Value(edgeEgressTargetContextKey{}).(edgeEgressTarget); !hasEdgeTarget {
+					isStdTransport = true
+				}
+			}
+		}
 		if !sameOrigin && originIsPublic && (client.Transport == nil || isStdTransport) {
 			if normalized, normErr := normalizeDynamicURL(cur.String()); normErr == nil {
 				if localIPs, ipErr := snapshotDynamicInterfaceIPs(net.InterfaceAddrs); ipErr == nil {

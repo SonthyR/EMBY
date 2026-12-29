@@ -1191,7 +1191,7 @@ func (site *imageCacheSite) serve(w http.ResponseWriter, r *http.Request, primar
 			var candidate *imageCacheEntry
 			defer func() {
 				finishNow := site.runtime.currentTime()
-				if candidate != nil && (isCustomPoster || assetCacheHasPublicDirective(candidate.header.Get("Cache-Control"))) {
+				if candidate != nil && (isCustomPoster || assetCacheHasPublicDirective(strings.Join(candidate.header.Values("Cache-Control"), ","))) {
 					site.finishFlight(sharedKey, flight, candidate, finishNow)
 					return
 				}

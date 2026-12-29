@@ -44,6 +44,7 @@ function resetMFA() {
   mfaToken.value = ''
   mfaUsername.value = ''
   mfaCode.value = ''
+  form.password = ''
   useRecoveryCode.value = false
   error.value = ''
 }
@@ -92,7 +93,10 @@ async function submit() {
     try {
       await redeemApi.register(code, username, form.password)
       toast.success('账号已开通，正在进入自助页')
-      await checkSession()
+      form.password = ''
+      session.role = 'share'
+      session.username = username
+      session.phase = 'ready'
     } catch (err) {
       if (err instanceof ApiError && err.status === 429 && err.retryAfter) startCountdown(err.retryAfter)
       error.value = err instanceof Error ? err.message : '开号失败'
@@ -118,6 +122,7 @@ async function submit() {
       if (result.mfaRequired && result.mfaToken) {
         mfaToken.value = result.mfaToken
         mfaUsername.value = result.username || username
+        form.password = ''
         mfaCode.value = ''
         useRecoveryCode.value = false
       }

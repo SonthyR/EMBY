@@ -279,6 +279,8 @@ func (a *App) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 		// Return the normalized persisted value (including the current legacy
 		// offset compatibility field) so clients immediately render the same
 		// timezone the server will use for trends, logs, and scheduling.
+		_, actor, _ := a.authenticatedSession(r)
+		a.recordAdminAudit(r, actor, "system", "system_settings_updated", "system", "更新全局系统设置", "success", "")
 		a.jsonOK(w, a.db.currentSystemSettings())
 	default:
 		w.Header().Set("Allow", "GET, POST")

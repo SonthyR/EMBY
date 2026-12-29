@@ -367,7 +367,7 @@ test('CF Master client branding: API, share vs all scope, icon intercept & 115 d
       env,
     )
     assert.equal(shareLogin.status, 200)
-    const shareLoginJson = (await shareLogin.json()) as { ServerName: string; User: { PrimaryImageTag: string } }
+    const shareLoginJson = (await shareLogin.json()) as { AccessToken: string; ServerName: string; User: { PrimaryImageTag: string } }
     assert.equal(shareLoginJson.ServerName, '云渡CF影院')
     assert.equal(shareLoginJson.User.PrimaryImageTag, upJson.icon_hash)
 
@@ -384,8 +384,11 @@ test('CF Master client branding: API, share vs all scope, icon intercept & 115 d
     assert.equal(directAvatar.status, 200)
     assert.equal(directAvatar.headers.get('Content-Type'), 'image/png')
 
-    // 115 video playback on /alice still 307-offloads directly to Edge VPS
-    const playResp = await handleRequest(new Request('https://master.example.com/alice/emby/Videos/99/stream.mkv') as WorkerRequest, env)
+    // 115 video playback on /alice still 307-offloads directly to Edge VPS (authenticated share session)
+    const playResp = await handleRequest(
+      new Request(`https://master.example.com/alice/emby/Videos/99/stream.mkv?api_key=${encodeURIComponent(shareLoginJson.AccessToken)}`) as WorkerRequest,
+      env,
+    )
     assert.equal(playResp.status, 307)
     assert.ok(playResp.headers.get('Location')?.startsWith('https://jp.edge.example:18443/_yundu/p/'))
   } finally {

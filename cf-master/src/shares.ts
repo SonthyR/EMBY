@@ -139,11 +139,44 @@ export async function buildShareLoginCard(env: Env, u: ShareUserRow, origin: str
   return `🎬 云渡 Emby 观影账号\n\n服务器地址：${url}\n用户名：${u.username}\n密码：${pw}\n有效期：${exp}\n流量额度：${quota}\n自助切服与查询：${origin}/#/me`
 }
 
+async function ensureUniqueRoutePrefix(env: Env, prefix: string, excludeUserId = 0): Promise<boolean> {
+  if (!prefix) return true
+  const siteDup = await env.DB.prepare('SELECT id FROM sites WHERE LOWER(path_prefix)=LOWER(?)').bind(prefix).first()
+  if (siteDup) return false
+  const userDup = await env.DB.prepare('SELECT id FROM share_users WHERE LOWER(route_prefix)=LOWER(?) AND id<>?')
+    .bind(prefix, excludeUserId)
+    .first()
+  return !userDup
+}
+
+async function generateUniqueRoutePrefix(env: Env): Promise<string> {
+  for (let i = 0; i < 8; i++) {
+    const candidate = `/${randomHex(3)}`
+    if (await ensureUniqueRoutePrefix(env, candidate)) return candidate
+  }
+  return `/${randomHex(5)}`
+}
+
+async function isShareUsernameTaken(env: Env, username: string, excludeUserId = 0): Promise<boolean> {
+  const adminDup = await env.DB.prepare('SELECT id FROM users WHERE LOWER(username)=LOWER(?)').bind(username).first()
+  if (adminDup) return true
+  const shareDup = await env.DB.prepare('SELECT id FROM share_users WHERE LOWER(username)=LOWER(?) AND id<>?')
+    .bind(username, excludeUserId)
+    .first()
+  return Boolean(shareDup)
+}
+
 async function revokeAllShareSessions(env: Env, userId: number): Promise<number> {
   const sess = await env.DB.prepare('SELECT token_hash, egress_node_id FROM share_user_sessions WHERE share_user_id=?')
     .bind(userId)
     .all<{ token_hash: string; egress_node_id: number }>()
-  await env.DB.prepare('DELETE FROM share_user_sessions WHERE share_user_id=?').bind(userId).run()
+  const nowMs = Date.now()
+  await env.DB.batch([
+    ...sess.results.map(s =>
+      env.DB.prepare('INSERT OR REPLACE INTO edge_revoked_sessions(token_hash, revoked_at_ms) VALUES(?, ?)').bind(s.token_hash, nowMs),
+    ),
+    env.DB.prepare('DELETE FROM share_user_sessions WHERE share_user_id=?').bind(userId),
+  ])
   for (const s of sess.results) {
     if (s.egress_node_id > 0) await pushEdgeCtrl(env, s.egress_node_id, 'revoke_session', { rv: s.token_hash })
   }
@@ -174,12 +207,17 @@ export async function handleShareAdminOwner(req: WorkerRequest, env: Env): Promi
     }
     const body = await readJsonBody<{ username?: string; password?: string; route_prefix?: string }>(req)
     const username = String(body.username || 'owner').trim()
+    if (!username || /\s/.test(username) || username.length > 64) return jsonErr(400, '用户名无效')
+    if (await isShareUsernameTaken(env, username)) return jsonErr(409, '用户名已存在或与管理员重名')
     const password = String(body.password || '') || generateSharePassword(10)
     let routePrefix = ''
     try {
-      routePrefix = body.route_prefix ? normalizePathPrefix(String(body.route_prefix)) : `/${randomHex(3)}`
+      routePrefix = body.route_prefix ? normalizePathPrefix(String(body.route_prefix)) : await generateUniqueRoutePrefix(env)
     } catch (err) {
       return jsonErr(400, err instanceof Error ? err.message : '专属后缀无效')
+    }
+    if (body.route_prefix && !(await ensureUniqueRoutePrefix(env, routePrefix))) {
+      return jsonErr(409, '专属后缀已被占用')
     }
     const pwHash = await hashPassword(password)
     const pwCipher = await encryptSecret(password, env.JWT_SECRET)
@@ -215,14 +253,16 @@ export async function handleShareUsers(req: WorkerRequest, env: Env): Promise<Re
     }
     let routePrefix = ''
     try {
-      routePrefix = body.route_prefix ? normalizePathPrefix(String(body.route_prefix)) : `/${randomHex(3)}`
+      routePrefix = body.route_prefix ? normalizePathPrefix(String(body.route_prefix)) : await generateUniqueRoutePrefix(env)
     } catch (err) {
       return jsonErr(400, err instanceof Error ? err.message : '专属后缀无效')
     }
+    if (body.route_prefix && !(await ensureUniqueRoutePrefix(env, routePrefix))) {
+      return jsonErr(409, '专属后缀已被占用')
+    }
     const expiresAt = String(body.expires_at || '').trim()
     if (!isValidDateString(expiresAt)) return jsonErr(400, '到期日期格式应为 YYYY-MM-DD')
-    const dupUser = await env.DB.prepare('SELECT id FROM share_users WHERE LOWER(username)=LOWER(?)').bind(username).first()
-    if (dupUser) return jsonErr(409, '用户名已存在')
+    if (await isShareUsernameTaken(env, username)) return jsonErr(409, '用户名已存在或与管理员重名')
 
     const enabled = body.enabled === undefined ? 1 : body.enabled ? 1 : 0
     const allSites = body.all_sites ? 1 : 0
@@ -275,12 +315,17 @@ export async function handleShareUserByID(req: WorkerRequest, env: Env, id: numb
     if (req.method === 'PUT') {
       const body = await readJsonBody<Record<string, unknown>>(req)
       const username = String(body.username ?? user.username).trim() || user.username
+      if (!username || /\s/.test(username) || username.length > 64) return jsonErr(400, '用户名无效')
+      if (await isShareUsernameTaken(env, username, id)) return jsonErr(409, '用户名已存在或与管理员重名')
       let routePrefix = user.route_prefix
       if (body.route_prefix !== undefined) {
         try {
           routePrefix = normalizePathPrefix(String(body.route_prefix))
         } catch (err) {
           return jsonErr(400, err instanceof Error ? err.message : '专属后缀无效')
+        }
+        if (routePrefix && !(await ensureUniqueRoutePrefix(env, routePrefix, id))) {
+          return jsonErr(409, '专属后缀已被占用')
         }
       }
       const expiresAt = String(body.expires_at ?? user.expires_at).trim()
@@ -768,12 +813,18 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
     if (!rl.allowed) return jsonOK({ error: '登录失败次数过多，请稍后再试', retry_after_seconds: rl.retryAfterSec }, 429)
 
     const body = await readJsonBody<{ username?: string; password?: string }>(req)
+    const rawName = String(body.username || '').trim()
     const u = await env.DB.prepare('SELECT * FROM share_users WHERE LOWER(username)=LOWER(?)')
-      .bind(String(body.username || '').trim())
+      .bind(rawName)
       .first<ShareUserRow>()
     if (!u) {
-      const fail = await recordAuthFailure(env, rlKey)
-      if (fail.blocked) return jsonOK({ error: '登录失败次数过多，请稍后再试', retry_after_seconds: fail.retryAfterSec }, 429)
+      // Do not increment share login lockout when the username matches an admin
+      // account so unified login fallback cannot lock out the administrator.
+      const isAdminName = await env.DB.prepare('SELECT id FROM users WHERE LOWER(username)=LOWER(?)').bind(rawName).first()
+      if (!isAdminName) {
+        const fail = await recordAuthFailure(env, rlKey)
+        if (fail.blocked) return jsonOK({ error: '登录失败次数过多，请稍后再试', retry_after_seconds: fail.retryAfterSec }, 429)
+      }
       return jsonOK({ error: 'not a share account', share_account: false }, 404)
     }
     if (!(await verifyPassword(String(body.password || ''), u.password_hash))) {
@@ -812,6 +863,7 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
     const allowedSites = await listOrderedUserSites(env, user)
     const allowedSet = new Set(allowedSites.map(s => s.id))
     const ids = Array.isArray(body.site_ids) ? Array.from(new Set(body.site_ids.map(Number).filter(n => allowedSet.has(n)))) : []
+    let revokedCount = 0
     if (ids.length > 0) {
       await env.DB.batch(
         ids.map((sid, idx) =>
@@ -827,14 +879,21 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
         .bind(user.id, primarySiteId)
         .all<{ token_hash: string; egress_node_id: number }>()
       if (stale.results.length > 0) {
-        await env.DB.prepare('DELETE FROM share_user_sessions WHERE share_user_id=? AND site_id<>?').bind(user.id, primarySiteId).run()
+        revokedCount = stale.results.length
+        const nowMs = Date.now()
+        await env.DB.batch([
+          ...stale.results.map(s =>
+            env.DB.prepare('INSERT OR REPLACE INTO edge_revoked_sessions(token_hash, revoked_at_ms) VALUES(?, ?)').bind(s.token_hash, nowMs),
+          ),
+          env.DB.prepare('DELETE FROM share_user_sessions WHERE share_user_id=? AND site_id<>?').bind(user.id, primarySiteId),
+        ])
         for (const s of stale.results) {
           if (s.egress_node_id > 0) await pushEdgeCtrl(env, s.egress_node_id, 'revoke_session', { rv: s.token_hash })
         }
       }
     }
     const payload = await buildShareSelfPayload(env, user, origin)
-    return jsonOK({ ...payload, revoked: 0, draining: 0, seamless: 1 })
+    return jsonOK({ ...payload, revoked: revokedCount, draining: 0, seamless: revokedCount === 0 ? 1 : 0 })
   }
   if (sub === 'kick' && req.method === 'POST') {
     const revoked = await revokeAllShareSessions(env, user.id)
@@ -846,15 +905,24 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
       .bind(user.id, sid)
       .first<{ token_hash: string; egress_node_id: number }>()
     if (!row) return jsonErr(404, '会话不存在')
-    await env.DB.prepare('DELETE FROM share_user_sessions WHERE token_hash=?').bind(sid).run()
+    await env.DB.batch([
+      env.DB.prepare('INSERT OR REPLACE INTO edge_revoked_sessions(token_hash, revoked_at_ms) VALUES(?, ?)').bind(sid, Date.now()),
+      env.DB.prepare('DELETE FROM share_user_sessions WHERE token_hash=?').bind(sid),
+    ])
     if (row.egress_node_id > 0) await pushEdgeCtrl(env, row.egress_node_id, 'revoke_session', { rv: sid })
     return jsonOK({ revoked: true })
   }
   if (sub === 'password' && req.method === 'POST') {
+    const rlKey = `share_pw|${clientIPFromRequest(req)}`
+    const rl = await checkAuthRateLimit(env, rlKey)
+    if (!rl.allowed) return jsonOK({ error: '尝试次数过多，请稍后再试', retry_after_seconds: rl.retryAfterSec }, 429)
     const body = await readJsonBody<{ current_password?: string; new_password?: string }>(req)
     if (!(await verifyPassword(String(body.current_password || ''), user.password_hash))) {
-      return jsonErr(401, '当前密码不正确')
+      const fail = await recordAuthFailure(env, rlKey)
+      if (fail.blocked) return jsonOK({ error: '尝试次数过多，请稍后再试', retry_after_seconds: fail.retryAfterSec }, 429)
+      return jsonErr(403, '当前密码不正确')
     }
+    await resetAuthRateLimit(env, rlKey)
     const nextPw = String(body.new_password || '')
     if (nextPw.length < 4 || nextPw.length > 128) return jsonErr(400, '新密码长度应为 4–128 位')
     const pwHash = await hashPassword(nextPw)
@@ -872,12 +940,20 @@ export async function handleShareSelf(req: WorkerRequest, env: Env, sub: string)
   }
   if (sub === 'redeem' && req.method === 'POST') {
     if (user.enabled === 0) return jsonErr(403, '账号已停用，无法兑换续期码')
+    const rlKey = `share_redeem|${clientIPFromRequest(req)}`
+    const rl = await checkAuthRateLimit(env, rlKey)
+    if (!rl.allowed) return jsonOK({ error: '尝试次数过多，请稍后再试', retry_after_seconds: rl.retryAfterSec }, 429)
     const body = await readJsonBody<{ code?: string }>(req)
     const code = String(body.code || '').trim().toUpperCase()
     const item = await env.DB.prepare(`SELECT * FROM share_redeem_codes WHERE code=? AND status='unused' AND kind='renew'`)
       .bind(code)
       .first<Record<string, unknown>>()
-    if (!item) return jsonErr(400, '续期兑换码无效或已使用')
+    if (!item) {
+      const fail = await recordAuthFailure(env, rlKey)
+      if (fail.blocked) return jsonOK({ error: '尝试次数过多，请稍后再试', retry_after_seconds: fail.retryAfterSec }, 429)
+      return jsonErr(400, '续期兑换码无效或已使用')
+    }
+    await resetAuthRateLimit(env, rlKey)
     if (isDateExpired(String(item.expires_at || ''))) return jsonErr(400, '该兑换码已过使用期限')
 
     // Atomically claim the code before applying benefits.

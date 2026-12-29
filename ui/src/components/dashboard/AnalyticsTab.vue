@@ -267,7 +267,7 @@ function userQuotaPercent(used: number, quota: number): number {
                       />
                     </div>
                   </td>
-                  <td class="num">{{ u.share_percent.toFixed(1) }}%</td>
+                  <td class="num">{{ Number(u.share_percent ?? 0).toFixed(1) }}%</td>
                 </tr>
               </tbody>
             </table>

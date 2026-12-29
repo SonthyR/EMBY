@@ -1,14 +1,15 @@
 import { sealEdgeEgressTicket } from './crypto.ts'
-import { getEdgeNodeWithToken } from './edges.ts'
-import { joinOriginPath, jsonErr, jsonOK, normalizeTargetUrl, readJsonBody } from './http.ts'
+import { edgeNodeOnlineWindowSec, getEdgeNodeWithToken } from './edges.ts'
+import { isIsoOnline, joinOriginPath, jsonErr, jsonOK, normalizeTargetUrl, readJsonBody } from './http.ts'
 import { shareUserStatus } from './shares.ts'
 import type { Env, ShareUserRow } from './types.ts'
 import { EDGE_EGRESS_MARKER_HEADER, EDGE_EGRESS_PATH, EDGE_EGRESS_TICKET_HEADER } from './types.ts'
 
 export async function handleDanmakuSources(req: Request, env: Env): Promise<Response> {
   if (req.method === 'GET') {
+    const onlineWindow = edgeNodeOnlineWindowSec(env)
     const rows = await env.DB.prepare(
-      `SELECT d.*, COALESCE(e.name,'') AS egress_name, COALESCE(e.last_seen_at,'') AS egress_last_seen
+      `SELECT d.*, COALESCE(e.name,'') AS egress_name, COALESCE(e.enabled,0) AS egress_enabled, COALESCE(e.last_seen_at,'') AS egress_last_seen
        FROM danmaku_sources d LEFT JOIN edge_nodes e ON e.id=d.egress_node_id ORDER BY d.sort_order ASC, d.id ASC`,
     ).all<Record<string, unknown>>()
     return jsonOK(
@@ -18,7 +19,7 @@ export async function handleDanmakuSources(req: Request, env: Env): Promise<Resp
         upstream_url: String(r.upstream_url),
         egress_node_id: Number(r.egress_node_id),
         egress_name: String(r.egress_name || ''),
-        egress_online: Boolean(r.egress_last_seen),
+        egress_online: Number(r.egress_enabled) === 1 && isIsoOnline(String(r.egress_last_seen || ''), onlineWindow),
         enabled: Number(r.enabled) === 1,
         sort_order: Number(r.sort_order || 0),
         note: String(r.note || ''),
@@ -183,6 +184,9 @@ export async function handleDanmakuProxy(req: Request, env: Env): Promise<Respon
     h: new URL(src.upstream_url).host,
     exp: Math.floor(Date.now() / 1000) + 120,
   })
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return jsonErr(405, '弹幕代理仅支持 GET/HEAD 请求')
+  }
   const upstreamResp = await fetch(`${edge.publicURL.replace(/\/+$/, '')}${EDGE_EGRESS_PATH}`, {
     method: req.method,
     headers: { [EDGE_EGRESS_TICKET_HEADER]: sealed, Accept: req.headers.get('Accept') || '*/*' },
@@ -190,5 +194,8 @@ export async function handleDanmakuProxy(req: Request, env: Env): Promise<Respon
   })
   const respHeaders = new Headers(upstreamResp.headers)
   respHeaders.delete(EDGE_EGRESS_MARKER_HEADER)
+  respHeaders.delete('Set-Cookie')
+  respHeaders.delete('Set-Cookie2')
+  respHeaders.set('Content-Security-Policy', "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'")
   return new Response(upstreamResp.body, { status: upstreamResp.status, headers: respHeaders })
 }

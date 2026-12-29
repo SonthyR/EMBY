@@ -9,8 +9,47 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+type adminSecurityTGMsg struct {
+	botToken string
+	chatID   string
+	message  string
+}
+
+var (
+	adminSecurityTGOnce sync.Once
+	adminSecurityTGCh   chan adminSecurityTGMsg
+)
+
+func enqueueAdminSecurityTG(msg adminSecurityTGMsg) {
+	adminSecurityTGOnce.Do(func() {
+		adminSecurityTGCh = make(chan adminSecurityTGMsg, 64)
+		go func() {
+			for item := range adminSecurityTGCh {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				if err := sendTelegramReport(ctx, item.botToken, item.chatID, item.message); err != nil {
+					log.Printf("admin security TG alert failed: %v", err)
+				}
+				cancel()
+			}
+		}()
+	})
+	select {
+	case adminSecurityTGCh <- msg:
+	default:
+		log.Printf("admin security TG alert queue full, dropping alert")
+	}
+}
+
+func escapeSQLiteLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
 
 const (
 	adminAuditMaxRows          = 2000
@@ -154,8 +193,9 @@ func (d *DB) ListAdminAuditLogs(category, status, query string, limit, offset in
 	}
 	query = strings.TrimSpace(query)
 	if query != "" {
-		like := "%" + query + "%"
-		where = append(where, "(actor LIKE ? OR action LIKE ? OR target LIKE ? OR detail LIKE ? OR client_ip LIKE ? OR client_region LIKE ?)")
+		query = truncateAuditText(query, 128)
+		like := "%" + escapeSQLiteLike(query) + "%"
+		where = append(where, "(actor LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' OR target LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\' OR client_ip LIKE ? ESCAPE '\\' OR client_region LIKE ? ESCAPE '\\')")
 		args = append(args, like, like, like, like, like, like)
 	}
 	clause := ""
@@ -187,14 +227,15 @@ func (d *DB) ListAdminAuditLogs(category, status, query string, limit, offset in
 	return items, total, rows.Err()
 }
 
-func (d *DB) GetAdminSecuritySettings() (AdminSecuritySettings, error) {
+func (d *DB) getAdminSecuritySettingsWithTG() (AdminSecuritySettings, telegramReportStoredSettings, error) {
 	out := AdminSecuritySettings{
 		TGNotifyLogin:       true,
 		TGNotifyLoginFailed: true,
 		TGNotifySensitive:   true,
 	}
+	var stored telegramReportStoredSettings
 	if d == nil || d.db == nil {
-		return out, nil
+		return out, stored, nil
 	}
 	var login, failed, sensitive int
 	err := d.db.QueryRow(`
@@ -202,19 +243,25 @@ func (d *DB) GetAdminSecuritySettings() (AdminSecuritySettings, error) {
 		FROM admin_security_settings
 		WHERE id=1`).Scan(&login, &failed, &sensitive)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return out, err
+		return out, stored, err
 	}
 	if err == nil {
 		out.TGNotifyLogin = login != 0
 		out.TGNotifyLoginFailed = failed != 0
 		out.TGNotifySensitive = sensitive != 0
 	}
-	if stored, tgErr := d.telegramReportSettings(); tgErr == nil && stored.Configured {
-		if (stored.Enabled || (stored.Bot != nil && stored.Bot.Enabled)) && strings.TrimSpace(stored.ChatID) != "" && stored.BotTokenCiphertext != "" {
+	if s, tgErr := d.telegramReportSettings(); tgErr == nil {
+		stored = s
+		if s.Configured && (s.Enabled || (s.Bot != nil && s.Bot.Enabled)) && strings.TrimSpace(s.ChatID) != "" && s.BotTokenCiphertext != "" {
 			out.TelegramConfigured = true
 		}
 	}
-	return out, nil
+	return out, stored, nil
+}
+
+func (d *DB) GetAdminSecuritySettings() (AdminSecuritySettings, error) {
+	out, _, err := d.getAdminSecuritySettingsWithTG()
+	return out, err
 }
 
 func (d *DB) SaveAdminSecuritySettings(in AdminSecuritySettings) (AdminSecuritySettings, error) {
@@ -336,7 +383,7 @@ func (a *App) sendAdminSecurityTelegramAlert(entry AdminAuditLog, notifyLevel st
 	if a == nil || a.db == nil || notifyLevel == "" {
 		return
 	}
-	cfg, err := a.db.GetAdminSecuritySettings()
+	cfg, stored, err := a.db.getAdminSecuritySettingsWithTG()
 	if err != nil {
 		return
 	}
@@ -361,25 +408,18 @@ func (a *App) sendAdminSecurityTelegramAlert(entry AdminAuditLog, notifyLevel st
 	default:
 		return
 	}
-	stored, err := a.db.telegramReportSettings()
-	if err != nil || !stored.Configured {
-		return
-	}
-	if !stored.Enabled && (stored.Bot == nil || !stored.Bot.Enabled) {
+	if !cfg.TelegramConfigured {
 		return
 	}
 	botToken, err := decryptTelegramBotToken(stored.BotTokenCiphertext)
 	if err != nil || strings.TrimSpace(botToken) == "" || strings.TrimSpace(stored.ChatID) == "" {
 		return
 	}
-	msg := formatAuditTelegramMessage(entry, notifyLevel)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if sendErr := sendTelegramReport(ctx, botToken, stored.ChatID, msg); sendErr != nil {
-			log.Printf("admin security TG alert failed: %v", sendErr)
-		}
-	}()
+	enqueueAdminSecurityTG(adminSecurityTGMsg{
+		botToken: botToken,
+		chatID:   stored.ChatID,
+		message:  formatAuditTelegramMessage(entry, notifyLevel),
+	})
 }
 
 // recordAdminAudit persists an audit entry and dispatches a Telegram alert when
@@ -429,6 +469,12 @@ func (a *App) handleSecurityAuditLogs(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
 	offset := 0
 	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
@@ -469,6 +515,7 @@ func (a *App) handleSecuritySettings(w http.ResponseWriter, r *http.Request) {
 			a.jsonErr(w, http.StatusBadRequest, "invalid request")
 			return
 		}
+		prev, _ := a.db.GetAdminSecuritySettings()
 		saved, err := a.db.SaveAdminSecuritySettings(AdminSecuritySettings{
 			TGNotifyLogin:       req.TGNotifyLogin,
 			TGNotifyLoginFailed: req.TGNotifyLoginFailed,
@@ -480,7 +527,15 @@ func (a *App) handleSecuritySettings(w http.ResponseWriter, r *http.Request) {
 		}
 		_, actor, _ := a.authenticatedSession(r)
 		detail := fmt.Sprintf("登录提醒:%v 失败告警:%v 敏感操作:%v", saved.TGNotifyLogin, saved.TGNotifyLoginFailed, saved.TGNotifySensitive)
-		a.recordAdminAudit(r, actor, "security", "security_settings_updated", "telegram", detail, "success", "")
+		notifyLevel := ""
+		status := "success"
+		if (prev.TGNotifyLogin && !saved.TGNotifyLogin) ||
+			(prev.TGNotifyLoginFailed && !saved.TGNotifyLoginFailed) ||
+			(prev.TGNotifySensitive && !saved.TGNotifySensitive) {
+			notifyLevel = "recovery"
+			status = "warning"
+		}
+		a.recordAdminAudit(r, actor, "security", "security_settings_updated", "telegram", detail, status, notifyLevel)
 		a.jsonOK(w, saved)
 	default:
 		w.Header().Set("Allow", "GET, PUT")

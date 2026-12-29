@@ -160,6 +160,10 @@ func TestV1137QRSvgEncoder(t *testing.T) {
 }
 
 func TestV1137AdminTOTPAndAuditLifecycle(t *testing.T) {
+	prevEphemeral := jwtSecretEphemeral
+	jwtSecretEphemeral = false
+	defer func() { jwtSecretEphemeral = prevEphemeral }()
+
 	// RFC 6238 / RFC 4226 known vector: secret "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" at step 1 -> 287082 (for 6 digits)
 	vec, err := computeTOTPCode("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1)
 	if err != nil {

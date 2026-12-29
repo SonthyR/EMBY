@@ -63,6 +63,9 @@ onMounted(async () => {
 // Two-Factor Authentication (TOTP)
 const totpStatus = ref<AdminTOTPStatus>({ enabled: false, enabled_at: '', recovery_codes_remaining: 0 })
 const loadingTOTP = ref(true)
+const securityUnsupported = computed(() => session.mode === 'cf-master' || totpUnsupported.value)
+const totpUnsupported = ref(false)
+const secSettingsLoaded = ref(false)
 
 const setupDialogOpen = ref(false)
 const setupStep = ref<'password' | 'verify' | 'codes'>('password')
@@ -87,11 +90,17 @@ const disableBusy = ref(false)
 const disableError = ref('')
 
 async function loadTOTPStatus() {
+  if (session.mode === 'cf-master') {
+    totpUnsupported.value = true
+    loadingTOTP.value = false
+    return
+  }
   loadingTOTP.value = true
   try {
     totpStatus.value = await securityApi.totpStatus()
-  } catch {
-    // keep default
+    totpUnsupported.value = false
+  } catch (err: any) {
+    if (err?.status === 404) totpUnsupported.value = true
   } finally {
     loadingTOTP.value = false
   }
@@ -109,10 +118,26 @@ function openSetupDialog() {
 
 function closeSetupDialog() {
   setupDialogOpen.value = false
-  if (setupStep.value === 'codes') {
-    freshRecoveryCodes.value = []
-    setupData.value = null
-  }
+  setupPassword.value = ''
+  setupCode.value = ''
+  setupData.value = null
+  setupError.value = ''
+  freshRecoveryCodes.value = []
+}
+
+function closeRegenDialog() {
+  regenDialogOpen.value = false
+  regenPassword.value = ''
+  regenCode.value = ''
+  regenError.value = ''
+}
+
+function closeDisableDialog() {
+  disableDialogOpen.value = false
+  disablePassword.value = ''
+  disableCode.value = ''
+  disableUseRecovery.value = false
+  disableError.value = ''
 }
 
 async function submitSetupPassword() {
@@ -230,12 +255,23 @@ const secSettings = reactive<AdminSecuritySettings>({
 const savingSecSettings = ref(false)
 
 async function loadSecuritySettings() {
+  if (session.mode === 'cf-master') {
+    secSettingsLoaded.value = false
+    return
+  }
   try {
     const res = await securityApi.settings()
     Object.assign(secSettings, res)
-  } catch {
-    // keep defaults
+    secSettingsLoaded.value = true
+  } catch (err: any) {
+    if (err?.status === 404) totpUnsupported.value = true
+    secSettingsLoaded.value = false
   }
+}
+
+function updateSecSetting(key: 'tg_notify_login' | 'tg_notify_login_failed' | 'tg_notify_sensitive', value: boolean) {
+  secSettings[key] = value
+  void saveSecuritySettings()
 }
 
 async function saveSecuritySettings() {
@@ -469,6 +505,17 @@ function manageAdminWatch() {
       </template>
     </section>
 
+    <section v-if="securityUnsupported" class="sec-card">
+      <div class="sec-head">
+        <div>
+          <strong>安全增强（2FA 与审计日志）</strong>
+          <p class="faint">当前为 Cloudflare Workers 主控模式，管理员两步验证（TOTP 2FA）、安全告警与管理审计日志仅 Go 主控支持。</p>
+        </div>
+        <UiBadge tone="neutral">仅 Go 主控</UiBadge>
+      </div>
+    </section>
+
+    <template v-else>
     <section class="sec-card">
       <div class="sec-head">
         <div>
@@ -510,25 +557,25 @@ function manageAdminWatch() {
       </div>
       <div class="switch-list">
         <UiSwitch
-          v-model="secSettings.tg_notify_login"
+          :model-value="secSettings.tg_notify_login"
           label="管理员登录成功提醒"
           description="每次成功登录后台时发送 IP、归属地与时间。"
-          :disabled="savingSecSettings"
-          @change="saveSecuritySettings"
+          :disabled="savingSecSettings || !secSettingsLoaded"
+          @update:model-value="v => updateSecSetting('tg_notify_login', v)"
         />
         <UiSwitch
-          v-model="secSettings.tg_notify_login_failed"
+          :model-value="secSettings.tg_notify_login_failed"
           label="登录失败告警（同 IP 60 秒合并防刷）"
           description="密码或验证码错误时发送提醒，触发锁定时立即推送。"
-          :disabled="savingSecSettings"
-          @change="saveSecuritySettings"
+          :disabled="savingSecSettings || !secSettingsLoaded"
+          @update:model-value="v => updateSecSetting('tg_notify_login_failed', v)"
         />
         <UiSwitch
-          v-model="secSettings.tg_notify_sensitive"
+          :model-value="secSettings.tg_notify_sensitive"
           label="敏感操作实时通知"
           description="改密、开关 2FA、导出/恢复备份、删除站点/用户/节点及改 TG 配置时推送。"
-          :disabled="savingSecSettings"
-          @change="saveSecuritySettings"
+          :disabled="savingSecSettings || !secSettingsLoaded"
+          @update:model-value="v => updateSecSetting('tg_notify_sensitive', v)"
         />
       </div>
       <p v-if="!secSettings.telegram_configured" class="faint tip-line">
@@ -586,13 +633,14 @@ function manageAdminWatch() {
         </div>
       </div>
     </section>
+    </template>
 
     <section class="danger">
       <div><strong>退出登录</strong><p class="faint">只退出当前设备，其他设备不受影响。</p></div>
       <UiButton @click="logout">退出</UiButton>
     </section>
 
-    <UiDialog :open="setupDialogOpen" :title="setupStep === 'codes' ? '请保存一次性恢复码' : '开启两步验证 (2FA)'" :width="460" @close="closeSetupDialog">
+    <UiDialog :open="setupDialogOpen" :title="setupStep === 'codes' ? '请保存一次性恢复码' : '开启两步验证 (2FA)'" :width="460" :dismissible="setupStep !== 'codes'" @close="closeSetupDialog">
       <form v-if="setupStep === 'password'" class="dlg-form" @submit.prevent="submitSetupPassword">
         <p class="faint dlg-lead">为保护账户安全，生成绑定二维码前请先验证当前管理员密码。</p>
         <UiField label="当前管理员密码" for="totp-setup-pw">
@@ -646,7 +694,7 @@ function manageAdminWatch() {
       </div>
     </UiDialog>
 
-    <UiDialog :open="regenDialogOpen" title="重新生成一次性恢复码" :width="420" @close="regenDialogOpen = false">
+    <UiDialog :open="regenDialogOpen" title="重新生成一次性恢复码" :width="420" @close="closeRegenDialog">
       <form class="dlg-form" @submit.prevent="submitRegenCodes">
         <p class="faint dlg-lead">生成新的 8 个恢复码后，旧恢复码将立即全部作废。</p>
         <UiField label="当前管理员密码" for="totp-regen-pw">
@@ -657,13 +705,13 @@ function manageAdminWatch() {
         </UiField>
         <p v-if="regenError" class="err" role="alert">{{ regenError }}</p>
         <div class="dlg-actions">
-          <UiButton type="button" variant="secondary" @click="regenDialogOpen = false">取消</UiButton>
+          <UiButton type="button" variant="secondary" @click="closeRegenDialog">取消</UiButton>
           <UiButton type="submit" variant="primary" :loading="regenBusy">重新生成</UiButton>
         </div>
       </form>
     </UiDialog>
 
-    <UiDialog :open="disableDialogOpen" title="关闭两步验证" :width="420" @close="disableDialogOpen = false">
+    <UiDialog :open="disableDialogOpen" title="关闭两步验证" :width="420" @close="closeDisableDialog">
       <form class="dlg-form" @submit.prevent="submitDisableTOTP">
         <p class="faint dlg-lead">关闭后后台登录将只验证用户名与密码，建议仅在更换设备时临时关闭。</p>
         <UiField label="当前管理员密码" for="totp-dis-pw">
@@ -684,7 +732,7 @@ function manageAdminWatch() {
         </button>
         <p v-if="disableError" class="err" role="alert">{{ disableError }}</p>
         <div class="dlg-actions">
-          <UiButton type="button" variant="secondary" @click="disableDialogOpen = false">取消</UiButton>
+          <UiButton type="button" variant="secondary" @click="closeDisableDialog">取消</UiButton>
           <UiButton type="submit" variant="danger" :loading="disableBusy">确认关闭</UiButton>
         </div>
       </form>

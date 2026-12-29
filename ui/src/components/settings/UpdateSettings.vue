@@ -106,7 +106,7 @@ onBeforeUnmount(() => {
     <p v-if="summary" class="summary">{{ summary }}</p>
     <div v-if="release?.notes" class="notes">
       <pre>{{ release.notes }}</pre>
-      <a :href="release.release_url" target="_blank" rel="noopener noreferrer">查看发布页</a>
+      <a v-if="release.release_url && /^https:\/\//i.test(release.release_url)" :href="release.release_url" target="_blank" rel="noopener noreferrer">查看发布页</a>
     </div>
     <div class="actions">
       <UiButton :loading="checking" :disabled="running" @click="check">检查更新</UiButton>

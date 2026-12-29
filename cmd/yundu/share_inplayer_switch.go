@@ -477,11 +477,17 @@ func (rt *shareUserRuntime) injectInPlayerSwitchViewResponse(
 		return nil
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, shareLoginResponseLimit))
-	_ = resp.Body.Close()
+	origBody := resp.Body
+	raw, err := io.ReadAll(io.LimitReader(origBody, shareLoginResponseLimit+1))
 	if err != nil {
+		_ = origBody.Close()
 		return err
 	}
+	if len(raw) > shareLoginResponseLimit {
+		resp.Body = &replayBody{Reader: io.MultiReader(bytes.NewReader(raw), origBody), closer: origBody}
+		return nil
+	}
+	_ = origBody.Close()
 	decoded := raw
 	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
 		gr, gerr := gzip.NewReader(bytes.NewReader(raw))
